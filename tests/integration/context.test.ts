@@ -267,6 +267,7 @@ test("S3 cleanup is confined to the normalized job path of this run and attempt"
 });
 
 test("S3 failures expose only recognized provider codes", () => {
+  expect(s3Failure("An error occurred (412) when calling PutObject: private details")).toBe("HTTP 412");
   expect(s3Failure("403 (AccessDenied) private endpoint and key")).toBe("AccessDenied");
   expect(s3Failure("Failure with unexpected details from a private endpoint")).toBe("AWS CLI failed");
 });

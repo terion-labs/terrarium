@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publishSnapshotSet } from "../../../scripts/lib/publish-snapshot";
@@ -37,6 +37,12 @@ async function probe(work: string) {
   };
   try {
     await catalog.checkConditionalWrites();
+    const probeFile = join(work, "conditional-create");
+    const { args, bucket, env: credentials } = catalog.s3;
+    const result = await runAllowFailure([...args, "s3api", "get-object", "--bucket", bucket,
+      "--key", prefix + "probes/conditional-create", probeFile], { env: credentials, timeoutMs: 60000 });
+    if (result.exitCode || readFileSync(probeFile, "utf8") !== "one") throw new Error("Conditional write changed the original");
+    console.log("Verified conditional create retained original data");
     const manifest = await publishSnapshotSet(catalog, input, async () => false, async (_, key) => {
       const file = join(work, "payload");
       const payload = Buffer.from(randomUUID());

@@ -5,6 +5,8 @@ import { normalizeS3Endpoint } from "../../../scripts/lib/common";
 import { s3Connection } from "../../../scripts/lib/s3-catalog";
 
 export function s3Failure(stderr: string) {
+  const status = /\((400|401|403|404|409|412|429|5\d\d)\) when calling /.exec(stderr);
+  if (status) return "HTTP " + status[1];
   const reason = ["PreconditionFailed", "NoSuchKey", "NotImplemented", "InvalidArgument", "InvalidRequest", "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "NoSuchBucket", "Forbidden",
     "AuthorizationHeaderMalformed", "PermanentRedirect", "Invalid endpoint", "Invalid region", "SSL validation failed",
     "Could not connect to the endpoint URL", "Unable to locate credentials", "RequestTimeTooSkewed", "Not Found"]
