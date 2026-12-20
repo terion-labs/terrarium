@@ -1,4 +1,4 @@
-import { workflowPrefix } from "./provider/s3";
+import { s3Failure, workflowPrefix } from "./provider/s3";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -264,4 +264,9 @@ test("S3 cleanup is confined to the normalized job path of this run and attempt"
     expect(() => workflowPrefix(slug, "322", "2")).toThrow("outside");
     expect(() => workflowPrefix(slug)).toThrow("outside");
   }
+});
+
+test("S3 failures expose only recognized provider codes", () => {
+  expect(s3Failure("403 (AccessDenied) private endpoint and key")).toBe("AccessDenied");
+  expect(s3Failure("Failure with unexpected details from a private endpoint")).toBe("AWS CLI failed");
 });

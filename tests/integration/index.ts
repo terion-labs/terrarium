@@ -58,6 +58,7 @@ try {
     await context.runCleanup();
   } else {
     await runWithCleanup(async () => {
+      if (process.env.GITHUB_ACTIONS === "true") await context.s3.verifyBucket(context.config.slug);
       context.startResourceGuard(error => {
         context.logger.error(error.message);
         void stop(1);

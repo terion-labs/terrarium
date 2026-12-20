@@ -1,6 +1,15 @@
 import type { IntegrationConfig } from "../types";
 import { IntegrationLogger } from "../lib/logger";
-import { run } from "../lib/process";
+import { runAllowFailure } from "../lib/process";
+import { normalizeS3Endpoint } from "../../../scripts/lib/common";
+
+export function s3Failure(stderr: string) {
+  const reason = ["AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "NoSuchBucket", "Forbidden",
+    "AuthorizationHeaderMalformed", "PermanentRedirect", "Invalid endpoint", "Invalid region", "SSL validation failed",
+    "Could not connect to the endpoint URL", "Unable to locate credentials", "RequestTimeTooSkewed", "Not Found"]
+    .find(code => stderr.includes(code));
+  return reason ?? "AWS CLI failed";
+}
 
 export function workflowPrefix(slug: string, runId?: string, attempt?: string): string {
   if (runId && attempt && /^\d+$/.test(runId) && /^\d+$/.test(attempt)) {
@@ -23,7 +32,7 @@ export class S3Provider {
   constructor(config: IntegrationConfig, logger: IntegrationLogger) {
     this.logger = logger;
     this.bucket = config.s3Bucket;
-    this.endpoint = config.s3Endpoint;
+    this.endpoint = normalizeS3Endpoint(config.s3Endpoint);
     this.region = config.s3Region;
     this.env = {
       AWS_ACCESS_KEY_ID: config.s3AccessKey,
@@ -37,19 +46,26 @@ export class S3Provider {
     return this.endpoint ? ["aws", "--endpoint-url", this.endpoint] : ["aws"];
   }
 
-  async verifyBucket(): Promise<void> {
-    this.logger.info(`verify S3 bucket ${this.bucket}`);
-    await run([...this.baseArgs(), "s3api", "head-bucket", "--bucket", this.bucket], { env: this.env });
+  private async check(operation: string, args: string[], timeoutMs = 60000) {
+    const result = await runAllowFailure([...this.baseArgs(), ...args], { env: this.env, timeoutMs });
+    if (result.exitCode) {
+      // Raw CLI errors can contain endpoints, account details and object names.
+      this.logger.error(`S3 ${operation} failed (${s3Failure(result.stderr)}, exit ${result.exitCode})`);
+      throw new Error("S3 operation failed");
+    }
+  }
+
+  async verifyBucket(slug: string): Promise<void> {
+    const prefix = workflowPrefix(slug, process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT);
+    this.logger.info("verify S3 bucket and prefix access before provisioning");
+    await this.check("bucket probe", ["s3api", "head-bucket", "--bucket", this.bucket]);
+    await this.check("prefix probe", ["s3api", "list-objects-v2", "--bucket", this.bucket, "--prefix", prefix,
+      "--max-keys", "1", "--no-paginate", "--query", "KeyCount"]);
   }
 
   async clearWorkflowPrefix(slug: string): Promise<void> {
     const prefix = workflowPrefix(slug, process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT);
     this.logger.info("remove this workflow's S3 objects");
-    await run([...this.baseArgs(), "s3", "rm", `s3://${this.bucket}/${prefix}`, "--recursive", "--only-show-errors"],
-      { env: this.env, timeoutMs: 300000 });
-  }
-
-  async listPrefix(prefix: string): Promise<string> {
-    return await run([...this.baseArgs(), "s3", "ls", `s3://${this.bucket}/${prefix}`, "--recursive"], { env: this.env });
+    await this.check("cleanup", ["s3", "rm", `s3://${this.bucket}/${prefix}`, "--recursive", "--only-show-errors"], 300000);
   }
 }
