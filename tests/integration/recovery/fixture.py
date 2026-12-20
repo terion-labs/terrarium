@@ -16,6 +16,12 @@ def fail(message):
     sys.exit(message)
 
 
+def aws_error(code, operation):
+    # Match the actual CLI v2.44.5 diagnostics, including the exit status and leading newline.
+    print(f"\naws: [ERROR]: An error occurred ({code}) when calling the {operation} operation: fixture", file=sys.stderr)
+    sys.exit(254)
+
+
 def option(name):
     return args[args.index(name) + 1]
 
@@ -45,6 +51,9 @@ def lxc():
 
 
 def aws():
+    if args[:2] != ["--endpoint-url", "http://127.0.0.1:1"]:
+        fail("Unexpected AWS endpoint")
+    del args[:2]
     if args[:2] == ["s3", "cp"]:
         source, dest = args[2:4]
         if source.startswith(bucket):
@@ -63,7 +72,7 @@ def aws():
             "key": str(path.relative_to(store)),
             "modified": "2026-01-01T00:00:00Z",
             "etag": hashlib.sha256(path.read_bytes()).hexdigest(),
-        } for path in object_file(option("--prefix")).rglob("*.json")]
+        } for path in object_file(option("--prefix")).rglob("*.json")] or None
     path = object_file(option("--key"))
     if args[1] == "put-object" and option("--if-none-match") == "*":
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,10 +80,12 @@ def aws():
             with path.open("xb") as output:
                 output.write(Path(option("--body")).read_bytes())
         except FileExistsError:
-            fail("PreconditionFailed")
+            aws_error("412", "PutObject")
         return {}
     if not path.exists():
-        fail("NoSuchKey")
+        if args[1] == "head-object":
+            aws_error("404", "HeadObject")
+        aws_error("NoSuchKey", "GetObject")
     if args[1] == "get-object":
         shutil.copyfile(path, args[-1])
         return {}

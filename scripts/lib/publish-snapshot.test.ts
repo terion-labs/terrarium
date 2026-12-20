@@ -27,21 +27,26 @@ function fixture() {
       const key = flag("--key");
       const ok = (data = {}) => ({ exitCode: 0, stdout: JSON.stringify(data), stderr: "" });
       const fail = (stderr: string) => ({ exitCode: 1, stdout: "", stderr });
+      const serviceError = (code: string, operation: string) => ({
+        exitCode: 254,
+        stdout: "",
+        stderr: `\naws: [ERROR]: An error occurred (${code}) when calling the ${operation} operation: mock message\n`
+      });
       switch (args[2]) {
         case "put-object":
           expect(flag("--if-none-match")).toBe("*");
           if (settings.interrupt) return fail("simulated interruption");
-          if (objects.has(key) && !settings.ignoreCondition) return fail("PreconditionFailed");
+          if (objects.has(key) && !settings.ignoreCondition) return serviceError("PreconditionFailed", "PutObject");
           const body = readFileSync(flag("--body"), "utf8");
           objects.set(key, settings.alterManifest ? JSON.stringify({ ...JSON.parse(body), architecture: "wrong" }) : body);
           return ok();
         case "get-object":
           settings.downloads.push(key);
-          if (!objects.has(key)) return fail("NoSuchKey");
+          if (!objects.has(key)) return serviceError("NoSuchKey", "GetObject");
           writeFileSync(args.at(-1)!, objects.get(key)!);
           return ok();
         case "head-object":
-          return objects.has(key) ? ok({ ContentLength: objects.get(key)!.length }) : fail("404");
+          return objects.has(key) ? ok({ ContentLength: objects.get(key)!.length }) : serviceError("404", "HeadObject");
         case "list-objects-v2":
           return ok(
             Array.from(objects.keys())
@@ -185,7 +190,7 @@ test("old v2 full generations remain readable as parents of new v3 sets", async 
   expect((await save("A", b)).version).toBe(2);
 });
 
-test("S3 errors redact provider output and never confuse an unrelated 404 with a missing backup", async () => {
+test.each(["", "aws: [ERROR]: "])("S3 rejects access errors even with a misleading provider body, prefix %p", async (prefix) => {
   const config = { terrarium_s3_bucket: "fixture" };
   expect(() => s3Connection({ ...config, terrarium_s3_endpoint: "https://user:private@host.test" })).toThrow(/^Use an HTTP/);
   const work = mkdtempSync(join(tmpdir(), "mock-s3-"));
@@ -193,7 +198,7 @@ test("S3 errors redact provider output and never confuse an unrelated 404 with a
   const catalog = new S3Catalog(s3Connection(config), work, async () => ({
     exitCode: 1,
     stdout: "",
-    stderr: "An error occurred (AccessDenied) when calling the GetObject operation: private request id 404"
+    stderr: prefix + "An error occurred (AccessDenied) when calling the GetObject operation: private request id 404"
   }));
   await expect(catalog.get("point")).rejects.toThrow(/^Cannot inspect terrarium\/manifests-v3\/point.json: AccessDenied$/);
 });
