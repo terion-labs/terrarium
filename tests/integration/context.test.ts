@@ -1,3 +1,4 @@
+import { workflowPrefix } from "./provider/s3";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -168,6 +169,16 @@ describe("integration context external OIDC provider", () => {
         expect(context.externalOidcProvider).toBe(context.logtoCloud);
         expect(context.externalOidcProvider.provider).toBe("logto");
         expect(context.externalOidcIssuer).toBe("https://logto.example.test/oidc");
+        const prefix = context.fixtureRolePrefix("first");
+        expect(prefix).not.toBe(context.fixtureRolePrefix("second"));
+        const role = prefix + "admin";
+        const deleted: CleanupStep[] = [];
+        context.externalOidcProvider.deleteFixtureResource = async step => { deleted.push(step); };
+        context.resources.recordExternalOidcFixtureRole("logto", "first", "new-role", role);
+        context.resources.recordExternalOidcFixtureRole("logto", "first", "new-role", role);
+        await context.runCleanup();
+        expect(deleted).toHaveLength(1);
+        expect(deleted[0]).toMatchObject({ resourceType: "role", resource: { roleId: "new-role", roleName: role } });
       }
     );
   });
@@ -240,4 +251,17 @@ test("cleanup-only rejects a missing manifest; failed deletes remain retryable w
     expect(calls).toEqual([41, 42, 42]);
     expect(retry.resources.snapshot().hetzner.servers).toEqual([]);
   });
+});
+
+test("S3 cleanup is confined to the normalized job path of this run and attempt", () => {
+  for (const job of ["smoke-24-04", "post-smoke-26-04"]) {
+    const slug = "gha-321-2-" + job;
+    expect(workflowPrefix(slug, "321", "2")).toBe("terrarium/" + slug + "/");
+    for (const invalid of [slug + "/../", slug + "-other", "gha-321-21-" + job, job, ""]) {
+      expect(() => workflowPrefix(invalid, "321", "2")).toThrow("outside");
+    }
+    expect(() => workflowPrefix(slug, "321", "3")).toThrow("outside");
+    expect(() => workflowPrefix(slug, "322", "2")).toThrow("outside");
+    expect(() => workflowPrefix(slug)).toThrow("outside");
+  }
 });

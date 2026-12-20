@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IntegrationContext } from "../context";
@@ -35,6 +35,7 @@ test("fresh install and previous-release upgrade stage the signed bundle and kee
   temporary.push(bundleDir);
   writeFileSync(join(bundleDir, "install.sh"), "fake installer");
   writeFileSync(join(bundleDir, "SHA256SUMS"), "fake checksums");
+  const passwords = new Set<string>();
   const staged: string[] = [];
   const commands: string[] = [];
   const context = {
@@ -46,7 +47,10 @@ test("fresh install and previous-release upgrade stage the signed bundle and kee
     ssh: () => ({
       exec: async () => "",
       execAllowFailure: async () => ({ exitCode: 0, stdout: "0", stderr: "" }),
-      copyTo: async (_: string, dest: string) => staged.push(dest),
+      copyTo: async (source: string, dest: string) => {
+        if (dest.endsWith("-root-password")) passwords.add(readFileSync(source, "utf8").trim());
+        staged.push(dest);
+      },
       execDetached: async (command: string) => commands.push(command)
     })
   } as unknown as IntegrationContext;
@@ -54,6 +58,11 @@ test("fresh install and previous-release upgrade stage the signed bundle and kee
   await installTerrarium(context, { ...primary, label: "replica" }, { idpMode: "local", storageMode: "file" });
   context.config.hcloudImage = "ubuntu-24.04";
   await installTerrarium(context, { ...primary, label: "replica" }, { idpMode: "local", storageMode: "file" });
+  expect(passwords.size).toBe(3);
+  for (const password of passwords) {
+    expect(password.length).toBeGreaterThan(32);
+    expect(commands.join(" ")).not.toContain(password);
+  }
   expect(staged.filter(name => name.endsWith(".zip"))).toHaveLength(3);
   expect(staged.filter(name => name.endsWith(".sigstore.json"))).toHaveLength(3);
   expect(commands[0]).toContain("install.sh --ref 1.0.1 --non-interactive --yes");
