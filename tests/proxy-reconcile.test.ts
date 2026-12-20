@@ -37,6 +37,19 @@ function instance(name: string, label = `https://${name}.example.test:8080`): Lx
   return { name, config: { "user.proxy": label }, type: "container", status: "Running", devices: {} };
 }
 
+test("fresh and TCP/UDP-only hosts render a valid HTTP readiness router without an empty service map", async () => {
+  for (const inventory of [[], [instance("app", "tcp://12340:80,udp://12341:53")]]) {
+    const plan = await planProxySync(inventory, local, config, [], [], unexpected);
+    const { http } = parse(plan.dynamicYaml);
+    expect(Object.keys(http)).toEqual(["routers"]);
+    expect(http.routers["terrarium-sync-readiness"]).toEqual({
+      entryPoints: ["bootstrapweb"],
+      rule: `Host(\`${plan.probeHost}\`) && Path(\`/ping\`)`,
+      service: "ping@internal"
+    });
+  }
+});
+
 test("rejects conflicting listeners, incomplete inventory and invalid firewall state before any changes", async () => {
   const a = instance("a");
   await expect(planProxySync([a, instance("b", "http://a.example.test")], local, config, [], [], unexpected))
