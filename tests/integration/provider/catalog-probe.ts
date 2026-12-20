@@ -28,19 +28,6 @@ async function probe(work: string) {
   console.log("Catalog AWS CLI " + (/aws-cli\/([0-9.]+)/.exec(version.stdout)?.[1] ?? "unknown"));
   const catalog = new S3Catalog(provider.connection(prefix), work, async (args, options) => {
     const result = await runAllowFailure(args, options);
-    if (result.exitCode === 255 && args.includes("put-object")) {
-      // Ask the endpoint directly about this same test-only key. Never print
-      // a signed URL, body, headers or the raw error text.
-      const client = new Bun.S3Client({
-        endpoint: provider.endpoint, region: provider.region, bucket: provider.bucket,
-        accessKeyId: env("S3_ACCESS_KEY"), secretAccessKey: env("S3_SECRET_KEY")
-      });
-      const url = client.presign(prefix + "probes/conditional-create", { method: "PUT", expiresIn: 60 });
-      const response = await fetch(url, { method: "PUT", headers: { "If-None-Match": "*" },
-        body: "two", redirect: "error", signal: AbortSignal.timeout(15_000) });
-      console.log("Catalog conditional HTTP status " + response.status);
-      await response.body?.cancel();
-    }
     const action = ["put-object", "list-objects-v2", "cp", "get-object", "head-object"].find(name => args.includes(name));
     const shape = result.stderr.trim().startsWith("{") ? "json" : result.stderr.trim() ? "text" : "empty";
     console.log("Catalog " + (action ?? "request") + " " +

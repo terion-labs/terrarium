@@ -239,3 +239,31 @@ test("structured AWS errors use only the service code, never statuses from arbit
   expect(classify({ Code: "AccessDenied", Message: "NoSuchKey" })).toBe("AccessDenied");
   expect(classify({ Message: "PreconditionFailed" })).toBe("AWS CLI exit 254");
 });
+
+test("configured S3 uses conditional PUT and distinguishes a bodyless precondition response from a denial", async () => {
+  const calls: string[] = [];
+  let status = 412;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const { pathname, searchParams } = new URL(request.url);
+      if (!searchParams.has("X-Amz-Signature") || request.headers.get("If-None-Match") !== "*") return new Response(null, { status: 400 });
+      calls.push(request.method + " " + pathname + " " + await request.text());
+      return new Response(null, { status: calls.length === 1 ? 200 : status });
+    }
+  });
+  try {
+    const catalog = new S3Catalog(s3Connection({
+      terrarium_s3_endpoint: server.url.origin, terrarium_s3_bucket: "fixture",
+      terrarium_s3_access_key: "example", terrarium_s3_secret_key: "test-secret"
+    }), tmpdir());
+    await catalog.checkConditionalWrites();
+    expect(calls).toEqual(["PUT /fixture/terrarium/probes/conditional-create one", "PUT /fixture/terrarium/probes/conditional-create two"]);
+    status = 403;
+    await expect(catalog.checkConditionalWrites()).rejects.toThrow(/^Conditional S3 write failed with HTTP 403$/);
+    status = 302;
+    await expect(catalog.checkConditionalWrites()).rejects.toThrow(/^(Conditional S3 write failed with HTTP 302|Cannot confirm conditional S3 write. Check connectivity and retry.)$/);
+  } finally {
+    server.stop(true);
+  }
+});

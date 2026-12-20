@@ -33,7 +33,7 @@ export function s3Connection(config: Record<string, unknown>) {
   if (secret) env.AWS_SECRET_ACCESS_KEY = secret;
   const prefix = configString(config, "terrarium_s3_prefix", "terrarium").replace(/\/+$/, "");
   if (!prefix || prefix.startsWith("/") || prefix.split("/").includes("..")) throw new Error("Invalid S3 prefix");
-  return { args: ["aws", ...(endpoint ? ["--endpoint-url", endpoint] : [])], env, bucket, prefix };
+  return { endpoint, args: ["aws", ...(endpoint ? ["--endpoint-url", endpoint] : [])], env, bucket, prefix };
 }
 
 type Key = { id: string; version: 2 | 3; modified: string; etag?: string };
@@ -233,6 +233,32 @@ export class S3Catalog {
   }
 
   private async create(key: string, json: string): Promise<boolean> {
+    // A number of compatible services return a bodyless HTTP 412 which
+    // the CLI can turn into a generic exit 255. Check the status directly
+    // for configured endpoints. Preserve CLI credential discovery for IAM.
+    const { endpoint, bucket, env } = this.s3;
+    if (endpoint && env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) {
+      let status: number;
+      try {
+        const client = new Bun.S3Client({
+          endpoint, bucket, region: env.AWS_DEFAULT_REGION,
+          accessKeyId: env.AWS_ACCESS_KEY_ID, secretAccessKey: env.AWS_SECRET_ACCESS_KEY
+        });
+        const url = client.presign(key, { method: "PUT", expiresIn: 120 });
+        const response = await fetch(url, {
+          method: "PUT", body: json, headers: { "If-None-Match": "*" },
+          redirect: "error", signal: AbortSignal.timeout(60000)
+        });
+        status = response.status;
+        await response.body?.cancel();
+      } catch {
+        // Fetch errors may include the signed URL. Never log it.
+        throw new Error("Cannot confirm conditional S3 write. Check connectivity and retry.");
+      }
+      if (status === 412) return false;
+      if (status === 200 || status === 201 || status === 204) return true;
+      throw new Error("Conditional S3 write failed with HTTP " + status);
+    }
     const file = join(this.work, randomUUID());
     writeFileSync(file, json, { mode: 0o600 });
     try {
