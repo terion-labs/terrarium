@@ -94,12 +94,24 @@ ${members
   await host.exec(`bash -lc ${shellArg(script)}`);
 }
 
-async function verifyClusterOvnWorkloads(
-  host: ReturnType<IntegrationContext["ssh"]>,
+export async function verifyClusterOvnWorkloads(
+  host: Pick<SshHost, "exec" | "execAllowFailure">,
+  peer: Pick<SshHost, "exec">,
   firstMember: string,
   secondMember: string,
   slug: string
 ): Promise<void> {
+  const readMtu = "cat /sys/class/net/terrarium-wg0/mtu";
+  const [bridge, local, remote] = (await Promise.all([
+    host.exec("lxc network get terrarium-ovn bridge.mtu"),
+    host.exec(readMtu),
+    peer.exec(readMtu)
+  ])).map(Number);
+  if (![bridge, local, remote].every(Number.isSafeInteger) || bridge < 1280 || bridge + 58 > Math.min(local, remote)) {
+    throw new Error(`OVN MTU ${bridge} cannot safely carry full-size packets over WireGuard MTUs ${local} and ${remote}`);
+  }
+  // The IPv4 and ICMP headers consume 28 bytes of the guest MTU.
+  const payload = bridge - 28;
   const firstInstance = `cluster-a-${slug}`;
   const secondInstance = `cluster-b-${slug}`;
   const script = `
@@ -145,8 +157,20 @@ second_ip="$(instance_ip ${shellArg(secondInstance)})"
 test -n "$first_ip"
 test -n "$second_ip"
 
-lxc exec ${shellArg(firstInstance)} -- ping -c 3 -W 5 "$second_ip"
-lxc exec ${shellArg(secondInstance)} -- ping -c 3 -W 5 "$first_ip"
+probe() {
+  local instance="$1" destination="$2"
+  if ! lxc exec "$instance" -- ping -V 2>&1 | grep -qi iputils; then
+    # Minimal cloud images may lack iputils. Let cloud-init release the package lock.
+    timeout 300s lxc exec "$instance" -- cloud-init status --wait
+    timeout 120s lxc exec "$instance" -- apt-get -o Acquire::Retries=3 update
+    timeout 120s lxc exec "$instance" -- apt-get -o Acquire::Retries=3 install -y iputils-ping
+  fi
+  lxc exec "$instance" -- ping -4 -c 3 -W 5 "$destination"
+  lxc exec "$instance" -- ping -4 -c 3 -W 5 -M do -s ${payload} "$destination"
+}
+
+probe ${shellArg(firstInstance)} "$second_ip"
+probe ${shellArg(secondInstance)} "$first_ip"
 lxc list
 `.trim();
 
@@ -346,7 +370,7 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
       "terrarium_cluster_enabled: true"
     );
     await verifyClusterLxd(seed, context);
-    await verifyClusterOvnWorkloads(seedSsh, seedMember, joinMember, context.config.slug);
+    await verifyClusterOvnWorkloads(seedSsh, joinSsh, seedMember, joinMember, context.config.slug);
     await verifyClusterWorkloadOperations(seedSsh, seedMember, joinMember, context.config.slug);
     await verifyClusterRemoveWithMove(seedSsh, seedMember, joinMember, context.config.slug);
   } catch (error) {
