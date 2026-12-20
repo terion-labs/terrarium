@@ -449,11 +449,12 @@ export async function runFullSuite(context: IntegrationContext): Promise<void> {
       partitionHost.server.ipv4
     );
 
-    await preparePartitionTarget(partitionSsh, partitionHost.volume?.linuxDevice || "/dev/sdb");
+    if (!partitionHost.volume?.linuxDevice) throw new Error("Missing attached test volume");
+    await preparePartitionTarget(partitionSsh, partitionHost.volume.linuxDevice);
     await installTerrarium(context, partitionHost, {
       idpMode: "local",
       storageMode: "partition",
-      storageSource: "auto",
+      storageSource: partitionHost.volume.linuxDevice,
       storageSize: "32G"
     });
 

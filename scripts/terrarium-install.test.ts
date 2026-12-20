@@ -11,7 +11,7 @@ import {
   generateRootPassword,
   installReviewSummary,
   normalizeOidcIssuer,
-  partitionEndForCandidate,
+  requireStorageApproval,
   readCliOption,
   registerInstallCommand
 } from "./terrarium-install";
@@ -87,21 +87,12 @@ describe("terrarium install CLI parsing", () => {
     }
   });
 
-  test("caps auto free-space partition end using explicit storage size", () => {
-    expect(
-      partitionEndForCandidate(
-        {
-          kind: "free-space",
-          source: "/dev/sdb",
-          sizeBytes: 38 * 1024 * 1024 * 1024,
-          sizeLabel: "38G",
-          description: "/dev/sdb free space",
-          startMiB: "2048MiB",
-          endMiB: "40960MiB"
-        },
-        "32G"
-      )
-    ).toBe("34816MiB");
+  test("non-interactive block-device installs require explicit approval", () => {
+    for (const storageMode of ["disk", "partition"]) {
+      expect(() => requireStorageApproval({ mode: "non-interactive", storageMode, assumeYes: false })).toThrow("--yes");
+      requireStorageApproval({ mode: "non-interactive", storageMode, assumeYes: true });
+    }
+    requireStorageApproval({ mode: "non-interactive", storageMode: "file", assumeYes: false });
   });
 
   test("preserves explicit OIDC issuer root trailing slash", () => {

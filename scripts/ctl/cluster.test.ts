@@ -18,14 +18,12 @@ import {
   normalizeClusterEndpoint,
   nextWireGuardTunnelIp,
   ovnDbEndpoints,
-  partitionDeviceForStorageSource,
   parseCsv,
   parsePeerCidrs,
   peerCidrsFromHostsOutput,
   peerCidrsFromJoinToken,
   selectClusterAddressCandidate,
   selectOvnCentralAddresses,
-  resolveJoinStorageConfig,
   renderWireGuardConfig,
   secondsUntilInviteCleanup,
   unjoinedExactInvitePeerCidrs
@@ -208,41 +206,6 @@ describe("terrariumctl cluster", () => {
 
     expect(selected?.address).toBe("10.0.0.12");
     expect(selected && bestPeerCidrForAddress(selected)).toBe("10.0.0.12/32");
-  });
-
-  test("resolves file-backed join storage from Terrarium config", () => {
-    expect(
-      resolveJoinStorageConfig(
-        {
-          terrarium_storage_mode: "file",
-          terrarium_storage_size: "40G"
-        },
-        "terrarium"
-      )
-    ).toEqual({
-      pool: "terrarium",
-      mode: "file",
-      source: "/var/lib/terrarium/storage/terrarium.img",
-      size: "40G"
-    });
-  });
-
-  test("resolves disk and partition join storage sources", () => {
-    expect(resolveJoinStorageConfig({ terrarium_storage_mode: "disk", terrarium_storage_source: "/dev/sdb" }, "terrarium").source).toBe(
-      "/dev/sdb"
-    );
-    expect(
-      resolveJoinStorageConfig(
-        {
-          terrarium_storage_mode: "partition",
-          terrarium_storage_source: "/dev/nvme1n1",
-          terrarium_storage_partition_start: "1MiB",
-          terrarium_storage_partition_end: "64GiB"
-        },
-        "terrarium"
-      ).source
-    ).toBe("/dev/nvme1n1p1");
-    expect(partitionDeviceForStorageSource("/dev/sdb")).toBe("/dev/sdb1");
   });
 
   test("stores only global cluster networking settings in Terrarium config", () => {

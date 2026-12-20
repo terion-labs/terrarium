@@ -2,7 +2,7 @@ import { confirm, input } from "@inquirer/prompts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { stringify } from "yaml";
 import { configString, runAllowFailure, runText, shellEscape, writeIfChanged } from "../lib/common";
 import {
@@ -15,6 +15,7 @@ import {
 } from "./context";
 import { exportClusterStoreToConfigFile } from "../lib/config-store";
 import { lxcArgs, lxcCommand, readInstance, listInstances, vmCapability, isInfrastructureInstance, MANAGED_PROFILES, type InstanceType } from "../lib/lxd-instance";
+import { preflightJoinStorage } from "./join-storage";
 import { reconfigureCmd } from "./system";
 
 const PREFIX = "terrariumctl cluster";
@@ -22,7 +23,6 @@ const DEFAULT_CLUSTER_PORT = "8443";
 const DEFAULT_OVN_NETWORK = "terrarium-ovn";
 const DEFAULT_OVN_PARENT = "lxdbr0";
 const DEFAULT_STORAGE_POOL = "terrarium";
-const DEFAULT_STATE_DIR = "/var/lib/terrarium";
 const DEFAULT_WIREGUARD_INTERFACE = "terrarium-wg0";
 const DEFAULT_WIREGUARD_CIDR = "10.255.54.0/24";
 const DEFAULT_WIREGUARD_PORT = "51820";
@@ -32,10 +32,6 @@ const LXC = process.env.TERRARIUM_LXC_BIN ?? "/snap/bin/lxc";
 const LXD = process.env.TERRARIUM_LXD_BIN ?? "/snap/bin/lxd";
 const UFW = process.env.TERRARIUM_UFW_BIN ?? "ufw";
 const WG = process.env.TERRARIUM_WG_BIN ?? "wg";
-const ZPOOL = process.env.TERRARIUM_ZPOOL_BIN ?? "zpool";
-const MKDIR = process.env.TERRARIUM_MKDIR_BIN ?? "mkdir";
-const RM = process.env.TERRARIUM_RM_BIN ?? "rm";
-const TRUNCATE = process.env.TERRARIUM_TRUNCATE_BIN ?? "truncate";
 const IP = process.env.TERRARIUM_IP_BIN ?? "ip";
 const HOSTNAME = process.env.TERRARIUM_HOSTNAME_BIN ?? "hostname";
 const TIMEOUT = process.env.TERRARIUM_TIMEOUT_BIN ?? "timeout";
@@ -110,13 +106,6 @@ type JoinPreseedOptions = {
   serverAddress: string;
   clusterToken: string;
   storagePool: string;
-};
-
-type JoinStorageConfig = {
-  pool: string;
-  mode: string;
-  source: string;
-  size: string;
 };
 
 type AddressCandidate = {
@@ -799,44 +788,6 @@ export function extractLxdJoinToken(output: string): string {
     throw new Error("LXD cluster add did not return a parseable join token");
   }
   return token;
-}
-
-export function partitionDeviceForStorageSource(source: string): string {
-  return /nvme[0-9]+n[0-9]+$/.test(source) ? `${source}p1` : `${source}1`;
-}
-
-export function resolveJoinStorageConfig(config: MutableConfig, pool: string): JoinStorageConfig {
-  const stateDir = configString(config, "terrarium_state_dir", DEFAULT_STATE_DIR);
-  const mode = configString(config, "terrarium_storage_mode", "file");
-  const size = configString(config, "terrarium_storage_size", "64G");
-
-  if (mode === "file") {
-    return {
-      pool,
-      mode,
-      source: `${stateDir}/storage/${pool}.img`,
-      size
-    };
-  }
-
-  const configuredSource = configString(config, "terrarium_storage_source");
-  if (mode === "partition" && configuredSource) {
-    const start = configString(config, "terrarium_storage_partition_start");
-    const end = configString(config, "terrarium_storage_partition_end");
-    return {
-      pool,
-      mode,
-      source: start && end ? partitionDeviceForStorageSource(configuredSource) : configuredSource,
-      size
-    };
-  }
-
-  return {
-    pool,
-    mode,
-    source: configuredSource,
-    size
-  };
 }
 
 export function applyClusterConfig(config: MutableConfig, options: { network: string; parent: string; centralAddresses: string[]; peerCidrs: string[] }): void {
@@ -1528,17 +1479,6 @@ function printMovePlan(plan: ClusterMovePlanItem[]): void {
   }
 }
 
-async function assertNoLocalInstancesBeforeJoin(): Promise<void> {
-  const instances = await listInstances();
-  const workloads = instances.filter((instance) => !isInfrastructureInstance(instance));
-  if (workloads.length) throw new Error(`cluster join requires an empty local LXD server; remove or migrate these instances first: ${workloads.map((instance) => instance.name).join(", ")}`);
-  const host = await vmCapability();
-  for (const instance of instances) {
-    if (instance.config["user.terrarium.member"] !== host.member) throw new Error(`${instance.name}: unexpected ingress helper ownership`);
-    await lxcCommand(["delete", instance.name, "--force"], { timeoutMs: 60_000 });
-  }
-}
-
 async function removeProfileDeviceIfPresent(profile: string, device: string): Promise<void> {
   await runAllowFailure([LXC, "profile", "device", "remove", profile, device]);
 }
@@ -1555,59 +1495,10 @@ async function deleteNetworkIfPresent(network: string): Promise<void> {
   }
 }
 
-async function deleteStoragePoolIfPresent(pool: string): Promise<void> {
-  if (await commandSucceeds([LXC, "storage", "show", pool])) {
-    await runText([LXC, "storage", "delete", pool], PREFIX);
-  }
-}
-
-async function recreateImportedZpoolForClusterJoin(storage: JoinStorageConfig): Promise<void> {
-  if (!storage.source) {
-    return;
-  }
-
-  await runAllowFailure([ZPOOL, "destroy", "-f", storage.pool]);
-
-  if (storage.mode === "file") {
-    await runText([MKDIR, "-p", dirname(storage.source)], PREFIX);
-    await runAllowFailure([RM, "-f", storage.source]);
-    await runText([TRUNCATE, "-s", storage.size, storage.source], PREFIX);
-  }
-
-  await runText(
-    [
-      ZPOOL,
-      "create",
-      "-f",
-      "-o",
-      "ashift=12",
-      "-O",
-      "compression=zstd",
-      "-O",
-      "atime=off",
-      "-O",
-      "xattr=sa",
-      "-O",
-      "normalization=formD",
-      "-m",
-      "none",
-      storage.pool,
-      storage.source
-    ],
-    PREFIX
-  );
-}
-
-async function prepareLocalLxdForClusterJoin(storage: JoinStorageConfig): Promise<void> {
-  await assertNoLocalInstancesBeforeJoin();
-
-  // A Terrarium-installed join node has local LXD config already. LXD cluster
-  // join rejects that standalone pool because source is member-specific, so
-  // clear only Terrarium-managed empty LXD entities before importing cluster
-  // state from the seed. Recreate the underlying zpool afterwards and leave it
-  // imported; file-backed pools are not discoverable by plain `zpool import`.
+async function prepareLocalLxdForClusterJoin(): Promise<void> {
+  // Remove standalone network references. Preserve the matching LXD storage
+  // pool and its underlying ZFS vdev, even if LXD later rejects the join.
   for (const profile of MANAGED_PROFILES) {
-    await removeProfileDeviceIfPresent(profile, "root");
     await removeProfileDeviceIfPresent(profile, "eth0");
   }
 
@@ -1617,8 +1508,6 @@ async function prepareLocalLxdForClusterJoin(storage: JoinStorageConfig): Promis
 
   await deleteNetworkIfPresent(DEFAULT_OVN_NETWORK);
   await deleteNetworkIfPresent(DEFAULT_OVN_PARENT);
-  await deleteStoragePoolIfPresent(storage.pool);
-  await recreateImportedZpoolForClusterJoin(storage);
 }
 
 export async function clusterStatusCmd(): Promise<void> {
@@ -1852,9 +1741,12 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
     throw new Error("--token is required");
   }
 
+  const storagePool = options.storagePool || DEFAULT_STORAGE_POOL;
+  const storage = await preflightJoinStorage(storagePool);
+  console.log(`Preserve ${storage.pool} (GUID ${storage.guid}) on ${storage.source}${storage.partuuid ? " PARTUUID " + storage.partuuid : ""}.`);
   if (!options.yes) {
     const approved = await confirm({
-      message: "Joining an LXD cluster replaces this node's local LXD database. Continue?",
+      message: "Replace this node's local LXD database, profiles and networks and join the cluster?",
       default: false
     });
     if (!approved) {
@@ -1862,8 +1754,6 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
     }
   }
 
-  const storagePool = options.storagePool || DEFAULT_STORAGE_POOL;
-  const storage = resolveJoinStorageConfig(loadMutableConfig(), storagePool);
   const wireGuardBundle = options.wireguard ? decodeWireGuardJoinBundle(options.wireguard) : undefined;
   const tokenPeerHost = wireGuardBundle?.peer.tunnelIp ?? singleAddressFromJoinToken(options.token);
   const discovered = options.address || wireGuardBundle ? undefined : await discoverClusterNetwork(tokenPeerHost);
@@ -1871,6 +1761,7 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
   if (!address) {
     throw new Error("could not discover this node's cluster address; pass --address explicitly");
   }
+  await preflightJoinStorage(storagePool, undefined, storage);
   if (wireGuardBundle) {
     const localMemberName = decodeLxdJoinToken(options.token).serverName || (await discoverMemberName());
     const localPublicKey = await wireGuardPublicKey(wireGuardBundle.privateKey);
@@ -1910,7 +1801,7 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
         : peerCidrsFromJoinToken(options.token)
       : parsePeerCidrs(options.peerCidr);
   await openClusterFirewall(peerCidrs);
-  await prepareLocalLxdForClusterJoin(storage);
+  await prepareLocalLxdForClusterJoin();
   await runText([LXD, "init", "--preseed"], PREFIX, { stdin: preseed });
 
   if (!options.skipExport && !exportClusterStoreToConfigFile(CONFIG_PATH, PREFIX)) {

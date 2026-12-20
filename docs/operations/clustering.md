@@ -51,11 +51,11 @@ The command will print a copy-paste join command for you:
 terrariumctl cluster join --token '<token-from-existing-member>' --wireguard '<join-bundle>'
 ```
 
-Log into your **new, fresh Ubuntu server**. Install Terrarium, and then paste that join command. 
+Prepare a fresh Ubuntu host with empty LXD storage. Avoid creating a standalone local identity provider on a joining member. Run `trm storage verify`, then paste the join command.
 
 The new server will automatically connect to the WireGuard mesh, download the shared configuration, and become an active cluster member.
 
-*(Note: Joining a cluster wipes the new node's local LXD database, so make sure the new node is fresh.)*
+Join replaces the local LXD database, managed profiles and networks. It preserves the verified ZFS pool. Check the displayed GUID and device before confirming. The preflight checks all projects and refuses instances, volumes, unexpected datasets and snapshots. If it fails, migrate the data or prepare an empty member. Terrarium never deletes workloads to make a join possible.
 
 ## Traefik and Published Routes
 

@@ -167,14 +167,8 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
   const ssh = context.ssh(host);
   await stageBundleOnHost(context, ssh);
   const secretFiles: string[] = [];
-  let storageSource = options.storageSource;
-  if (!storageSource && options.storageMode === "disk") {
-    storageSource = (
-      await ssh.exec(
-        "root_source=$(findmnt -n -o SOURCE /); root_disk=$(lsblk -no PKNAME \"$root_source\" 2>/dev/null | sed 's|^|/dev/|'); lsblk -dpno NAME,TYPE | awk '$2 == \"disk\" { print $1 }' | grep -v \"^${root_disk}$\" | head -n 1"
-      )
-    ).trim();
-  }
+  const storageSource = options.storageSource || host.volume?.linuxDevice;
+  if (options.storageMode !== "file" && !storageSource) throw new Error("Missing attached volume ID for block storage");
 
   const args = [
     `${binaryRemotePath()} install --non-interactive --yes`,
