@@ -3,6 +3,7 @@ import { parse } from "yaml";
 import {
   addressCandidatesFromIpJson,
   applyClusterConfig,
+  assertClusterSeed,
   bestPeerCidrForAddress,
   buildWorkloadMovePlan,
   buildJoinPreseed,
@@ -26,6 +27,7 @@ import {
   selectOvnCentralAddresses,
   renderWireGuardConfig,
   registerWireGuardInvite,
+  removeMemberAccess,
   reconcileExpiredInvites,
   unjoinedExactInvitePeerCidrs
 } from "./cluster";
@@ -39,6 +41,16 @@ describe("terrariumctl cluster", () => {
     expect(normalizeClusterEndpoint("10.0.0.10")).toBe("10.0.0.10:8443");
     expect(normalizeClusterEndpoint("10.0.0.10:9443")).toBe("10.0.0.10:9443");
     expect(normalizeClusterEndpoint("[2001:db8::10]:8443")).toBe("[2001:db8::10]:8443");
+    expect(normalizeClusterEndpoint("2001:db8::10")).toBe("[2001:db8::10]:8443");
+  });
+
+  test("initialization never overwrites a configured or indeterminate mesh", () => {
+    const standalone = { server_clustered: false };
+    expect(() => assertClusterSeed({}, standalone)).not.toThrow();
+    expect(() => assertClusterSeed({ terrarium_joiner: true }, standalone)).toThrow("cluster join");
+    expect(() => assertClusterSeed({}, { server_clustered: true })).toThrow("standalone");
+    expect(() => assertClusterSeed({}, {})).toThrow("standalone");
+    expect(() => assertClusterSeed({ terrarium_cluster_wireguard_enabled: true }, standalone)).toThrow("standalone");
   });
 
   test("renders a deterministic LXD join preseed", () => {
@@ -367,5 +379,19 @@ describe("cluster invite lifecycle", () => {
     config.terrarium_cluster_pending_wireguard_invites = [{ tunnel_ip: tunnel, endpoint_cidr: endpoint, expires_at: expiry }];
     expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], {}, now).removed).toEqual([cidr]);
     expect(config.terrarium_cluster_pending_wireguard_invites).toEqual([]);
+  });
+
+  test("removal before expiry keeps offline members and shared endpoint rules, then frees both addresses", () => {
+    const config = invite();
+    const other = registerWireGuardInvite(config, seed.name, { ...peer, name: "other", public_key: "key-3" }, endpoint, expiry);
+    config.terrarium_ovn_central_addresses = [tunnel];
+    const first = removeMemberAccess(config, tunnel, [seed.tunnel_ip]);
+    expect(first).toEqual({ peer: cidr, endpoints: [] });
+    expect(config.terrarium_ovn_central_addresses).toEqual([seed.tunnel_ip]);
+    expect(config.terrarium_cluster_peer_cidrs).toEqual([seed.tunnel_ip + "/32", other + "/32"]);
+    expect(config.terrarium_cluster_pending_peer_invites).toHaveLength(1);
+    expect(nextWireGuardTunnelIp(config)).toBe(tunnel);
+    expect(removeMemberAccess(config, other, [seed.tunnel_ip])).toEqual({ peer: other + "/32", endpoints: [endpoint] });
+    expect(config.terrarium_cluster_pending_peer_invites).toEqual([]);
   });
 });
