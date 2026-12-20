@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { TERRARIUM_ANSIBLE_PIP_PACKAGES } from "./ctl/ansible-runtime";
+import { BRIDGE_PACKAGES, TERRARIUM_ANSIBLE_PIP_PACKAGES } from "./ctl/ansible-runtime";
 
 const platforms = { x64: "manylinux2014_x86_64", arm64: "manylinux2014_aarch64" };
 type Arch = keyof typeof platforms;
@@ -25,9 +25,11 @@ function compileRuntime(dir: string, arch: Arch): void {
   run("bun", ["build", "--compile", `--target=bun-linux-${arch}`, "scripts/terrariumctl.ts",
     "--outfile", join(dir, "dist", "terrariumctl")]);
   for (const version of ["312", "314"]) {
-    run("python3", ["-m", "pip", "download", "--dest", join(dir, "ansible-wheelhouse"),
+    const download = (packages: string[]) => run("python3", ["-m", "pip", "download", "--dest", join(dir, "ansible-wheelhouse"),
       "--only-binary=:all:", "--implementation", "cp", "--python-version", version,
-      "--abi", `cp${version}`, "--platform", platforms[arch], ...TERRARIUM_ANSIBLE_PIP_PACKAGES]);
+      "--abi", `cp${version}`, "--platform", platforms[arch], ...packages]);
+    download(TERRARIUM_ANSIBLE_PIP_PACKAGES);
+    download(BRIDGE_PACKAGES);
   }
 }
 

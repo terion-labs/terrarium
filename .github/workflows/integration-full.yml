@@ -142,11 +142,11 @@ jobs:
       TERRARIUM_PREVIOUS_VERSION: ${{ inputs.previous_tag }}
       TERRARIUM_REVISION: ${{ inputs.revision }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.release_preflight
         with:
           name: release-candidate
@@ -160,7 +160,7 @@ jobs:
           printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
           sha256sum -c SHA256SUMS
           echo "TERRARIUM_RELEASE_DIR=$PWD" >> "$GITHUB_ENV"
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - name: Install integration dependencies
         run: |
           sudo apt-get update
@@ -184,7 +184,7 @@ jobs:
           fi
       - name: Upload smoke integration output
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-smoke-output-${{ matrix.ubuntu }}
           path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json
@@ -239,11 +239,11 @@ jobs:
       TERRARIUM_PREVIOUS_VERSION: ${{ inputs.previous_tag }}
       TERRARIUM_REVISION: ${{ inputs.revision }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.release_preflight
         with:
           name: release-candidate
@@ -257,7 +257,7 @@ jobs:
           printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
           sha256sum -c SHA256SUMS
           echo "TERRARIUM_RELEASE_DIR=$PWD" >> "$GITHUB_ENV"
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - name: Install integration dependencies
         run: |
           sudo apt-get update
@@ -281,7 +281,7 @@ jobs:
           fi
       - name: Upload post-smoke integration output
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-post-smoke-output-${{ matrix.ubuntu }}
           path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json

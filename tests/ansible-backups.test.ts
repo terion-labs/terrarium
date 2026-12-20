@@ -18,7 +18,7 @@ describe("backup role", () => {
     const defaults = readFileSync(join(repoRoot, "ansible/roles/backups/defaults/main.yml"), "utf8");
     const tasks = readFileSync(join(repoRoot, "ansible/roles/backups/tasks/main.yml"), "utf8");
 
-    expect(defaults).toContain('terrarium_awscli_version: "2.34.41"');
+    expect(defaults).toContain('terrarium_awscli_version: "2.44.5"');
     expect(defaults).toContain("terrarium_awscli_download_dir: /var/lib/terrarium/downloads/awscli");
     expect(defaults).toContain("terrarium_awscli_stage_dir: /var/lib/terrarium/staging/awscli");
     expect(defaults).toContain("terrarium_awscli_sha256:");
