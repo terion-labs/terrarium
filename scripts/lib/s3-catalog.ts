@@ -24,7 +24,6 @@ export function s3Connection(config: Record<string, unknown>) {
     AWS_RETRY_MODE: "standard",
     AWS_MAX_ATTEMPTS: "5",
     AWS_DEFAULT_REGION: configString(config, "terrarium_s3_region", "us-east-1"),
-    AWS_CLI_ERROR_FORMAT: "json",
     AWS_PAGER: ""
   };
   const key = configString(config, "terrarium_s3_access_key");
@@ -156,6 +155,18 @@ export class S3Catalog {
     for (const v of version ? [version] : [3, 2]) {
       try {
         const key = `${this.s3.prefix}/manifests-v${v}/${id}.json`;
+        const direct = await this.signedRequest(key);
+        if (direct) {
+          if (direct.status === 404 && !direct.body.includes("<Code>NoSuchBucket</Code>")) continue;
+          if (direct.status !== 200) throw new Error("Cannot inspect S3 manifest. HTTP " + direct.status);
+          let manifest: unknown;
+          try {
+            manifest = JSON.parse(direct.body);
+          } catch {
+            throw new Error("Invalid S3 manifest JSON");
+          }
+          return this.validate(manifest, id, v);
+        }
         const result = await this.request("get-object", ["--key", key, file]);
         if (result.exitCode) {
           if (["404", "NoSuchKey", "NotFound"].includes(s3Code(result))) continue;
@@ -232,32 +243,37 @@ export class S3Catalog {
     return chain;
   }
 
-  private async create(key: string, json: string): Promise<boolean> {
-    // A number of compatible services return a bodyless HTTP 412 which
-    // the CLI can turn into a generic exit 255. Check the status directly
-    // for configured endpoints. Preserve CLI credential discovery for IAM.
+  // Some S3-compatible services return bodyless 404/412 responses. The
+  // CLI can report either as exit 255, indistinguishable from transport
+  // failures. Use HTTP status for small catalog objects when credentials
+  // are explicit and retain CLI credential discovery for IAM.
+  private async signedRequest(key: string, json?: string) {
     const { endpoint, bucket, env } = this.s3;
-    if (endpoint && env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) {
-      let status: number;
-      try {
-        const client = new Bun.S3Client({
-          endpoint, bucket, region: env.AWS_DEFAULT_REGION,
-          accessKeyId: env.AWS_ACCESS_KEY_ID, secretAccessKey: env.AWS_SECRET_ACCESS_KEY
-        });
-        const url = client.presign(key, { method: "PUT", expiresIn: 120 });
-        const response = await fetch(url, {
-          method: "PUT", body: json, headers: { "If-None-Match": "*" },
-          redirect: "error", signal: AbortSignal.timeout(60000)
-        });
-        status = response.status;
-        await response.body?.cancel();
-      } catch {
-        // Fetch errors may include the signed URL. Never log it.
-        throw new Error("Cannot confirm conditional S3 write. Check connectivity and retry.");
-      }
-      if (status === 412) return false;
-      if (status === 200 || status === 201 || status === 204) return true;
-      throw new Error("Conditional S3 write failed with HTTP " + status);
+    if (!endpoint || !env.AWS_ACCESS_KEY_ID || !env.AWS_SECRET_ACCESS_KEY) return;
+    const method = json === undefined ? "GET" : "PUT";
+    try {
+      const client = new Bun.S3Client({
+        endpoint, bucket, region: env.AWS_DEFAULT_REGION,
+        accessKeyId: env.AWS_ACCESS_KEY_ID, secretAccessKey: env.AWS_SECRET_ACCESS_KEY
+      });
+      const url = client.presign(key, { method, expiresIn: 120 });
+      const response = await fetch(url, {
+        method, body: json, headers: method === "PUT" ? { "If-None-Match": "*" } : {},
+        redirect: "error", signal: AbortSignal.timeout(60000)
+      });
+      return { status: response.status, body: await response.text() };
+    } catch {
+      // Fetch errors may include the signed URL. Never log it.
+      throw new Error("Cannot confirm S3 catalog request. Check connectivity and retry.");
+    }
+  }
+
+  private async create(key: string, json: string): Promise<boolean> {
+    const direct = await this.signedRequest(key, json);
+    if (direct) {
+      if (direct.status === 412) return false;
+      if ([200, 201, 204].includes(direct.status)) return true;
+      throw new Error("Conditional S3 write failed with HTTP " + direct.status);
     }
     const file = join(this.work, randomUUID());
     writeFileSync(file, json, { mode: 0o600 });

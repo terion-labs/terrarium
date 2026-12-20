@@ -247,7 +247,9 @@ test("configured S3 uses conditional PUT and distinguishes a bodyless preconditi
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
       const { pathname, searchParams } = new URL(request.url);
-      if (!searchParams.has("X-Amz-Signature") || request.headers.get("If-None-Match") !== "*") return new Response(null, { status: 400 });
+      if (!searchParams.has("X-Amz-Signature")) return new Response(null, { status: 400 });
+      if (request.method === "GET") return new Response(null, { status });
+      if (request.headers.get("If-None-Match") !== "*") return new Response(null, { status: 400 });
       calls.push(request.method + " " + pathname + " " + await request.text());
       return new Response(null, { status: calls.length === 1 ? 200 : status });
     }
@@ -259,10 +261,13 @@ test("configured S3 uses conditional PUT and distinguishes a bodyless preconditi
     }), tmpdir());
     await catalog.checkConditionalWrites();
     expect(calls).toEqual(["PUT /fixture/terrarium/probes/conditional-create one", "PUT /fixture/terrarium/probes/conditional-create two"]);
+    status = 404;
+    expect(await catalog.get("missing")).toBeUndefined();
     status = 403;
+    await expect(catalog.get("private")).rejects.toThrow("HTTP 403");
     await expect(catalog.checkConditionalWrites()).rejects.toThrow(/^Conditional S3 write failed with HTTP 403$/);
     status = 302;
-    await expect(catalog.checkConditionalWrites()).rejects.toThrow(/^(Conditional S3 write failed with HTTP 302|Cannot confirm conditional S3 write. Check connectivity and retry.)$/);
+    await expect(catalog.checkConditionalWrites()).rejects.toThrow(/^(Conditional S3 write failed with HTTP 302|Cannot confirm S3 catalog request. Check connectivity and retry.)$/);
   } finally {
     server.stop(true);
   }
