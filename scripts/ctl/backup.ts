@@ -1,4 +1,4 @@
-import { directoryHasEntries, restoreCommandRunners, prepareRootfsDirectoryForLxdRecover, mountRootfsDatasetForLxdRecover, type CommandRunner, type RestoreCommandRunners } from "../lib/recovery-rootfs";
+import { directoryHasEntries, prepareRootfsDirectoryForLxdRecover, mountRootfsDatasetForLxdRecover, type CommandRunner } from "../lib/recovery-rootfs";
 export { prepareRootfsDirectoryForLxdRecover, mountRootfsDatasetForLxdRecover } from "../lib/recovery-rootfs";
 import { rewriteBackupYaml } from "../lib/recovery-metadata";
 export { rewriteRecoveredBackupMetadata, rewriteBackupYaml } from "../lib/recovery-metadata";
@@ -185,51 +185,6 @@ async function mountRecoveredDataset(targetDataset: string, mountPath: string): 
 
 async function zfsDatasetExists(dataset: string, runCommand: CommandRunner = runAllowFailure): Promise<boolean> {
   return (await runCommand(["zfs", "list", "-H", dataset])).exitCode === 0;
-}
-
-async function zfsSnapshotExists(snapshot: string, runCommand: CommandRunner = runAllowFailure): Promise<boolean> {
-  return (await runCommand(["zfs", "list", "-H", "-t", "snapshot", snapshot])).exitCode === 0;
-}
-
-export function rollbackSnapshotsForDatasetTree(snapshot: string, availableSnapshots: string[]): string[] {
-  const snapshotMarker = snapshot.indexOf("@");
-  if (snapshotMarker === -1) {
-    throw new Error(`invalid ZFS snapshot name: ${snapshot}`);
-  }
-
-  const dataset = snapshot.slice(0, snapshotMarker);
-  const snapshotSuffix = snapshot.slice(snapshotMarker);
-  const descendants = availableSnapshots
-    .map((item) => item.trim())
-    .filter((item) => item.startsWith(`${dataset}/`) && item.endsWith(snapshotSuffix))
-    .sort((left, right) => right.split("/").length - left.split("/").length || right.localeCompare(left));
-
-  return [...descendants, snapshot];
-}
-
-export async function cloneRootfsSnapshotIfPresent(
-  sourceDataset: string,
-  snapshot: string,
-  targetDataset: string,
-  targetMountPath: string,
-  runners: RestoreCommandRunners = {}
-): Promise<boolean> {
-  const snapshotMarker = snapshot.indexOf("@");
-  if (snapshotMarker === -1) {
-    throw new Error(`invalid ZFS snapshot name: ${snapshot}`);
-  }
-
-  const { run, runRequired } = restoreCommandRunners(runners);
-  const childSnapshot = `${sourceDataset}/rootfs${snapshot.slice(snapshotMarker)}`;
-  if (!(await zfsSnapshotExists(childSnapshot, run))) {
-    return false;
-  }
-
-  const rootfsDataset = `${targetDataset}/rootfs`;
-  const rootfsPath = join(targetMountPath, "rootfs");
-  await runRequired(["zfs", "clone", "-o", `mountpoint=${rootfsPath}`, childSnapshot, rootfsDataset]);
-  console.log(success(`Cloned rootfs snapshot ${childSnapshot} to ${rootfsDataset}`));
-  return true;
 }
 
 async function recoverAsNewInstance(pool: string, sourceName: string, targetDataset: string, newName: string): Promise<void> {

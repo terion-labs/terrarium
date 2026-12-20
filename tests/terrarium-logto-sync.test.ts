@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   buildLocalIdpOutputs,
@@ -1002,11 +1001,5 @@ describe("terrarium local Logto sync", () => {
       ["/snap/bin/lxc", "config", "set", "oidc.client.secret", "lxd-secret"]
     ]);
     expect(withoutSecret.some((cmd) => cmd.includes("oidc.client.secret"))).toBe(false);
-  });
-
-  test("can allocate and clean a temporary directory in the test environment", () => {
-    const dir = mkdtempSync(join(tmpdir(), "terrarium-logto-sync-test-"));
-    rmSync(dir, { recursive: true, force: true });
-    expect(true).toBe(true);
   });
 });

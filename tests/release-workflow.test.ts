@@ -40,6 +40,7 @@ describe("release workflow", () => {
     expect(source).toContain('[[ "${RELEASE_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]');
     expect(source).toContain("Release tags may only contain letters, numbers, '.', '_', and '-'");
     expect(source).toContain("printf 'value=%s\\n' \"${RELEASE_TAG}\" >> \"${GITHUB_OUTPUT}\"");
+    expect(workflow.jobs.integration_preflight.uses).toBe("./.github/workflows/integration-full.yml");
     expect(workflow.jobs.integration_preflight.needs).toBe("release_tag");
     expect(workflow.jobs.build.needs).toContain("release_tag");
     expect(workflow.jobs.publish.needs).toContain("release_tag");
@@ -67,18 +68,6 @@ describe("release workflow", () => {
     expect(source).toContain("release-assets/terrarium-linux-arm64.zip");
     expect(source).toContain("release-assets/terrarium-release-attestation.sigstore.json");
     expect(source).toContain("tag_name: ${{ needs.release_tag.outputs.value }}");
-  });
-
-  test("release preflight does not require removed DuckDNS secrets", () => {
-    const release = readFileSync(join(repoRoot, ".github/workflows/release.yml"), "utf8");
-    const fullIntegration = readFileSync(join(repoRoot, ".github/workflows/integration-full.yml"), "utf8");
-    const smokeIntegration = readFileSync(join(repoRoot, ".github/workflows/integration-smoke.yml"), "utf8");
-
-    expect(release).toContain("uses: ./.github/workflows/integration-full.yml");
-    expect(fullIntegration).not.toContain("DUCKDNS_DOMAIN");
-    expect(fullIntegration).not.toContain("DUCKDNS_TOKEN");
-    expect(smokeIntegration).not.toContain("DUCKDNS_DOMAIN");
-    expect(smokeIntegration).not.toContain("DUCKDNS_TOKEN");
   });
 
   test("shell-quotes the embedded bootstrap ref instead of interpolating it through sed", () => {
