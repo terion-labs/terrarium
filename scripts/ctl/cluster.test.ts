@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parse } from "yaml";
 import {
   addressCandidatesFromIpJson,
@@ -38,6 +41,34 @@ function encodeWireGuardBundle(value: unknown): string {
 }
 
 describe("terrariumctl cluster", () => {
+  test.each([["move", "app", "target"], ["evacuate", "seed", "--yes"]])(
+    "%s refuses ephemeral workloads before LXD can stop them",
+    (action, first, second) => {
+      const dir = mkdtempSync(join(tmpdir(), "trm-cluster-"));
+      try {
+        const fake = join(dir, "lxc");
+        const history = join(dir, "commands");
+        const instance = { name: "app", location: "seed", type: "container", ephemeral: true, status: "Running" };
+        writeFileSync(fake, `#!/bin/sh
+echo "$*" >> "$HISTORY"
+case "$*" in
+  'query /1.0/instances/app?project=default') echo '${JSON.stringify(instance)}' ;;
+  'query /1.0/instances?recursion=1&project=default') echo '${JSON.stringify([instance])}' ;;
+  *) exit 58 ;;
+esac
+`, { mode: 0o700 });
+        const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "../terrariumctl.ts"), "cluster", action, first, second], {
+          cwd: dir, timeout: 5_000, env: { PATH: process.env.PATH, TERRARIUM_LXC_BIN: fake, HISTORY: history }
+        });
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr.toString()).toContain("ephemeral");
+        expect(readFileSync(history, "utf8").trim()).toMatch(/^query [^\n]+$/);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
   test("normalizes cluster listener endpoints", () => {
     expect(normalizeClusterEndpoint("10.0.0.10")).toBe("10.0.0.10:8443");
     expect(normalizeClusterEndpoint("10.0.0.10:9443")).toBe("10.0.0.10:9443");

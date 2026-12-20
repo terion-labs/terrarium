@@ -74,7 +74,7 @@ async function checkRemoval(name: string, options: PreviewOptions, run: LxdRunne
   const guest = await readInstance(name, run);
   assertLease(guest, options.owner);
   const config = guest.config;
-  if (!config["volatile.uuid"] || !options.id || !options.revision || config[PREVIEW] !== options.id || config[LEASE] !== options.id ||
+  if (!options.id || !options.revision || config[PREVIEW] !== options.id || config[LEASE] !== options.id ||
       config["user.terrarium.revision"] !== options.revision) throw new Error("Preview ID or revision differs. Refusing stale cleanup.");
   const roots = Object.values(guest.expanded_devices).filter(device => device.type === "disk" && device.path === "/");
   if (roots.length !== 1 || roots[0].source) throw new Error("Cannot verify the preview root disk.");
@@ -96,7 +96,7 @@ export async function removePreview(name: string, options: PreviewOptions, run =
     await lxcCommand(["stop", name, "--timeout", "30"], { timeoutMs: 45_000 }, run);
   }
   const after = await checkRemoval(name, options, run);
-  if (after.status.toLowerCase() !== "stopped" || !before.config["volatile.uuid"] || before.config["volatile.uuid"] !== after.config["volatile.uuid"]) {
+  if (after.status.toLowerCase() !== "stopped" || before.config["volatile.uuid"] !== after.config["volatile.uuid"]) {
     throw new Error("Preview identity or state changed. Refusing deletion.");
   }
   await lxcCommand(["delete", name], { timeoutMs: 120_000 }, run);
