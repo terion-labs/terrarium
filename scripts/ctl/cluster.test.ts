@@ -85,23 +85,12 @@ esac
     expect(() => assertClusterSeed({ terrarium_cluster_wireguard_enabled: true }, standalone)).toThrow("standalone");
   });
 
-  test("renders a deterministic LXD join preseed", () => {
-    const preseed = parse(
-      buildJoinPreseed({
-        serverAddress: "10.0.0.20:8443",
-        clusterToken: "token-123",
-        storagePool: "terrarium"
-      })
-    ) as Record<string, any>;
-
-    expect(preseed.cluster.enabled).toBe(true);
-    expect(preseed.cluster.server_address).toBe("10.0.0.20:8443");
-    expect(preseed.cluster.cluster_token).toBe("token-123");
-    expect(preseed.cluster.member_config).toContainEqual({
-      entity: "storage-pool",
-      name: "terrarium",
-      key: "source",
-      value: "terrarium"
+  test("joins with a token without overriding the pre-registered pool's member-specific source", () => {
+    const preseed = parse(buildJoinPreseed({ serverAddress: "10.0.0.20:8443", clusterToken: "token-123" }));
+    expect(preseed.cluster).toEqual({
+      enabled: true,
+      server_address: "10.0.0.20:8443",
+      cluster_token: "token-123"
     });
   });
 
