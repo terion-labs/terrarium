@@ -46,6 +46,12 @@ readback in its own temporary prefix before provisioning any hosts. Dispatch
 it with `only=s3` for that check alone. The runner removes its test objects
 after the probe. Full runs also check the installed CLI on both Ubuntu versions.
 
+All cloud workflows share three two-server allocations across branches. Each
+Ubuntu version has a smoke allocation, and the two post-smoke jobs take turns
+using the third. Let an active run finish cleanup. GitHub can replace a pending
+job if another run requests the same allocation. Local runs and resources
+retained for debugging also count against the provider quota.
+
 Flags:
 
 - `--suite smoke|full` selects the smoke or full suite.

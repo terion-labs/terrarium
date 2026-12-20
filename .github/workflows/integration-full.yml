@@ -120,7 +120,7 @@ jobs:
     timeout-minutes: 360
     if: ${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'smoke' }}
     concurrency:
-      group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-smoke-${{ matrix.ubuntu }}
+      group: terrarium-integration-smoke-${{ matrix.ubuntu }}
       cancel-in-progress: false
     env:
       HCLOUD_IMAGE: ubuntu-${{ matrix.ubuntu }}
@@ -218,7 +218,7 @@ jobs:
     timeout-minutes: 360
     if: ${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'full' }}
     concurrency:
-      group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-post-smoke-${{ matrix.ubuntu }}
+      group: terrarium-integration-post-smoke
       cancel-in-progress: false
     env:
       HCLOUD_IMAGE: ubuntu-${{ matrix.ubuntu }}

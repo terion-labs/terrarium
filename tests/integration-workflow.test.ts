@@ -47,12 +47,14 @@ describe("integration workflows", () => {
     );
     expect(fullSmoke.env.TERRARIUM_INTEGRATION_OUTPUT_DIR).toBe("${{ github.workspace }}/tests/integration/output/smoke-${{ matrix.ubuntu }}");
     expect(postSmoke.env.TERRARIUM_INTEGRATION_OUTPUT_DIR).toBe("${{ github.workspace }}/tests/integration/output/post-smoke-${{ matrix.ubuntu }}");
-    expect(fullSmoke.concurrency.group).toBe("terrarium-integration-${{ github.workflow }}-${{ github.ref }}-smoke-${{ matrix.ubuntu }}");
-    expect(postSmoke.concurrency.group).toBe("terrarium-integration-${{ github.workflow }}-${{ github.ref }}-post-smoke-${{ matrix.ubuntu }}");
 
     expect(smoke.env.TERRARIUM_INTEGRATION_SLUG).toBe("gha-${{ github.run_id }}-${{ github.run_attempt }}-smoke-${{ matrix.ubuntu }}");
     expect(smoke.env.TERRARIUM_INTEGRATION_IP_DNS_DOMAIN).toBe("${{ vars.TERRARIUM_INTEGRATION_IP_DNS_DOMAIN || 'nip.io' }}");
-    expect(smoke.concurrency.group).toBe("terrarium-integration-${{ github.workflow }}-${{ github.ref }}-smoke-${{ matrix.ubuntu }}");
+    // Standalone, full and release jobs draw on the same six-host allocation.
+    expect(smoke.concurrency).toEqual(fullSmoke.concurrency);
+    expect(fullSmoke.concurrency).toEqual({ group: "terrarium-integration-smoke-${{ matrix.ubuntu }}", "cancel-in-progress": false });
+    expect(postSmoke.concurrency).toEqual({ group: "terrarium-integration-post-smoke", "cancel-in-progress": false });
+    expect(postSmoke.strategy["max-parallel"]).toBe(1);
 
     for (const job of [fullSmoke, postSmoke, smoke]) {
       for (const [key, value] of Object.entries(job.env)) {
