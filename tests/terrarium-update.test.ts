@@ -2,11 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checksumForReleaseAsset, prepareCandidate } from "../scripts/ctl/update";
+import { checksumForReleaseAsset, prepareCandidate, validateReleaseIdentity } from "../scripts/ctl/update";
 import { activateRelease, activationState, exchangePaths } from "../scripts/ctl/activation";
 
 const paths: string[] = [];
-afterEach(() => { for (const p of paths.splice(0)) rmSync(p, { recursive: true, force: true }); });
+afterEach(() => {
+  for (const p of paths.splice(0)) rmSync(p, { recursive: true, force: true });
+});
 
 function fixture() {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "update-test-")));
@@ -22,14 +24,20 @@ function fixture() {
   }
   writeFileSync(cli, "old");
   const commands: string[][] = [];
-  const run = async (cmd: string[]) => { commands.push(cmd); return ""; };
+  const run = async (cmd: string[]) => {
+    commands.push(cmd);
+    return "";
+  };
   const prepare = (candidate: string) => prepareCandidate(source, candidate, "version: 1", run, async () => {});
   const apply = async () => {};
-  const exchange = process.platform === "linux" ? exchangePaths : (a: string, b: string) => {
-    renameSync(a, a + ".tmp");
-    renameSync(b, a);
-    renameSync(a + ".tmp", b);
-  };
+  const exchange =
+    process.platform === "linux"
+      ? exchangePaths
+      : (a: string, b: string) => {
+          renameSync(a, a + ".tmp");
+          renameSync(b, a);
+          renameSync(a + ".tmp", b);
+        };
   const wheels = () => {
     mkdirSync(join(source, "ansible-wheelhouse"));
     writeFileSync(join(source, "ansible-wheelhouse/fixture.whl"), "fixture");
@@ -42,17 +50,22 @@ describe("terrarium update command", () => {
     test(stage + " leaves old installation usable", async () => {
       const f = fixture();
       if (stage !== "missing wheels") f.wheels();
-      await expect(activateRelease({
-        ...f,
-        prepare: candidate => prepareCandidate(f.source, candidate, "version: 1", f.run, async () => {
-          if (stage === "disk full" || stage === "Galaxy unavailable") throw new Error(stage);
-        }),
-        exchange: (a, b) => {
-          f.exchange(a, b);
-          if (stage === "interrupted switch" && realpathSync(a) !== a) throw new Error(stage);
-        },
-        apply: async () => { throw new Error(stage); }
-      })).rejects.toThrow(stage === "missing wheels" ? "wheelhouse" : stage);
+      await expect(
+        activateRelease({
+          ...f,
+          prepare: (candidate) =>
+            prepareCandidate(f.source, candidate, "version: 1", f.run, async () => {
+              if (stage === "disk full" || stage === "Galaxy unavailable") throw new Error(stage);
+            }),
+          exchange: (a, b) => {
+            f.exchange(a, b);
+            if (stage === "interrupted switch" && realpathSync(a) !== a) throw new Error(stage);
+          },
+          apply: async () => {
+            throw new Error(stage);
+          }
+        })
+      ).rejects.toThrow(stage === "missing wheels" ? "wheelhouse" : stage);
       expect(readFileSync(f.cli, "utf8")).toBe("old");
       expect(readFileSync(join(f.root, "dist/terrariumctl"), "utf8")).toBe("old");
       expect(existsSync(activationState(f.root).lock)).toBe(false);
@@ -62,7 +75,10 @@ describe("terrarium update command", () => {
   test("incoming runtime metadata selects the Python pin and activation retains the previous tree", async () => {
     const f = fixture();
     f.wheels();
-    writeFileSync(join(f.source, "runtime.json"), JSON.stringify({ arch: process.arch, packages: ["ansible==13.8.0", "passlib==1.7.4"] }));
+    writeFileSync(
+      join(f.source, "runtime.json"),
+      JSON.stringify({ arch: process.arch, packages: ["ansible==13.8.0", "passlib==1.7.4"] })
+    );
     const previous = await activateRelease(f);
     expect(f.commands.flat()).toContain("ansible==13.8.0");
     expect(f.commands.flat()).toContain("--no-index");
@@ -79,9 +95,12 @@ describe("terrarium update command", () => {
   test("concurrent activation is blocked before touching the running tree", async () => {
     const f = fixture();
     f.wheels();
-    await activateRelease({ ...f, apply: async () => {
-      await expect(activateRelease(f)).rejects.toThrow("in progress");
-    }});
+    await activateRelease({
+      ...f,
+      apply: async () => {
+        await expect(activateRelease(f)).rejects.toThrow("in progress");
+      }
+    });
   });
 
   test("parses release checksum lines for the selected asset only", () => {
@@ -94,4 +113,56 @@ describe("terrarium update command", () => {
     expect(checksumForReleaseAsset(checksums, "terrarium-linux-x64.zip")).toBe("a".repeat(64));
     expect(() => checksumForReleaseAsset(checksums, "terrarium-linux-riscv64.zip")).toThrow("missing checksum");
   });
+});
+
+test("a replaced release pointer never deletes the original installation or clears the recovery journal", async () => {
+  const f = fixture();
+  f.wheels();
+  await expect(
+    activateRelease({
+      ...f,
+      apply: async () => {
+        renameSync(f.root, f.root + ".displaced");
+        mkdirSync(f.root);
+        throw new Error("interrupted");
+      }
+    })
+  ).rejects.toThrow("Keep both trees");
+  const journal = JSON.parse(readFileSync(join(activationState(f.root).lock, "activation.json"), "utf8"));
+  expect(readFileSync(join(journal.previous, "dist", "terrariumctl"), "utf8")).toBe("old");
+  expect(readFileSync(journal.savedCli, "utf8")).toBe("old");
+  await expect(activateRelease(f)).rejects.toThrow();
+});
+
+test("a failed helper after the reverse exchange still restores the old CLI", async () => {
+  const f = fixture();
+  f.wheels();
+  let switches = 0;
+  await expect(
+    activateRelease({
+      ...f,
+      exchange: (a, b) => {
+        f.exchange(a, b);
+        if (++switches === 2) throw new Error("interrupted after repair");
+      },
+      apply: async () => {
+        throw new Error("host failed");
+      }
+    })
+  ).rejects.toThrow("host failed");
+  expect(readFileSync(f.cli, "utf8")).toBe("old");
+  expect(readFileSync(join(f.root, "dist/terrariumctl"), "utf8")).toBe("old");
+  expect(existsSync(activationState(f.root).lock)).toBeFalse();
+});
+
+test("incoming release tag mismatch and invalid saved config fail without printing private YAML", async () => {
+  const f = fixture();
+  f.wheels();
+  writeFileSync(join(f.source, "release.json"), JSON.stringify({ tag: "1.0.1", revision: "a".repeat(40) }));
+  validateReleaseIdentity(f.source, "1.0.1");
+  expect(() => validateReleaseIdentity(f.source, "1.0.2")).toThrow("requested version");
+  await expect(
+    activateRelease({ ...f, prepare: (target) => prepareCandidate(f.source, target, "key: [private-value", f.run) })
+  ).rejects.toThrow(/^Invalid Terrarium YAML configuration$/);
+  expect(f.commands).toBeEmpty();
 });

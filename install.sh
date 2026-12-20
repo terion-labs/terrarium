@@ -259,11 +259,11 @@ run_terrariumctl_install() {
     return
   fi
 
-  local tty_fd
+  local tty_fd status=0
   if { exec {tty_fd}</dev/tty; } 2>/dev/null; then
-    TERRARIUM_BUNDLE_DIR="${bundle_dir}" TERRARIUM_REPO_URL="${REPO_URL}" "${terrariumctl}" install --ref "${ref}" "$@" <&"${tty_fd}"
+    TERRARIUM_BUNDLE_DIR="${bundle_dir}" TERRARIUM_REPO_URL="${REPO_URL}" "${terrariumctl}" install --ref "${ref}" "$@" <&"${tty_fd}" || status=$?
     exec {tty_fd}<&-
-    return
+    return "$status"
   fi
 
   die "interactive install requires a TTY; run this from an interactive shell or pass --non-interactive with full configuration"
