@@ -3,6 +3,7 @@
 import { strict as assert } from "node:assert";
 import { mkdtempSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { prepareJoinStorage } from "../../../scripts/ctl/join-storage";
 import { applyStorage, planStorage, type StorageHost } from "../../../scripts/lib/storage-plan";
 import { activePools, DEFAULT_POOL, localPool, storageCommand } from "../../../scripts/lib/local-pool";
 
@@ -64,6 +65,12 @@ try {
   assert.equal(identity.source, loop + "p2");
   assert.equal(await first(), before);
   assert.equal(await run(["lsblk", "-bdnro", "SIZE", identity.source]), String(32 * 2 ** 30));
+  assert.deepEqual(await localPool(DEFAULT_POOL, run), identity);
+  // The first call registers the pool. A retry must accept that exact
+  // registration without provisioning a second pool or changing its GUID.
+  backing();
+  await prepareJoinStorage(identity, true, run);
+  await prepareJoinStorage(identity, true, run);
   assert.deepEqual(await localPool(DEFAULT_POOL, run), identity);
   backing();
   await run(["zpool", "destroy", DEFAULT_POOL]);

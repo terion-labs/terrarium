@@ -28,12 +28,17 @@ jobs:
             sudo apt-get install -y "linux-modules-extra-$(uname -r)"
           fi
           sudo modprobe zfs
-      - name: Allocate free space after a disposable GPT partition
+          if ! snap list lxd >/dev/null 2>&1; then
+            sudo snap install lxd --channel=latest/stable
+          fi
+          sudo /snap/bin/lxd waitready --timeout=120
+          sudo /snap/bin/lxc version
+      - name: Allocate disposable GPT storage and prepare it for an LXD join
         env:
           HOST_KIND: ${{ runner.environment }}
         run: |
           test "$HOST_KIND" = github-hosted
-          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$RUNNER_TEMP" TRM_RECOVERY_RUNNER="$HOST_KIND" \
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TRM_RECOVERY_RUNNER="$HOST_KIND" \
             "$(command -v bun)" run tests/integration/recovery/partition.ts
       - name: Export and reconstruct paired ZFS snapshots
         env:
