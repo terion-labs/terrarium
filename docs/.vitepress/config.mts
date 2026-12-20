@@ -1,16 +1,6 @@
 import { defineConfig } from "vitepress";
 
-function resolveBase(): string {
-  const raw = (process.env.TERRARIUM_DOCS_BASE ?? "/terrarium/").trim();
-  if (!raw || raw === "/") {
-    return "/";
-  }
-  if (raw.startsWith("//") || /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
-    throw new Error("TERRARIUM_DOCS_BASE must be a root-relative path");
-  }
-  const withLeadingSlash = raw.startsWith("/") ? `/${raw.replace(/^\/+/, "")}` : `/${raw}`;
-  return withLeadingSlash.endsWith("/") ? withLeadingSlash : `${withLeadingSlash}/`;
-}
+import { resolveBase } from "./base";
 
 function resolveGoogleAnalyticsHead() {
   const googleAnalyticsId = process.env.TERRARIUM_DOCS_GA_ID?.trim();

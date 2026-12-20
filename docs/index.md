@@ -3,8 +3,8 @@ layout: home
 
 hero:
   name: Terrarium
-  text: Complex infrastructure made incredibly simple. Turn any VPS into a secure, forgiving home for your apps and AI agents.
-  tagline: Give each workload its own container or Linux virtual machine, keep everything private by default, and publish only what you need. With built-in web dashboards, automated SSL, single sign-on, and a time machine to undo mistakes, managing your server has never been simpler.
+  text: Private workspaces for apps and agents
+  tagline: Run containers and Linux VMs on Ubuntu, publish selected services and recover from ZFS snapshots. Start with Ubuntu 24.04 or 26.04 and SSH access.
   image:
     src: ./banner.webp
     alt: Terrarium
@@ -20,38 +20,19 @@ hero:
       link: /security
 
 features:
-  - title: 🔐 Security Made Simple
-    details: Terrarium hardens your VPS automatically. Your apps sit in a private network, safe from internet noise and random scans. You only expose what you explicitly choose to publish.
-  - title: ⏪ The Built-In Time Machine
-    details: Never fear a broken update again. ZFS snapshots let you roll your environments backward in small steps. Made a mistake? Just rewind. Off-site S3 backups offer total peace of mind.
-  - title: 🌐 Effortless Publishing
-    details: Route your apps to the web through Traefik with automatic SSL certificates. Lock down private dashboards and tools with built-in Single Sign-On (OIDC).
-  - title: 🖥️ Visual Dashboards
-    details: You don't have to live in the terminal. Manage your server, instances, and network traffic through beautiful, built-in web interfaces like Cockpit and the LXD UI.
-  - title: 🤖 Perfect for AI Agents
-    details: Give autonomous agents like OpenClaw or Hermes a real environment to work in. If they make a mess, your host stays safe, and you can instantly reset their sandbox.
-  - title: 🐳 Beyond Basic Docker
-    details: Run multi-service Compose stacks, databases, and background workers in isolated LXC containers instead of tangling everything together on your host OS.
+  - title: Start private
+    details: Launch a workload on an isolated network. Give it a public URL only when you are ready.
+    link: /getting-started/creating-first-instance
+    linkText: Create a workspace
+  - title: Test a restore
+    details: Recover a separate copy, check its files and verify the application before replacing a running workload.
+    link: /operations/backups-and-restore
+    linkText: Try recovery
+  - title: Check host health
+    details: Inspect placement, resource limits and backup freshness from the command line. Use the same checks in automation.
+    link: /reference/terrariumctl#operational-checks
+    linkText: Inspect a workload
 ---
-
-<div class="terrarium-home-grid">
-  <section class="terrarium-panel terrarium-panel-accent">
-    <p class="terrarium-eyebrow">Why you'll love it</p>
-    <h2>One server. Total isolation. Zero stress.</h2>
-    <p>
-      Managing a server shouldn't require a PhD in systems engineering. Terrarium is built for tech enthusiasts who want the power of a dedicated VPS without the anxiety of breaking it. Every app, AI agent, or development environment gets its own container or Linux virtual machine. The host stays pristine, and recovery is as easy as clicking "undo".
-    </p>
-  </section>
-
-  <section class="terrarium-panel">
-    <p class="terrarium-eyebrow">The Terrarium Difference</p>
-    <ul class="terrarium-checklist">
-      <li><strong>Mistake-proof:</strong> If an agent breaks an environment, step back through automated snapshots instead of starting over.</li>
-      <li><strong>Clean organization:</strong> Keep complex databases, Redis caches, and web workers neatly bundled inside a single private container.</li>
-      <li><strong>Secure access:</strong> Host a browser-based IDE or internal dashboard and protect it with enterprise-grade Single Sign-On with just a label.</li>
-    </ul>
-  </section>
-</div>
 
 ## Safety by Default
 
@@ -104,7 +85,7 @@ It's advanced security without the complex configuration. You get to move fast a
 
   <section class="terrarium-panel">
     <p class="terrarium-eyebrow">What's Under the Hood?</p>
-    <h2>Powerful open-source tools, orchestrated beautifully.</h2>
+    <h2>Tools you can operate directly</h2>
     <ul class="terrarium-checklist">
       <li><a href="https://github.com/canonical/lxd">LXD</a> for Linux system containers and virtual machines</li>
       <li><a href="https://github.com/openzfs/zfs">OpenZFS</a> for instant snapshots and data integrity</li>

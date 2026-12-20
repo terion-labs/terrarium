@@ -54,6 +54,7 @@ jobs:
           bunx playwright install --with-deps chromium
           bun run build
           bun run docs:build
+          bun tests/docs-browser.ts
           cd ansible
           for attempt in 1 2 3 4; do
             if ansible-galaxy collection install -r requirements.yml; then

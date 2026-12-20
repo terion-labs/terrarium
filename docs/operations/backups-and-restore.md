@@ -47,7 +47,17 @@ Configure S3 during installation or with `trm set s3`. The hourly service export
 
 ```bash
 trm backup export
+```
+
+List the resulting recovery points.
+
+```bash
 trm backup list
+```
+
+Restore into a new guest and verify the application.
+
+```bash
 trm backup restore --source s3 --instance app --as-new app-recovered
 ```
 
