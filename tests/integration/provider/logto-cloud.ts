@@ -20,6 +20,12 @@ export type LogtoCloudProviderDeps = {
   generatePassword?: () => string;
 };
 
+class LogtoRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
 type TokenResponse = { access_token?: string; expires_in?: number };
 type LogtoRole = {
@@ -270,7 +276,7 @@ export class LogtoCloudProvider implements IntegrationOidcProvider {
       return {} as T;
     }
     if (!response.ok) {
-      throw new Error(`Logto ${method} ${path} failed with HTTP ${response.status}: ${this.redact(await response.text())}`);
+      throw new LogtoRequestError(response.status, `Logto ${method} ${path} failed with HTTP ${response.status}: ${this.redact(await response.text())}`);
     }
     return (await response.json()) as T;
   }
@@ -325,6 +331,24 @@ export class LogtoCloudProvider implements IntegrationOidcProvider {
     return listItems(await this.api<ListResult<LogtoRole>>("GET", "/roles", undefined, { page: "1", page_size: "100" }));
   }
 
+  private async createRole(slug: string, name: string): Promise<LogtoRole> {
+    // An upstream timeout may arrive after the role has been committed.
+    // A per-request marker prevents adopting a concurrent caller's role.
+    const description = "Terrarium integration role " + randomBytes(16).toString("hex");
+    const role = { name, description, customData: marker(slug) };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.api<LogtoRole>("POST", "/roles", role);
+      } catch (error) {
+        if (!(error instanceof LogtoRequestError) || ![502, 503, 504, 520, 522, 524].includes(error.status)) throw error;
+        await Bun.sleep(500 * (attempt + 1));
+        const found = (await this.listRoles()).find(existing => existing.name === name);
+        if (found?.description === description) return found;
+        if (found || attempt === 1) throw error;
+      }
+    }
+  }
+
   private async ensureRoles(slug: string, roleNames: string[], created: CreatedResource[], onProgress?: LogtoFixtureProgressHandler): Promise<Map<string, string>> {
     const existing = await this.listRoles();
     const byName = new Map<string, LogtoRole>();
@@ -340,11 +364,7 @@ export class LogtoCloudProvider implements IntegrationOidcProvider {
         roleIds.set(name, found.id);
         continue;
       }
-      const role = await this.api<LogtoRole>("POST", "/roles", {
-        name,
-        description: `Terrarium integration role ${name}`,
-        customData: marker(slug)
-      });
+      const role = await this.createRole(slug, name);
       if (!role.id) {
         throw new Error(`failed to create Logto role ${name}`);
       }

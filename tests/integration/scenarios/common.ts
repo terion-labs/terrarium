@@ -5,6 +5,7 @@ import { createHash, randomUUID, randomBytes } from "node:crypto";
 import { attestationFile } from "../../../scripts/release";
 import { IntegrationContext } from "../context";
 import type { ExternalOidcFixture, IntegrationIdpProvider, ManagedHost, VolumeRecord } from "../types";
+import { lastTaskLocation } from "../remote/task-location";
 import { SshHost } from "../remote/ssh";
 import { expectHttpBodyContains, readHttpsResponse, waitForHttpStatusResolved, type HttpsResponse } from "../assertions/http";
 import { expectLxdUi, expectManagementSurfaces, expectManagementUi, expectProtectedRouteMatrix } from "../assertions/browser";
@@ -270,7 +271,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     installCommand(context, host, args)
   ].join(" && ");
   await ssh.execDetached(command, remoteScriptPath, remoteStatusPath, remoteLogPath);
-  await waitForDetachedCommand(ssh, remoteStatusPath, 45 * 60 * 1000);
+  await waitForProvisioning(ssh, remoteStatusPath, remoteLogPath, 45 * 60 * 1000);
   await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm storage verify >/dev/null");
   if (options.idpMode !== "joiner") await ssh.exec("/usr/local/bin/trm status >/dev/null");
 }
@@ -923,6 +924,16 @@ export async function waitForDetachedCommand(host: SshHost, statusPath: string, 
   throw new Error("timed out waiting for remote command to finish");
 }
 
+async function waitForProvisioning(host: SshHost, statusPath: string, logPath: string, timeoutMs: number) {
+  try {
+    await waitForDetachedCommand(host, statusPath, timeoutMs);
+  } catch (error) {
+    const location = await lastTaskLocation(host, logPath).catch(() => undefined);
+    if (location) console.error("Last recognized Ansible task at " + location);
+    throw error;
+  }
+}
+
 export async function runDetachedRemoteCommand(host: SshHost, label: string, command: string, timeoutMs = 20 * 60 * 1000): Promise<void> {
   const id = randomUUID();
   const remoteBase = `/root/terrarium-${label}-${id}`;
@@ -933,7 +944,7 @@ export async function runDetachedRemoteCommand(host: SshHost, label: string, com
   // after bash opens it, with fallback cleanup if the launch itself fails.
   try {
     await host.execDetached(`rm -f -- "$0" || exit 1\n${command}`, scriptPath, statusPath, logPath);
-    await waitForDetachedCommand(host, statusPath, timeoutMs);
+    await waitForProvisioning(host, statusPath, logPath, timeoutMs);
   } finally {
     await host.execAllowFailure(`rm -f -- ${shellArg(scriptPath)}`, { timeoutMs: 20000 });
   }

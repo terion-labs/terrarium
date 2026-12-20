@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { waitForDetachedCommand } from "./integration/scenarios/common";
 import type { SshHost } from "./integration/remote/ssh";
+import { lastTaskLocation } from "./integration/remote/task-location";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 describe("integration scenario timeout guardrails", () => {
   test("reports the exit status without fetching sensitive installer logs", async () => {
@@ -18,4 +22,29 @@ describe("integration scenario timeout guardrails", () => {
     await expect(waitForDetachedCommand(host, "/root/command.exit", 0)).rejects.toThrow("timed out");
     expect(calls).toHaveLength(1);
   });
+});
+
+test("provisioning failures report only a checked-in Ansible task coordinate", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "terrarium-status-"));
+  const path = "/root/terrarium-install-full-file.log";
+  const log = join(tmp, "install.log");
+  try {
+    const host = {
+      async execAllowFailure(command: string) {
+        const proc = Bun.spawnSync(["bash", "-c", command.replace(path, log)]);
+        return { exitCode: proc.exitCode ?? 1, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+      }
+    };
+    writeFileSync(log, "TASK [first]\nTASK [Run Traefik sync after all dependent services are configured] ***\nfatal: secret\n");
+    expect(await lastTaskLocation(host, path)).toMatch(/^ansible\/site.yml:\d+$/);
+    writeFileSync(log, "TASK [base : Install terrariumctl] ***\nfatal: secret\n");
+    expect(await lastTaskLocation(host, path)).toMatch(/^ansible\/roles\/base\/tasks\/main.yml:\d+$/);
+    writeFileSync(log, "TASK [malformed private data] ***\nsecret\n");
+    expect(await lastTaskLocation(host, path)).toBeUndefined();
+    expect(await lastTaskLocation({ async execAllowFailure() {
+      return { exitCode: 0, stdout: "42\nsecret", stderr: "" };
+    } }, path)).toBeUndefined();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
