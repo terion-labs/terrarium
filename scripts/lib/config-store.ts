@@ -205,13 +205,16 @@ function writeClusterConfigDocument(content: string, expectedRevision?: string) 
   requestProject(project);
 }
 
-export function readConfigSnapshot(path: string) {
+export function readConfigSnapshot(path: string, options: { requireClusterStore?: boolean } = {}) {
   const backend = configuredBackend();
+  if (options.requireClusterStore && (backend === "file" || !shouldUseClusterStore(path))) {
+    throw new Error("Cluster reconciliation requires the LXD dqlite store.");
+  }
   if (backend !== "file" && shouldUseClusterStore(path)) {
     const document = contents(requestProject());
     if (document !== null)
       return { document, store: "LXD dqlite project " + TERRARIUM_CONFIG_PROJECT, revision: configRevision(document) };
-    if (backend === "lxd-dqlite") throw new Error("Terrarium config was not found in the LXD dqlite store");
+    if (options.requireClusterStore || backend === "lxd-dqlite") throw new Error("Terrarium config was not found in the LXD dqlite store");
     if (existsSync(path)) return { document: readFileSync(path, "utf8"), store: "file fallback", revision: "missing" };
   }
   if (!existsSync(path)) throw new Error("missing file: " + path);
@@ -295,9 +298,13 @@ export function importConfigFileToClusterStore(path: string, _prefix: string): v
   writeClusterConfigDocument(readFileSync(path, "utf8"), process.env.TERRARIUM_EXPECTED_REVISION);
 }
 
-export function exportClusterStoreToConfigFile(path: string, _prefix: string): boolean {
+export function exportClusterStoreToConfigFile(path: string, _prefix: string, expectedRevision?: string): boolean {
   const document = contents(requestProject());
   if (document === null) return false;
+  // A joining member may record only the exact shared configuration it applied.
+  if (expectedRevision && configRevision(document) !== expectedRevision) {
+    throw new Error("Configuration changed concurrently. Reload and retry.");
+  }
   writePrivateConfig(path, document);
   return true;
 }

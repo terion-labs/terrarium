@@ -10,6 +10,7 @@ import { configRevision, decodeConfig, readConfigSnapshot, writePrivateConfig } 
 export type ReconfigureOptions = {
   applyHardening?: boolean;
   backupsOnly?: boolean;
+  readOnlyClusterConfig?: boolean;
   expectedRevision?: string;
   expectedStorage?: PoolIdentity;
 };
@@ -26,7 +27,7 @@ export async function reconfigureCmd(options: ReconfigureOptions = {}): Promise<
   if (!existsSync(join(ansible, "site.yml"))) throw new Error(join(ansible, "site.yml") + " not found");
   if (!existsSync(join(root, "dist/terrariumctl")))
     throw new Error("Compiled Terrarium binary missing from " + root + "/dist. Rerun install.sh");
-  const saved = readConfigSnapshot(CONFIG_PATH);
+  const saved = readConfigSnapshot(CONFIG_PATH, { requireClusterStore: options.readOnlyClusterConfig });
   if (
     options.expectedRevision !== undefined &&
     options.expectedRevision !== saved.revision &&
@@ -50,7 +51,9 @@ export async function reconfigureCmd(options: ReconfigureOptions = {}): Promise<
       "-e",
       `@${tempConfigPath}`,
       "-e",
-      "terrarium_expected_revision=" + saved.revision
+      "terrarium_expected_revision=" + saved.revision,
+      "-e",
+      JSON.stringify({ terrarium_config_read_only: options.readOnlyClusterConfig === true })
     ];
     if (options.backupsOnly) args.push("--tags", "terrarium_backups");
     if (options.applyHardening === false) {

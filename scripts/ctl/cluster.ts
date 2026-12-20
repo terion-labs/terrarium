@@ -998,18 +998,6 @@ function mergeClusterPeerCidrs(config: MutableConfig, peerCidrs: string[]): stri
   return added;
 }
 
-function saveMergedClusterPeerCidrs(peerCidrs: string[]): boolean {
-  if (peerCidrs.length === 0) {
-    return false;
-  }
-  const config = loadMutableConfig();
-  if (mergeClusterPeerCidrs(config, peerCidrs).length === 0) {
-    return false;
-  }
-  saveMutableConfig(config);
-  return true;
-}
-
 // Older releases could persist only the WireGuard half of an invitation.
 // Normalize both shapes and keep a single record per exact peer on next save.
 function pendingClusterInvites(config: MutableConfig): PendingClusterInvite[] {
@@ -1655,18 +1643,20 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
   }
   console.log("Reading shared cluster configuration");
 
-  if (!options.skipExport && !exportClusterStoreToConfigFile(CONFIG_PATH, PREFIX)) {
-    throw new Error("joined cluster, but Terrarium config was not found in the LXD dqlite store");
-  }
   if (!options.skipExport) {
+    const shared = loadMutableConfig({ requireClusterStore: true });
     const localPeerCidr = exactPeerCidrForHost(endpointHost(normalizeClusterEndpoint(address)));
-    saveMergedClusterPeerCidrs([...peerCidrs, localPeerCidr].filter((cidr): cidr is string => cidr !== null));
-    if (wireGuardBundle) {
-      await configureLocalWireGuard(loadMutableConfig(), wireGuardBundle.privateKey);
+    const peers = [...peerCidrs, localPeerCidr].filter((cidr): cidr is string => cidr !== null);
+    if (mergeClusterPeerCidrs(shared, peers).length) saveMutableConfig(shared);
+    if (!exportClusterStoreToConfigFile(CONFIG_PATH, PREFIX)) {
+      throw new Error("joined cluster, but Terrarium config was not found in the LXD dqlite store");
     }
+    if (wireGuardBundle) await configureLocalWireGuard(shared, wireGuardBundle.privateKey);
   }
   if (!options.skipReconfigure) {
-    await reconfigureCmd({ applyHardening: joiner });
+    // The joiner consumes the seed's configuration. Ansible may normalize
+    // timestamps and other YAML values when rendering its local export.
+    await reconfigureCmd({ applyHardening: joiner, readOnlyClusterConfig: true });
   }
 
   console.log(success("Joined the LXD cluster"));
