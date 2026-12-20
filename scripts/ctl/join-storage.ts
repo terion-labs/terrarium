@@ -18,11 +18,11 @@ function requireEmptyDatasets(pool: string, output: string): void {
   if (allowed.has(pool)) throw new Error("Missing root dataset in ZFS inventory.");
 }
 
-export async function preflightJoinStorage(pool: string, run = storageCommand, saved = savedPool(), joiner = false): Promise<PoolIdentity> {
+async function inspectJoinStorage(pool: string, run: typeof storageCommand, saved: PoolIdentity | null, joiner: boolean) {
   if (!saved) throw new Error("Missing local pool identity. Inspect trm storage verify and run it with --remember before joining.");
   const identity = await localPool(pool, run);
   assertPoolIdentity(identity, saved);
-  const env = joiner ? await lxdEnvironment(run) : await verifyLxdPool(pool, run);
+  const env = await lxdEnvironment(run);
   if (env.server_clustered !== false) throw new Error("Cluster join requires a standalone LXD server.");
   const query = async (url: string): Promise<unknown[]> => {
     const items = JSON.parse(await run(lxcArgs("query", "/1.0/" + url)));
@@ -30,13 +30,13 @@ export async function preflightJoinStorage(pool: string, run = storageCommand, s
     return items;
   };
   const pools = await query("storage-pools");
-  if (joiner) {
-    if (pools.length !== 0) throw new Error("An empty joining member must have no registered LXD storage pools.");
-  } else if (pools.length !== 1 || pools[0] !== "/1.0/storage-pools/" + encodeURIComponent(pool)) {
+  const unregistered = joiner && pools.length === 0;
+  if (!unregistered && (pools.length !== 1 || pools[0] !== "/1.0/storage-pools/" + encodeURIComponent(pool))) {
     throw new Error("Cluster join requires exactly one local Terrarium pool.");
   }
+  if (!unregistered) await verifyLxdPool(pool, run, env);
   const paths = ["instances"];
-  if (!joiner) paths.push("storage-pools/" + encodeURIComponent(pool) + "/volumes");
+  if (!unregistered) paths.push("storage-pools/" + encodeURIComponent(pool) + "/volumes");
   for (const path of paths) {
     const items = await query(path + "?recursion=1&all-projects=true");
     if (items.length) {
@@ -48,7 +48,22 @@ export async function preflightJoinStorage(pool: string, run = storageCommand, s
     }
   }
   const datasets = await run(["zfs", "list", "-Hr", "-t", "all", "-o", "name,type", pool]);
-  if (joiner && datasets !== pool + "\tfilesystem") throw new Error("A prepared joining pool must contain only its empty root dataset.");
+  if (unregistered && datasets !== pool + "\tfilesystem") throw new Error("A prepared joining pool must contain only its empty root dataset.");
   requireEmptyDatasets(pool, datasets);
-  return identity;
+  return { identity, unregistered };
+}
+
+export async function preflightJoinStorage(pool: string, run = storageCommand, saved = savedPool(), joiner = false): Promise<PoolIdentity> {
+  return (await inspectJoinStorage(pool, run, saved, joiner)).identity;
+}
+
+// LXD rolls back a failed join by deleting any storage pool created by the
+// join transaction. For ZFS that can destroy the underlying pool. Register the
+// approved pool first so a failed join can only revert its configuration.
+export async function prepareJoinStorage(identity: PoolIdentity, joiner: boolean, run = storageCommand): Promise<void> {
+  const { pool } = identity;
+  const { unregistered } = await inspectJoinStorage(pool, run, identity, joiner);
+  if (!unregistered) return;
+  await run(lxcArgs("storage", "create", pool, "zfs", "source=" + pool));
+  await preflightJoinStorage(pool, run, identity);
 }

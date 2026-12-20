@@ -14,7 +14,7 @@ import {
 } from "./context";
 import { exportClusterStoreToConfigFile } from "../lib/config-store";
 import { lxcCommand, readInstance, listInstances, vmCapability, isInfrastructureInstance, MANAGED_PROFILES, type InstanceType } from "../lib/lxd-instance";
-import { preflightJoinStorage } from "./join-storage";
+import { preflightJoinStorage, prepareJoinStorage } from "./join-storage";
 import { reconfigureCmd } from "./system";
 
 const PREFIX = "terrariumctl cluster";
@@ -1593,7 +1593,10 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
         ? [exactPeerCidrForHost(wireGuardBundle.peer.tunnelIp)].filter((cidr): cidr is string => cidr !== null)
         : peerCidrsFromJoinToken(options.token)
       : parsePeerCidrs(options.peerCidr);
-  await preflightJoinStorage(storagePool, undefined, storage, joiner);
+  if (wireGuardBundle && endpointHost(address) !== wireGuardBundle.tunnelIp) {
+    throw new Error("The join address must match the WireGuard tunnel address in the invitation.");
+  }
+  await prepareJoinStorage(storage, joiner);
   if (wireGuardBundle) {
     const localMemberName = decodeLxdJoinToken(options.token).serverName || (await discoverMemberName());
     const localPublicKey = await wireGuardPublicKey(wireGuardBundle.privateKey);

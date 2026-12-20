@@ -44,6 +44,17 @@
   delay: 10
   changed_when: false
 
+- name: Confirm the member's LXD registration owns the verified ZFS pool
+  ansible.builtin.command:
+    argv:
+      - /usr/local/bin/terrariumctl
+      - storage
+      - verify
+      - --pool
+      - "{{ terrarium_lxd_pool_name }}"
+      - --lxd
+  changed_when: false
+
 - name: Install OVN networking packages
   tags: [joiner]
   ansible.builtin.apt:

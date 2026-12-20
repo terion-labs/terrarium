@@ -89,12 +89,16 @@ export async function lxdEnvironment(run: StorageCommand) {
   return record(host.environment, "LXD environment");
 }
 
-export async function verifyLxdPool(pool: string, run: StorageCommand) {
-  const env = await lxdEnvironment(run);
+export async function verifyLxdPool(pool: string, run: StorageCommand, environment?: Record<string, unknown>) {
+  const env = environment ?? await lxdEnvironment(run);
+  if (typeof env.server_clustered !== "boolean" || (env.server_clustered && (typeof env.server_name !== "string" || !env.server_name))) {
+    throw new Error("Cannot identify the local LXD member for storage verification.");
+  }
   const target = env.server_clustered === true ? `?target=${encodeURIComponent(String(env.server_name))}` : "";
   const storage = record(JSON.parse(await run(lxcArgs("query", `/1.0/storage-pools/${encodeURIComponent(pool)}${target}`))), "LXD pool");
   const config = record(storage.config, "LXD pool configuration");
-  if (storage.name !== pool || storage.driver !== "zfs" || config["zfs.pool_name"] !== pool || config.source !== pool) {
+  if (storage.name !== pool || storage.driver !== "zfs" || config["zfs.pool_name"] !== pool || config.source !== pool ||
+      (storage.status !== undefined && storage.status !== "Created")) {
     throw new Error(`The local LXD pool does not own ZFS pool ${pool}. Check lxc storage show ${pool}.`);
   }
   return env;
