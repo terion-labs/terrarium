@@ -1,3 +1,4 @@
+import { restoreStreamModes } from "./lib/stdio";
 import { cac, type Command } from "cac";
 import chalk from "chalk";
 import { registerInstallCommand } from "./terrarium-install";
@@ -696,4 +697,7 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.main) void main();
+if (import.meta.main) {
+  process.on("exit", restoreStreamModes);
+  void main();
+}

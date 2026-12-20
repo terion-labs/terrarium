@@ -14,7 +14,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { runText, runInteractive, runAllowFailure } from "../lib/common";
+import { installAnsibleCollections } from "./ansible";
+import { runText, runInteractive } from "../lib/common";
 import { TERRARIUM_ANSIBLE_PIP_PACKAGES } from "./ansible-runtime";
 import { activateRelease } from "./activation";
 import { configRevision, decodeConfig, readConfigDocument } from "../lib/config-store";
@@ -25,7 +26,6 @@ const REPO_DIR = process.env.TERRARIUM_REPO_DIR ?? "/opt/terrarium";
 const BUNDLE_DIR = process.env.TERRARIUM_BUNDLE_DIR ?? "";
 const REPO_URL = process.env.TERRARIUM_REPO_URL ?? "https://github.com/terion-labs/terrarium.git";
 const GITHUB_REPO = process.env.TERRARIUM_GITHUB_REPO ?? "terion-labs/terrarium";
-const ANSIBLE_GALAXY_ATTEMPTS = 4;
 const INSTALLED_CLI = "/usr/local/bin/terrariumctl";
 const TRM_ALIAS = "/usr/local/bin/trm";
 const RELEASE_SIGNER_WORKFLOW = `${GITHUB_REPO}/.github/workflows/release.yml`;
@@ -195,23 +195,6 @@ async function buildSourceCheckout(ref: string, target: string) {
   await runText([bun, "install", "--frozen-lockfile"], PREFIX, { cwd: target });
   await runText([bun, "scripts/build.ts"], PREFIX, { cwd: target });
   await runText([bun, "scripts/wheelhouse.ts"], PREFIX, { cwd: target });
-}
-
-async function installAnsibleCollections(root: string): Promise<void> {
-  for (let attempt = 1; attempt <= ANSIBLE_GALAXY_ATTEMPTS; attempt += 1) {
-    const result = await runAllowFailure(
-      [join(root, "ansible-venv/bin/ansible-galaxy"), "collection", "install", "-p", ".ansible/collections", "-r", "requirements.yml"],
-      { cwd: join(root, "ansible"), timeoutMs: 300_000 }
-    );
-    if (!result.exitCode) return;
-    if (result.exitCode === 130 || result.exitCode === 143) throw new Error("Ansible collection installation interrupted");
-    if (attempt < ANSIBLE_GALAXY_ATTEMPTS) {
-      console.warn(`${PREFIX}: ansible-galaxy collection install failed on attempt ${attempt}/${ANSIBLE_GALAXY_ATTEMPTS}; retrying`);
-      await Bun.sleep(attempt * 5000);
-    }
-  }
-
-  throw new Error(`ansible-galaxy collection install failed after ${ANSIBLE_GALAXY_ATTEMPTS} attempts`);
 }
 
 async function ensureUpdateDependencies(): Promise<void> {

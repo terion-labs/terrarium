@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { TERRARIUM_ANSIBLE_PLAYBOOK } from "./ansible-runtime";
 import { CONFIG_PATH, PREFIX } from "./context";
-import { runInteractive } from "../lib/common";
+import { runPlaybook } from "./ansible";
 import { configRevision, decodeConfig, readConfigSnapshot, writePrivateConfig } from "../lib/config-store";
 
 export type ReconfigureOptions = {
@@ -11,21 +11,6 @@ export type ReconfigureOptions = {
   backupsOnly?: boolean;
   expectedRevision?: string;
 };
-
-const BLOCKING_STDIO_EXEC = `
-import fcntl
-import os
-import sys
-
-for fd in (0, 1, 2):
-    try:
-        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-        fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
-    except OSError:
-        pass
-
-os.execvp(sys.argv[1], sys.argv[1:])
-`;
 
 /**
  * Re-runs the installed Ansible reconciliation against the persisted host config.
@@ -68,7 +53,7 @@ export async function reconfigureCmd(options: ReconfigureOptions = {}): Promise<
     }
 
     console.log(`${PREFIX}: running Ansible reconciliation`);
-    await runInteractive(["python3", "-c", BLOCKING_STDIO_EXEC, ...args], PREFIX, { cwd: ansible });
+    await runPlaybook(ansible, args, PREFIX);
     console.log(`${PREFIX}: reconfigure finished`);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });

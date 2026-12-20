@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { cac } from "cac";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { installAnsibleCollections } from "./ctl/ansible";
 import { join } from "node:path";
 import { parse } from "yaml";
 import {
   buildConfig,
+  handleExistingInstall,
+  syncInstallBundle,
   defaultOptions,
   externalOidcSetupInstructions,
   externalZitadelGroupsClaimActionScript,
@@ -189,40 +193,45 @@ describe("terrarium install CLI parsing", () => {
     expect(generated).toMatch(/^trm-[A-Za-z0-9_-]+$/);
   });
 
-  test("retries transient Ansible Galaxy collection download failures", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-install.ts"), "utf8");
-
-    expect(source).toContain("const ANSIBLE_GALAXY_ATTEMPTS = 4");
-    expect(source).toContain("async function ensureAnsibleRuntime()");
-    expect(source).toContain("TERRARIUM_ANSIBLE_PIP_PACKAGES");
-    expect(source).toContain("TERRARIUM_ANSIBLE_WHEELHOUSE");
-    expect(source).toContain("--no-index --find-links");
-    expect(source).not.toContain("pip install --upgrade pip");
-    expect(source).toContain("async function installAnsibleCollections()");
-    expect(source).toContain('cd ${join(REPO_DIR, "ansible")}; ${TERRARIUM_ANSIBLE_GALAXY} collection install -r requirements.yml');
-    expect(source).toContain("collection install -r requirements.yml");
-    expect(source).toContain("failed on attempt ${attempt}/${ANSIBLE_GALAXY_ATTEMPTS}; retrying");
-    expect(source).toContain("failed after ${ANSIBLE_GALAXY_ATTEMPTS} attempts");
+  test("collection installation retries transient failures and stops at the retry limit", async () => {
+    const root = mkdtempSync(join(tmpdir(), "terrarium-galaxy-"));
+    try {
+      mkdirSync(join(root, "ansible"));
+      const fixture = join(root, "galaxy");
+      const delays: number[] = [];
+      const wait = async (ms: number) => { delays.push(ms); };
+      writeFileSync(fixture, '#!/bin/sh\n[ "$*" = "collection install -p .ansible/collections -r requirements.yml" ] || exit 130\n[ -f retry ] && exit 0\ntouch retry; exit 1\n', { mode: 0o700 });
+      await installAnsibleCollections(root, fixture, wait);
+      expect(delays).toEqual([5000]);
+      delays.length = 0;
+      writeFileSync(fixture, "#!/bin/sh\necho secret >&2; exit 1\n");
+      await expect(installAnsibleCollections(root, fixture, wait)).rejects.toThrow(/^ansible-galaxy collection install failed after 4 attempts$/);
+      expect(delays).toEqual([5000, 10000, 15000]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  test("installs release bundles without cloning the git repository", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-install.ts"), "utf8");
-
-    expect(source).toContain('BUNDLE_DIR && existsSync(join(BUNDLE_DIR, "ansible", "site.yml"))');
-    expect(source).toContain("syncInstallBundle(BUNDLE_DIR, REPO_DIR)");
-    expect(source).toContain("installing Terrarium release bundle into ${REPO_DIR}");
-    expect(source).toContain('cd ${join(REPO_DIR, "ansible")}; ${TERRARIUM_ANSIBLE_PLAYBOOK} -i inventory.ini site.yml');
+  test("an incomplete install bundle leaves the previous tree unchanged", () => {
+    const root = mkdtempSync(join(tmpdir(), "install-tree-"));
+    try {
+      const source = join(root, "incoming"), target = join(root, "current");
+      for (const path of ["dist", "ansible", "ansible-wheelhouse"]) mkdirSync(join(source, path), { recursive: true });
+      mkdirSync(target);
+      writeFileSync(join(target, "original"), "working");
+      writeFileSync(join(source, "ansible/site.yml"), "[]");
+      writeFileSync(join(source, "dist/terrariumctl"), "candidate");
+      expect(() => syncInstallBundle(source, target)).toThrow("Incomplete");
+      expect(readFileSync(join(target, "original"), "utf8")).toBe("working");
+      writeFileSync(join(source, "ansible-wheelhouse/ansible.whl"), "fixture");
+      syncInstallBundle(source, target);
+      expect(readFileSync(join(target, "dist/terrariumctl"), "utf8")).toBe("candidate");
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  test("interactive install offers update when an existing Terrarium config is present", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-install.ts"), "utf8");
-
-    expect(source).toContain("handleExistingInteractiveInstall");
-    expect(source).toContain("hasConfigDocument(CONFIG_PATH, PREFIX)");
-    expect(source).toContain("Existing Terrarium configuration found. What do you want to do?");
-    expect(source).toContain("Update existing installation");
-    expect(source).toContain("Reinstall / reconfigure from scratch");
-    expect(source).toContain("await updateCmd({ ref: options.ref })");
+  test("unattended installation refuses to replace configured hosts even with storage approval", async () => {
+    const options = { ...defaultOptions(), mode: "non-interactive" as const, assumeYes: true };
+    expect(await handleExistingInstall(options, false)).toBeFalse();
+    await expect(handleExistingInstall(options, true)).rejects.toThrow("trm update");
+    await expect(handleExistingInstall({ ...options, joiner: true }, true)).rejects.toThrow("unconfigured");
   });
 
   test("shows concrete external OIDC setup requirements before provider prompts", () => {

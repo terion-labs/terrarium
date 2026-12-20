@@ -1,4 +1,5 @@
 import { $ } from "bun";
+import { installAnsibleCollections, runPlaybook as executePlaybook } from "./ctl/ansible";
 import { assertApproval, installPlanId } from "./lib/approval";
 import { confirm, input, password, select } from "@inquirer/prompts";
 import type { CAC } from "cac";
@@ -42,7 +43,6 @@ const BUNDLE_DIR = process.env.TERRARIUM_BUNDLE_DIR ?? "";
 const GENERATED_ROOT_PASSWORD_PATH = "/etc/terrarium/secrets/cockpit_root_password";
 const LOGTO_ADMIN_PASSWORD_PATH = "/etc/terrarium/secrets/logto_admin_password";
 const DEFAULT_LOGTO_ADMIN_USERNAME = "terrarium_admin";
-const ANSIBLE_GALAXY_ATTEMPTS = 4;
 // CAC's string transform runs after numeric coercion; readCliOption recovers exact argv values instead.
 const STRING_OPTION = {};
 
@@ -102,8 +102,7 @@ type InstallOptions = {
 };
 
 function fail(message: string): never {
-  console.error(chalk.red(`${PREFIX}: ${message}`));
-  process.exit(1);
+  throw new Error(`${PREFIX}: ${message}`);
 }
 
 const RESERVED_EMAIL_DOMAINS = new Set(["example.com", "example.org", "example.net"]);
@@ -126,10 +125,10 @@ function printSplash(): void {
   console.log("");
 }
 
-async function handleExistingInteractiveInstall(options: InstallOptions): Promise<boolean> {
-  if (options.mode !== "interactive" || !hasConfigDocument(CONFIG_PATH, PREFIX)) {
-    return false;
-  }
+export async function handleExistingInstall(options: InstallOptions, configured = hasConfigDocument(CONFIG_PATH, PREFIX)): Promise<boolean> {
+  if (!configured) return false;
+  if (options.joiner) fail("--joiner requires an unconfigured host. Use cluster join on an already prepared member.");
+  if (options.mode !== "interactive") fail("Terrarium is already configured. Use trm update or trm reconfigure.");
 
   const action = await select({
     message: "Existing Terrarium configuration found. What do you want to do?",
@@ -341,7 +340,12 @@ function syncLocalSourceRepo(sourcePath: string, repoDir: string): void {
   });
 }
 
-function syncInstallBundle(bundleDir: string, repoDir: string): void {
+export function syncInstallBundle(bundleDir: string, repoDir: string): void {
+  const required = ["ansible/site.yml", "dist/terrariumctl", "ansible-wheelhouse"];
+  if (required.some(file => !existsSync(join(bundleDir, file))) ||
+      !readdirSync(join(bundleDir, "ansible-wheelhouse")).some(file => file.endsWith(".whl"))) {
+    fail("Incomplete install bundle. Rebuild or download it before replacing the local installation.");
+  }
   rmSync(repoDir, { recursive: true, force: true });
   mkdirSync(repoDir, { recursive: true });
   cpSync(bundleDir, repoDir, {
@@ -352,24 +356,6 @@ function syncInstallBundle(bundleDir: string, repoDir: string): void {
       return ![".git", "node_modules"].includes(base);
     }
   });
-}
-
-async function installAnsibleCollections(): Promise<void> {
-  let lastOutput = "";
-  for (let attempt = 1; attempt <= ANSIBLE_GALAXY_ATTEMPTS; attempt += 1) {
-    const result = await $`cd ${join(REPO_DIR, "ansible")}; ${TERRARIUM_ANSIBLE_GALAXY} collection install -r requirements.yml`.nothrow();
-    if (result.exitCode === 0) {
-      return;
-    }
-
-    lastOutput = `${result.stdout.toString()}\n${result.stderr.toString()}`.trim();
-    if (attempt < ANSIBLE_GALAXY_ATTEMPTS) {
-      warn(`ansible-galaxy collection install failed on attempt ${attempt}/${ANSIBLE_GALAXY_ATTEMPTS}; retrying`);
-      await Bun.sleep(attempt * 5000);
-    }
-  }
-
-  fail(`ansible-galaxy collection install failed after ${ANSIBLE_GALAXY_ATTEMPTS} attempts${lastOutput ? `\n${lastOutput}` : ""}`);
 }
 
 async function prepareRepo(ref: string): Promise<void> {
@@ -390,7 +376,7 @@ async function prepareRepo(ref: string): Promise<void> {
     await $`git clone --depth 1 --branch ${ref} ${REPO_URL} ${REPO_DIR}`;
   }
 
-  syncBundleArtifacts(BUNDLE_DIR, REPO_DIR);
+  if (!existsSync(join(REPO_DIR, "dist", "terrariumctl"))) syncBundleArtifacts(BUNDLE_DIR, REPO_DIR);
   if (!existsSync(join(REPO_DIR, "dist", "terrariumctl"))) {
     stageRunningBinary(REPO_DIR);
   }
@@ -399,7 +385,7 @@ async function prepareRepo(ref: string): Promise<void> {
   }
 
   await ensureAnsibleRuntime();
-  await installAnsibleCollections();
+  await installAnsibleCollections(REPO_DIR, TERRARIUM_ANSIBLE_GALAXY);
 }
 
 function dashedIp(ip: string): string {
@@ -1119,7 +1105,10 @@ function buildSecretConfig(options: InstallOptions): string {
 
 async function runPlaybook(configPath: string, secretConfigPath: string, joiner: boolean): Promise<void> {
   const tags = joiner ? ["--tags", "joiner"] : [];
-  await $`cd ${join(REPO_DIR, "ansible")}; ${TERRARIUM_ANSIBLE_PLAYBOOK} -i inventory.ini site.yml ${tags} -e @${configPath} -e @${secretConfigPath}`;
+  await executePlaybook(join(REPO_DIR, "ansible"), [
+    TERRARIUM_ANSIBLE_PLAYBOOK, "-i", "inventory.ini", "site.yml", ...tags,
+    "-e", "@" + configPath, "-e", "@" + secretConfigPath
+  ], PREFIX);
 }
 
 function printDnsGuidance(options: InstallOptions): void {
@@ -1269,16 +1258,12 @@ async function installTerrarium(options: InstallOptions): Promise<void> {
   if (options.joiner && (options.idpMode || options.enableS3 || options.enableSyncoid)) {
     fail("--joiner uses identity and backup settings from the cluster. Omit --idp, --enable-s3 and --enable-syncoid.");
   }
-  if (options.joiner && hasConfigDocument(CONFIG_PATH, PREFIX)) {
-    fail("--joiner requires an unconfigured host. Use cluster join on an already prepared member.");
-  }
-  if (await handleExistingInteractiveInstall(options)) {
+  if (await handleExistingInstall(options)) {
     success("Terrarium update finished.");
     return;
   }
 
   await ensureDeps();
-  await prepareRepo(options.ref);
 
   applyGeneratedRootPassword(options);
   if (options.joiner) {
@@ -1303,6 +1288,7 @@ async function installTerrarium(options: InstallOptions): Promise<void> {
   const plan = await planStorage(request);
   if (options.expectPlan !== undefined) assertApproval(options.expectPlan, installPlanId(plan, options.joiner));
   await confirmStorage(options, plan);
+  await prepareRepo(options.ref);
   const identity = await applyStorage(request, plan);
   options.storageSource = identity.partuuid ? identity.source : "";
   if (options.generateRootPassword) persistGeneratedRootPassword(options.rootPassword);

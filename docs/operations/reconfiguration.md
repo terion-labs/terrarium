@@ -16,7 +16,7 @@ If you want to update Terrarium itself, use:
 terrariumctl update
 ```
 
-That refreshes the installed Terrarium release under `/opt/terrarium`, installs any updated Ansible collection requirements, and reapplies the saved configuration without asking the initial install questions again. If you run the interactive installer on a host that already has `/etc/terrarium/config.yaml`, it will ask whether you want to update the existing installation or intentionally reinstall from scratch.
+That refreshes the installed Terrarium release under `/opt/terrarium`, installs any updated Ansible collection requirements, and reapplies the saved configuration without asking the initial install questions again. The interactive installer detects saved configuration in LXD or the local file and offers an update or an explicit reinstall. An unattended install refuses to replace a configured host, even with `--yes`. Use `trm update` for upgrades or `trm reconfigure` to reapply the current settings.
 
 ## Upgrade recovery
 
