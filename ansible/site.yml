@@ -416,20 +416,47 @@
     - role: hardening
       when: terrarium_apply_hardening | bool
   post_tasks:
-    - name: Import config export into the LXD dqlite store
-      ansible.builtin.command: /usr/local/bin/terrariumctl config import
-      environment:
-        TERRARIUM_EXPECTED_REVISION: "{{ terrarium_expected_revision | default('') }}"
-      changed_when: false
-      no_log: true
+    - name: Reconcile the configuration with the LXD dqlite store
+      vars:
+        read_only: "{{ terrarium_config_read_only | default(false) | bool }}"
+      block:
+        - name: Require the original cluster revision on joining members
+          ansible.builtin.assert:
+            that:
+              - terrarium_cluster_enabled | bool
+              - terrarium_expected_revision | default('') is match('^[0-9a-f]{64}$')
+          when: read_only
 
-    - name: Capture the exact configuration imported for this reconciliation
+        # Joining members consume the seed's document. Their local render
+        # must never replace the cluster configuration or its pending invites.
+        - name: Synchronize the reviewed configuration
+          ansible.builtin.command: "/usr/local/bin/terrariumctl config {{ 'export' if read_only else 'import' }}"
+          environment:
+            TERRARIUM_EXPECTED_REVISION: "{{ terrarium_expected_revision | default('') }}"
+          changed_when: false
+          no_log: true
+      rescue:
+        - name: Report the configuration failure without exposing the document
+          ansible.builtin.fail:
+            msg: >-
+              {% set detail = ansible_failed_result.stderr | default('') %}
+              {% if 'changed concurrently' in detail %}
+              Configuration revision changed during reconciliation. Review the new configuration before retrying.
+              {% elif 'LXD configuration' in detail or 'dqlite store' in detail %}
+              Configuration store unavailable. Check LXD cluster status and the local socket.
+              {% elif 'Invalid Terrarium YAML' in detail or 'configuration version' in detail %}
+              Configuration document rejected. Check the configuration format and version.
+              {% else %}
+              Configuration synchronization failed. Check the CLI installation, revision and local configuration path.
+              {% endif %}
+
+    - name: Capture the exact configuration used for this reconciliation
       ansible.builtin.slurp:
         src: "{{ terrarium_config_path }}"
       register: terrarium_imported_config
       no_log: true
 
-    - name: Remove transient local config export after dqlite import
+    - name: Remove transient local config export after synchronization
       ansible.builtin.file:
         path: "{{ terrarium_config_path }}"
         state: absent

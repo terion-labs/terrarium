@@ -26,18 +26,26 @@ export async function lastTaskLocation(host: Pick<SshHost, "execAllowFailure">, 
     ...["storage registration", "peer connection", "peer authentication", "network registration", "membership setup"]
       .map(step => "LXD join failed during " + step)
   ];
-  const tasks = [...stages.map(name => ({ name, location: name })), ...taskLocations()];
+  const configFailures = [
+    "Configuration revision changed during reconciliation", "Configuration store unavailable",
+    "Configuration document rejected", "Configuration synchronization failed"
+  ];
+  const tasks = [...stages, ...configFailures].map(name => ({ name, location: name }));
+  tasks.push(...taskLocations());
   const names = JSON.stringify(tasks.map(task => task.name));
   const probe = `python3 - ${path} <<'PY'
 import re, sys
 tasks = ${names}
 stages = tasks[:${stages.length}]
+failures = tasks[${stages.length}:${stages.length + configFailures.length}]
 last = ""
 with open(sys.argv[1], errors="replace") as log:
     for line in log:
         match = re.match(r"^(?:RUNNING HANDLER|TASK) \\[(.+)\\]", re.sub(r"\\x1b\\[[0-9;]*m", "", line))
         if match:
             last = match.group(1)
+        elif last == "Report the configuration failure without exposing the document":
+            last = next((failure for failure in failures if failure in line), last)
         elif not last or last in stages:
             for stage in stages:
                 if stage in line:

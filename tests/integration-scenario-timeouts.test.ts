@@ -43,6 +43,8 @@ test("provisioning failures report only a checked-in Ansible task coordinate", a
     const reason = classifyJoinError("Failed to initialize storage pool: key source is cluster member specific; private data");
     writeFileSync(log, "Joining the LXD cluster\nLXD join failed during " + reason + " (exit 1). Private token");
     expect(await lastTaskLocation(host, path)).toBe("LXD join failed during storage registration");
+    writeFileSync(log, "TASK [Report the configuration failure without exposing the document] ***\nfatal: Configuration store unavailable. secret\n");
+    expect(await lastTaskLocation(host, path)).toBe("Configuration store unavailable");
     writeFileSync(log, "TASK [malformed private data] ***\nsecret\n");
     expect(await lastTaskLocation(host, path)).toBeUndefined();
     expect(await lastTaskLocation({ async execAllowFailure() {
