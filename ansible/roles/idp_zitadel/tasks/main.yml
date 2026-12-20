@@ -79,7 +79,7 @@
         'set -euo pipefail;
         export DEBIAN_FRONTEND=noninteractive;
         apt-get update;
-        apt-get install -y docker.io docker-compose-v2 || apt-get install -y docker.io docker-compose-plugin;
+        apt-get install -y python3 docker.io docker-compose-v2 || apt-get install -y python3 docker.io docker-compose-plugin;
         systemctl enable --now docker'
       register: terrarium_zitadel_container_docker_install
       until: terrarium_zitadel_container_docker_install.rc == 0
@@ -125,6 +125,47 @@
       args:
         executable: /bin/bash
       changed_when: false
+
+    # The previous role did not save its version. Inspect the guest after
+    # migrating legacy data, before overwriting its Compose file or running setup.
+    - name: Identify the installed ZITADEL release without reading guest secrets into Ansible
+      ansible.builtin.command:
+        argv:
+          - /snap/bin/lxc
+          - exec
+          - "{{ terrarium_zitadel_instance_name }}"
+          - --
+          - python3
+          - "-"
+          - "{{ terrarium_zitadel_postgres_dir }}"
+          - "{{ terrarium_zitadel_dir }}/docker-compose.yml"
+          - "{{ terrarium_zitadel_fresh_version }}"
+          - "{{ terrarium_zitadel_legacy_version }}"
+          - "{{ terrarium_zitadel_version | default('', true) }}"
+        stdin: "{{ lookup('ansible.builtin.file', 'select-version.py') }}"
+      register: terrarium_zitadel_release
+      changed_when: false
+
+    - name: Resolve matching ZITADEL API and login images
+      ansible.builtin.set_fact:
+        terrarium_zitadel_api_image_effective: >-
+          {{ 'ghcr.io/zitadel/zitadel:' ~ version ~ ('@' ~ pins.api if pins.api is defined else '') }}
+        terrarium_zitadel_login_image_effective: >-
+          {{ 'ghcr.io/zitadel/zitadel-login:' ~ version ~ ('@' ~ pins.login if pins.login is defined else '') }}
+      vars:
+        version: "{{ terrarium_zitadel_release.stdout | trim }}"
+        pins: "{{ terrarium_zitadel_release_digests.get(version, {}) }}"
+
+    - name: Include the selected ZITADEL version in the configuration imported into dqlite
+      ansible.builtin.copy:
+        content: "{{ terrarium_config_bundle | combine({'terrarium_zitadel_version': terrarium_zitadel_release.stdout | trim}) | to_nice_yaml(indent=2) }}"
+        dest: "{{ terrarium_config_path }}"
+        mode: "0600"
+      when:
+        - terrarium_config_bundle is defined
+        - terrarium_config_path is defined
+        - terrarium_zitadel_version | default('', true) | length == 0
+      no_log: true
 
     - name: Migrate legacy host ZITADEL secrets into system instance when present
       ansible.builtin.shell: |
