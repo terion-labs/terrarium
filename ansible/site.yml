@@ -151,7 +151,8 @@
       terrarium_oauth2_proxy_image: "{{ terrarium_oauth2_proxy_image_effective | default(terrarium_oauth2_proxy_image_fallback) }}"
       terrarium_oauth2_proxy_uid: "{{ terrarium_oauth2_proxy_uid }}"
       terrarium_oauth2_proxy_group: "{{ terrarium_oauth2_proxy_group }}"
-      terrarium_oauth2_proxy_gid: "{{ terrarium_oauth2_proxy_gid_effective | default(terrarium_oauth2_proxy_gid) }}"
+      # Cluster members share the group name, never a member's local numeric GID.
+      terrarium_oauth2_proxy_gid: "{{ '' if terrarium_cluster_enabled | bool else terrarium_oauth2_proxy_gid }}"
       terrarium_zitadel_postgres_image: "{{ terrarium_zitadel_postgres_image_effective | default(terrarium_zitadel_postgres_image_fallback) }}"
       terrarium_logto_app_image: "{{ terrarium_logto_app_image_effective | default(terrarium_logto_app_image_fallback) }}"
       terrarium_logto_postgres_image: "{{ terrarium_logto_postgres_image_effective | default(terrarium_logto_postgres_image_fallback) }}"
@@ -353,22 +354,6 @@
             )
           }}
       no_log: true
-    - name: Ensure oauth2-proxy host group
-      ansible.builtin.group:
-        name: "{{ terrarium_oauth2_proxy_group }}"
-        gid: "{{ (terrarium_oauth2_proxy_gid | default('', true) | string | length > 0) | ternary(terrarium_oauth2_proxy_gid, omit) }}"
-        system: true
-        state: present
-      when: terrarium_idp_mode in ['local', 'oidc']
-    - name: Resolve oauth2-proxy host group
-      ansible.builtin.getent:
-        database: group
-        key: "{{ terrarium_oauth2_proxy_group }}"
-      when: terrarium_idp_mode in ['local', 'oidc']
-    - name: Set oauth2-proxy host GID
-      ansible.builtin.set_fact:
-        terrarium_oauth2_proxy_gid_effective: "{{ ansible_facts.getent_group[terrarium_oauth2_proxy_group][1] }}"
-      when: terrarium_idp_mode in ['local', 'oidc']
     - name: Default local management admin group
       ansible.builtin.set_fact:
         terrarium_admin_group: terrarium-admins
@@ -392,7 +377,6 @@
               'terrarium_oauth2_proxy_image': terrarium_oauth2_proxy_image_effective,
               'terrarium_oauth2_proxy_uid': terrarium_oauth2_proxy_uid,
               'terrarium_oauth2_proxy_group': terrarium_oauth2_proxy_group,
-              'terrarium_oauth2_proxy_gid': terrarium_oauth2_proxy_gid_effective | default(terrarium_oauth2_proxy_gid),
               'terrarium_zitadel_postgres_image': terrarium_zitadel_postgres_image_effective,
               'terrarium_logto_instance_name': terrarium_logto_instance_name,
               'terrarium_logto_instance_image': terrarium_logto_instance_image,

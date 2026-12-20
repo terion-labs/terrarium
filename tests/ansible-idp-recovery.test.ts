@@ -50,12 +50,47 @@ test("Ansible resumes temporary trust and validates the expected pinned issuer a
         ] } }
       ]
     };
-    const playbook = join(dir, "fixture.yml");
-    writeFileSync(playbook, stringify([play]));
-    const result = Bun.spawnSync(["ansible-playbook", "-i", "localhost,", "-c", "local", playbook], {
-      cwd: root, env: { ...process.env, ANSIBLE_FILTER_PLUGINS: join(root, "filter_plugins") }
+    runFixture(dir, play);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+function runFixture(dir: string, play: unknown) {
+  const playbook = join(dir, "fixture.yml");
+  writeFileSync(playbook, stringify([play]));
+  const result = Bun.spawnSync(["ansible-playbook", "-i", "localhost,", "-c", "local", playbook], {
+    cwd: root, env: { ...process.env, ANSIBLE_FILTER_PLUGINS: join(root, "filter_plugins") }
+  });
+  if (result.exitCode) throw new Error(result.stdout.toString() + result.stderr.toString());
+}
+
+test("clustered OAuth groups omit legacy GIDs while standalone explicit GIDs survive a config round trip", () => {
+  const [role] = parse(readFileSync(join(root, "roles/oauth2_proxy/tasks/main.yml"), "utf8"));
+  // Evaluate only the inputs to the group action, never change a host group.
+  const settings = {
+    saved: site.vars.terrarium_config_bundle.terrarium_oauth2_proxy_gid,
+    group_args: task(role.block, "Ensure oauth2-proxy host group")["ansible.builtin.group"]
+  };
+  const dir = mkdtempSync(join(root, ".fixture-groups-"));
+  try {
+    runFixture(dir, {
+      hosts: "localhost", gather_facts: false, become: false,
+      vars: {
+        terrarium_oauth2_proxy_group: "auth-fixture", terrarium_oauth2_proxy_gid: "47201",
+        terrarium_oauth2_proxy_gid_effective: "930", terrarium_cluster_enabled: true
+      },
+      tasks: [
+        { "ansible.builtin.set_fact": settings },
+        { "ansible.builtin.assert": { that: ["saved == ''", "group_args.gid is not defined", "group_args.name == 'auth-fixture'"] } },
+        { "ansible.builtin.set_fact": { terrarium_cluster_enabled: false } },
+        { "ansible.builtin.set_fact": settings },
+        { "ansible.builtin.assert": { that: ["saved | string == '47201'", "group_args.gid | string == '47201'"] } },
+        { "ansible.builtin.set_fact": { terrarium_oauth2_proxy_gid: "" } },
+        { "ansible.builtin.set_fact": settings },
+        { "ansible.builtin.assert": { that: ["saved == ''", "group_args.gid is not defined"] } }
+      ]
     });
-    if (result.exitCode) throw new Error(result.stdout.toString() + result.stderr.toString());
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
