@@ -171,6 +171,7 @@ describe("member-local storage ownership", () => {
     installed();
     state.vdev = "/dev/sdc3";
     expect((await verifyStorage(identity.pool, false, host.run, identity)).source).toBe("/dev/sdc3");
+    await expect(prepareJoinStorage(identity, false, host.run)).rejects.toThrow("path changed after review");
     await expect(verifyStorage(identity.pool, true, host.run, { ...identity, guid: "42" })).rejects.toThrow("identity changed");
     state.fail = "zpool list";
     await expect(localPool(identity.pool, host.run)).rejects.toThrow("timed out");

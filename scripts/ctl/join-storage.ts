@@ -57,13 +57,21 @@ export async function preflightJoinStorage(pool: string, run = storageCommand, s
   return (await inspectJoinStorage(pool, run, saved, joiner)).identity;
 }
 
+export function assertJoinStorage(current: PoolIdentity, reviewed: PoolIdentity): void {
+  assertPoolIdentity(current, reviewed);
+  // A persisted GUID survives a kernel device rename. An explicit one-time
+  // approval, however, includes the device path displayed in that plan.
+  if (current.source !== reviewed.source) throw new Error("Storage path changed after review. Review a fresh join plan.");
+}
+
 // LXD rolls back a failed join by deleting any storage pool created by the
 // join transaction. For ZFS that can destroy the underlying pool. Register the
 // approved pool first so a failed join can only revert its configuration.
 export async function prepareJoinStorage(identity: PoolIdentity, joiner: boolean, run = storageCommand): Promise<void> {
   const { pool } = identity;
-  const { unregistered } = await inspectJoinStorage(pool, run, identity, joiner);
+  const { unregistered, identity: current } = await inspectJoinStorage(pool, run, identity, joiner);
+  assertJoinStorage(current, identity);
   if (!unregistered) return;
   await run(lxcArgs("storage", "create", pool, "zfs", "source=" + pool));
-  await preflightJoinStorage(pool, run, identity);
+  assertJoinStorage(await preflightJoinStorage(pool, run, identity), identity);
 }

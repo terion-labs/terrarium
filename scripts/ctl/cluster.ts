@@ -13,9 +13,10 @@ import {
   success
 } from "./context";
 import { exportClusterStoreToConfigFile } from "../lib/config-store";
-import { lxdEnvironment, storageCommand } from "../lib/local-pool";
+import { lxdEnvironment, storageCommand, type PoolIdentity } from "../lib/local-pool";
+import { acquireHostLock } from "../lib/host-lock";
 import { lxcCommand, readInstance, listInstances, vmCapability, isInfrastructureInstance, MANAGED_PROFILES, type InstanceType } from "../lib/lxd-instance";
-import { preflightJoinStorage, prepareJoinStorage } from "./join-storage";
+import { assertJoinStorage, preflightJoinStorage, prepareJoinStorage } from "./join-storage";
 import { reconfigureCmd } from "./system";
 
 const PREFIX = "terrariumctl cluster";
@@ -60,6 +61,7 @@ export type ClusterInitOptions = {
 };
 
 export type ClusterJoinOptions = {
+  expectedStorage?: PoolIdentity;
   token?: string;
   wireguard?: string;
   address?: string;
@@ -1458,7 +1460,19 @@ export async function clusterTokenCmd(member: string): Promise<void> {
   console.log(await mintClusterToken(member));
 }
 
-export async function clusterInviteCmd(member: string, options: ClusterInviteOptions = {}): Promise<void> {
+// The dqlite revision check protects the saved document. Serialize the
+// issuer's local firewall and WireGuard changes with its cleanup timer too.
+export async function withInviteLock(work: () => Promise<void>, lock = acquireHostLock): Promise<void> {
+  const release = await lock("cluster-invite", 10);
+  if (!release) throw new Error("Another cluster invitation operation is running. Retry after it completes.");
+  try { await work(); } finally { await release(); }
+}
+
+export function clusterInviteCmd(member: string, options: ClusterInviteOptions = {}): Promise<void> {
+  return withInviteLock(() => issueInvitation(member, options));
+}
+
+async function issueInvitation(member: string, options: ClusterInviteOptions): Promise<void> {
   const normalized = member.trim();
   if (!normalized) {
     throw new Error("cluster invite requires a member name");
@@ -1531,7 +1545,11 @@ export async function clusterInviteCmd(member: string, options: ClusterInviteOpt
   console.log(`terrariumctl cluster join --token ${shellEscape(token)}`);
 }
 
-export async function clusterInviteCleanupCmd(options: ClusterInviteCleanupOptions = {}): Promise<void> {
+export function clusterInviteCleanupCmd(options: ClusterInviteCleanupOptions = {}): Promise<void> {
+  return withInviteLock(() => cleanInvitations(options));
+}
+
+async function cleanInvitations(options: ClusterInviteCleanupOptions): Promise<void> {
   const config = loadMutableConfig();
   if (!pendingClusterInvites(config).some(item => Date.parse(item.expires_at) <= Date.now())) return;
   const issuer = (await vmCapability()).member;
@@ -1563,6 +1581,7 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
   const storagePool = options.storagePool || DEFAULT_STORAGE_POOL;
   const joiner = loadMutableConfig().terrarium_joiner === true;
   const storage = await preflightJoinStorage(storagePool, undefined, undefined, joiner);
+  if (options.expectedStorage) assertJoinStorage(storage, options.expectedStorage);
   console.log(`Preserve ${storage.pool} (GUID ${storage.guid}) on ${storage.source}${storage.partuuid ? " PARTUUID " + storage.partuuid : ""}.`);
   if (!options.yes) {
     const approved = await confirm({

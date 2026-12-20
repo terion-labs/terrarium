@@ -28,6 +28,7 @@ import {
   renderWireGuardConfig,
   registerWireGuardInvite,
   removeMemberAccess,
+  withInviteLock,
   reconcileExpiredInvites,
   unjoinedExactInvitePeerCidrs
 } from "./cluster";
@@ -328,6 +329,22 @@ describe("terrariumctl cluster", () => {
 
 
 describe("cluster invite lifecycle", () => {
+  test("a renewal excludes timer cleanup until local work has finished, even when it fails", async () => {
+    let busy = false;
+    const lock = async () => {
+      if (busy) return;
+      busy = true;
+      return async () => { busy = false; };
+    };
+    let cleanups = 0;
+    const clean = () => withInviteLock(async () => { cleanups++; }, lock);
+    await expect(withInviteLock(async () => {
+      await expect(clean()).rejects.toThrow("running");
+      throw new Error("network unavailable");
+    }, lock)).rejects.toThrow("network unavailable");
+    await clean();
+    expect(cleanups).toBe(1);
+  });
   const seed = { name: "seed", public_key: "key-1", tunnel_ip: "10.255.54.1", endpoint: "192.0.2.11:51820" };
   const peer = { name: "node2", public_key: "key-2", endpoint: "192.0.2.12:51820" };
   const expiry = "2030-01-01T00:00:00Z";
