@@ -59,6 +59,16 @@ Flags:
 Pinned IP addresses only change DNS resolution. The HTTP and browser checks
 still require a valid TLS certificate for each public name.
 
+The two cluster members share the seed's LXD hostname. IP-encoded DNS sends
+HTTP-01 challenges only to the seed, so public certificate issuance is checked
+on the seed before and after joining. The other member creates a temporary
+self-signed certificate for that same hostname. Only its public certificate
+reaches the runner, where the joiner's UI and API probes use curl's `--cacert`
+and `--resolve`. Both probes still verify the hostname. The harness removes
+the certificate, key and Traefik fixture after the probes. System trust stores
+are unchanged. Deployments with shared names need a certificate strategy that
+works on every ingress member.
+
 ## Release preflight
 
 Tag pushes and manual dispatches from the default branch resolve a release tag

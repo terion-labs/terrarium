@@ -1,6 +1,11 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { IntegrationContext } from "../context";
 import { waitForHttpStatusResolved } from "../assertions/http";
 import { expectRemoteContains } from "../assertions/host";
+import type { SshHost } from "../remote/ssh";
 import type { ManagedHost } from "../types";
 import {
   assertInstalledHost,
@@ -8,6 +13,7 @@ import {
   createHttpFixtureContainer,
   expectedRouteAuthRedirectUris,
   installTerrarium,
+  runDetachedRemoteCommand,
   verifyLxdApi,
   preparePartitionTarget,
   provisionHost,
@@ -27,9 +33,48 @@ function joinRemotePath(...segments: string[]): string {
   return `/${joined}`;
 }
 
-async function verifyClusterLxd(host: ManagedHost, context: IntegrationContext): Promise<void> {
-  await waitForHttpStatusResolved(`https://${host.domains.lxd}/ui/`, [200, 302], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
-  await verifyLxdApi(host, context);
+async function verifyClusterLxd(host: ManagedHost, context: IntegrationContext, caCert?: string): Promise<void> {
+  await waitForHttpStatusResolved(`https://${host.domains.lxd}/ui/`, [200, 302], { timeoutMs: 300000, resolveIp: host.server.ipv4, caCert });
+  await verifyLxdApi(host, context, caCert);
+}
+
+// The shared management name encodes only the seed IP, so HTTP-01 cannot
+// issue a second certificate on the joiner. Scope trust to its two HTTPS probes.
+export async function withJoinerCertificate(
+  ssh: Pick<SshHost, "exec">, hostname: string, probe: (certificate: string) => Promise<void>
+): Promise<void> {
+  if (!/^[a-z0-9.-]+$/i.test(hostname)) throw new Error("Invalid LXD fixture hostname");
+  const name = "test-joiner-" + randomUUID();
+  const remote = "/etc/traefik/" + name;
+  const dynamic = "/etc/traefik/dynamic/" + name + ".yml";
+  const local = mkdtempSync(join(tmpdir(), name + "-"));
+  try {
+    const cert = await ssh.exec(`set -euo pipefail
+umask 077
+mkdir -m 700 ${remote}
+cd ${remote}
+openssl req -x509 -nodes -newkey rsa:2048 -sha256 -days 1 -subj /CN=terrarium-joiner \\
+  -addext 'subjectAltName=DNS:${hostname}' -addext 'basicConstraints=critical,CA:FALSE' \\
+  -addext 'extendedKeyUsage=serverAuth' -keyout tls.key -out tls.crt
+cat > fixture.yml <<'EOF'
+tls:
+  certificates:
+    - certFile: ${remote}/tls.crt
+      keyFile: ${remote}/tls.key
+EOF
+chmod 600 tls.crt tls.key fixture.yml
+mv fixture.yml ${dynamic}
+cat tls.crt`);
+    if (!/^-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+\n-----END CERTIFICATE-----\n?$/.test(cert)) {
+      throw new Error("Expected only the public LXD fixture certificate");
+    }
+    const certificate = join(local, "joiner.crt");
+    writeFileSync(certificate, cert, { mode: 0o600, flag: "wx" });
+    await probe(certificate);
+  } finally {
+    rmSync(local, { recursive: true, force: true });
+    await ssh.exec(`rm -f -- ${dynamic} && rm -rf -- ${remote}`);
+  }
 }
 
 async function waitForClusterMembers(host: ReturnType<IntegrationContext["ssh"]>, members: string[]): Promise<void> {
@@ -264,7 +309,7 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
     const beforeJoin = await joinSsh.exec("trm storage verify");
     await assertInstalledHost(seedSsh);
 
-    await seedSsh.exec(`terrariumctl cluster init --member ${shellArg(seedMember)}`, {
+    await seedSsh.exec(`terrariumctl cluster init --member ${shellArg(seedMember)} --address ${shellArg(seed.server.ipv4)}`, {
       timeoutMs: 30 * 60 * 1000
     });
     await waitForClusterMembers(seedSsh, [seedMember]);
@@ -277,17 +322,19 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
       .split(/\r?\n/)
       .map((line) => line.trim())
       .find((line) => line.startsWith("terrariumctl cluster join "));
-    if (!joinCommand) {
+    if (!joinCommand || !/^terrariumctl cluster join --token '[a-zA-Z0-9+/=]+' --wireguard '[a-zA-Z0-9_-]+'$/.test(joinCommand)) {
       throw new Error("cluster invite did not print a join command");
     }
 
-    await joinSsh.exec(`${joinCommand} --yes`, { timeoutMs: 30 * 60 * 1000 });
+    await runDetachedRemoteCommand(joinSsh, "cluster-join", `${joinCommand} --yes`, 45 * 60 * 1000);
 
     await waitForClusterMembers(seedSsh, [seedMember, joinMember]);
     await waitForClusterMembers(joinSsh, [seedMember, joinMember]);
     await assertInstalledHost(joinSsh);
-    if (await joinSsh.exec("trm storage verify") !== beforeJoin) throw new Error("Cluster join changed the member's pool identity");
-    await verifyClusterLxd({ ...joiner, domains: seed.domains }, context);
+    if (await joinSsh.exec("trm storage verify --lxd") !== beforeJoin) throw new Error("Cluster join changed the member's pool identity");
+    await withJoinerCertificate(joinSsh, seed.domains.lxd, certificate =>
+      verifyClusterLxd({ ...joiner, domains: seed.domains }, context, certificate)
+    );
     await seedSsh.exec("terrariumctl cluster ovn configure", { timeoutMs: 30 * 60 * 1000 });
     await expectRemoteContains(seedSsh, "terrariumctl cluster status", "terrarium-ovn");
     await expectRemoteContains(joinSsh, "terrariumctl cluster status", "terrarium-ovn");

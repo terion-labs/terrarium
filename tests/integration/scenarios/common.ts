@@ -411,16 +411,17 @@ export async function verifyManagementSurfaces(
 }
 
 /** Verifies the public LXD endpoint serves the real API over trusted TLS and does not expose trusted anonymous access. */
-export async function verifyLxdApi(host: ManagedHost, context?: IntegrationContext): Promise<void> {
+export async function verifyLxdApi(host: ManagedHost, context?: IntegrationContext, caCert?: string): Promise<void> {
   await withStepTimeout(`LXD API verification for ${host.label}`, LXD_API_VERIFY_TIMEOUT_MS, async () => {
     context?.logger.info(`verify ${host.label} LXD API`);
-    const response = await waitForLxdApiRootResponse(host);
+    const response = await waitForLxdApiRootResponse(host, { caCert });
     assertSafeLxdApiRootResponse(response, host.domains.lxd, host.domains.auth);
     context?.logger.info(`verified ${host.label} LXD API`);
   });
 }
 
 type LxdApiRootWaitOptions = {
+  caCert?: string;
   readResponse?: typeof readHttpsResponse;
   sleep?: typeof Bun.sleep;
   timeoutMs?: number;
@@ -436,6 +437,7 @@ export async function waitForLxdApiRootResponse(host: ManagedHost, options: LxdA
     try {
       response = await readResponse(`https://${host.domains.lxd}/1.0`, {
         resolveIp: host.server.ipv4,
+        caCert: options.caCert,
         headers: ["Accept: application/json"]
       });
     } catch (error) {
@@ -921,14 +923,20 @@ export async function waitForDetachedCommand(host: SshHost, statusPath: string, 
   throw new Error("timed out waiting for remote command to finish");
 }
 
-async function runDetachedRemoteCommand(host: SshHost, label: string, command: string, timeoutMs = 20 * 60 * 1000): Promise<void> {
+export async function runDetachedRemoteCommand(host: SshHost, label: string, command: string, timeoutMs = 20 * 60 * 1000): Promise<void> {
   const id = randomUUID();
   const remoteBase = `/root/terrarium-${label}-${id}`;
   const scriptPath = `${remoteBase}.sh`;
   const statusPath = `${remoteBase}.exit`;
   const logPath = `${remoteBase}.log`;
-  await host.execDetached(command, scriptPath, statusPath, logPath);
-  await waitForDetachedCommand(host, statusPath, timeoutMs);
+  // The script can contain a single-use join token. Unlink it immediately
+  // after bash opens it, with fallback cleanup if the launch itself fails.
+  try {
+    await host.execDetached(`rm -f -- "$0" || exit 1\n${command}`, scriptPath, statusPath, logPath);
+    await waitForDetachedCommand(host, statusPath, timeoutMs);
+  } finally {
+    await host.execAllowFailure(`rm -f -- ${shellArg(scriptPath)}`, { timeoutMs: 20000 });
+  }
 }
 
 async function withStepTimeout<T>(label: string, timeoutMs: number, task: () => Promise<T>): Promise<T> {

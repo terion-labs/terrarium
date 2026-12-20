@@ -32,6 +32,8 @@ describe("HTTP assertion helpers", () => {
     expect(curlTlsVerificationArgs({ resolveIp: "203.0.113.10", insecure: false })).toEqual([]);
     expect(curlTlsVerificationArgs({ insecure: true })).toEqual(["-k"]);
     expect(curlTlsVerificationArgs({})).toEqual([]);
+    expect(() => curlTlsVerificationArgs({ caCert: "/fixture.crt" })).toThrow("explicit destination");
+    expect(() => curlTlsVerificationArgs({ caCert: "/fixture.crt", resolveIp: "127.0.0.1", insecure: true })).toThrow("TLS verification");
   });
 
   test("rejects an invalid TLS certificate on a host-pinned loopback endpoint", async () => {
