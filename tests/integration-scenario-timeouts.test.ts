@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { waitForDetachedCommand } from "./integration/scenarios/common";
 import type { SshHost } from "./integration/remote/ssh";
+import { classifyJoinError } from "../scripts/ctl/cluster";
 import { lastTaskLocation } from "./integration/remote/task-location";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +40,9 @@ test("provisioning failures report only a checked-in Ansible task coordinate", a
     expect(await lastTaskLocation(host, path)).toMatch(/^ansible\/site.yml:\d+$/);
     writeFileSync(log, "TASK [base : Install terrariumctl] ***\nfatal: secret\n");
     expect(await lastTaskLocation(host, path)).toMatch(/^ansible\/roles\/base\/tasks\/main.yml:\d+$/);
+    const reason = classifyJoinError("Failed to initialize storage pool: key source is cluster member specific; private data");
+    writeFileSync(log, "Joining the LXD cluster\nLXD join failed during " + reason + " (exit 1). Private token");
+    expect(await lastTaskLocation(host, path)).toBe("LXD join failed during storage registration");
     writeFileSync(log, "TASK [malformed private data] ***\nsecret\n");
     expect(await lastTaskLocation(host, path)).toBeUndefined();
     expect(await lastTaskLocation({ async execAllowFailure() {

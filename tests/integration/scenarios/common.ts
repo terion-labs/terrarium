@@ -929,7 +929,7 @@ async function waitForProvisioning(host: SshHost, statusPath: string, logPath: s
     await waitForDetachedCommand(host, statusPath, timeoutMs);
   } catch (error) {
     const location = await lastTaskLocation(host, logPath).catch(() => undefined);
-    if (location) console.error("Last recognized Ansible task at " + location);
+    if (location) console.error("Last recognized provisioning step: " + location);
     throw error;
   }
 }

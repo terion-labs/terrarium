@@ -20,17 +20,28 @@ function taskLocations() {
 
 export async function lastTaskLocation(host: Pick<SshHost, "execAllowFailure">, path: string): Promise<string | undefined> {
   if (!/^\/root\/terrarium-[a-zA-Z0-9_-]+\.log$/.test(path)) return;
-  const tasks = taskLocations();
+  const stages = [
+    "Checking cluster invitation and local storage", "Registering verified member storage",
+    "Configuring member networking and firewall", "Joining the LXD cluster", "Reading shared cluster configuration",
+    ...["storage registration", "peer connection", "peer authentication", "network registration", "membership setup"]
+      .map(step => "LXD join failed during " + step)
+  ];
+  const tasks = [...stages.map(name => ({ name, location: name })), ...taskLocations()];
   const names = JSON.stringify(tasks.map(task => task.name));
   const probe = `python3 - ${path} <<'PY'
 import re, sys
 tasks = ${names}
+stages = tasks[:${stages.length}]
 last = ""
 with open(sys.argv[1], errors="replace") as log:
     for line in log:
         match = re.match(r"^(?:RUNNING HANDLER|TASK) \\[(.+)\\]", re.sub(r"\\x1b\\[[0-9;]*m", "", line))
         if match:
             last = match.group(1)
+        elif not last or last in stages:
+            for stage in stages:
+                if stage in line:
+                    last = stage
 if last in tasks:
     print(tasks.index(last))
 PY`;

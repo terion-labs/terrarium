@@ -1564,11 +1564,20 @@ async function cleanInvitations(options: ClusterInviteCleanupOptions): Promise<v
   if (joined.length) console.log(success(`Kept joined cluster peer ${joined.join(", ")}`));
 }
 
+export function classifyJoinError(stderr: string): string {
+  if (/storage[- ]pool|cluster member specific|zfs/i.test(stderr)) return "storage registration";
+  if (/connection (?:refused|reset)|no route|timeout|timed out|network is unreachable/i.test(stderr)) return "peer connection";
+  if (/trust|token|certificate|fingerprint/i.test(stderr)) return "peer authentication";
+  if (/ovn|network/i.test(stderr)) return "network registration";
+  return "membership setup";
+}
+
 export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void> {
   if (!options.token) {
     throw new Error("--token is required");
   }
 
+  console.log("Checking cluster invitation and local storage");
   const { expiresAt } = decodeLxdJoinToken(options.token);
   if (expiresAt && !(Date.parse(expiresAt) > Date.now())) throw new Error("The cluster token expired. Request a new invitation.");
   const storagePool = options.storagePool || DEFAULT_STORAGE_POOL;
@@ -1606,7 +1615,9 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
   if (wireGuardBundle && endpointHost(address) !== wireGuardBundle.tunnelIp) {
     throw new Error("The join address must match the WireGuard tunnel address in the invitation.");
   }
+  console.log("Registering verified member storage");
   await prepareJoinStorage(storage, joiner);
+  console.log("Configuring member networking and firewall");
   if (wireGuardBundle) {
     const localMemberName = decodeLxdJoinToken(options.token).serverName || (await discoverMemberName());
     const localPublicKey = await wireGuardPublicKey(wireGuardBundle.privateKey);
@@ -1635,7 +1646,14 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
   }
   await openClusterFirewall(peerCidrs);
   if (!joiner) await prepareLocalLxdForClusterJoin();
-  await runText([LXD, "init", "--preseed"], PREFIX, { stdin: preseed });
+  console.log("Joining the LXD cluster");
+  const result = await runAllowFailure([LXD, "init", "--preseed"], { stdin: preseed, timeoutMs: 600000 });
+  if (result.exitCode !== 0) {
+    // The preseed and some LXD errors include credentials. Share only the category.
+    const reason = classifyJoinError(result.stderr);
+    throw new Error(`LXD join failed during ${reason} (exit ${result.exitCode}). Check membership on the seed before retrying.`);
+  }
+  console.log("Reading shared cluster configuration");
 
   if (!options.skipExport && !exportClusterStoreToConfigFile(CONFIG_PATH, PREFIX)) {
     throw new Error("joined cluster, but Terrarium config was not found in the LXD dqlite store");

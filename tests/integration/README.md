@@ -41,6 +41,11 @@ bun run tests/integration/index.ts --suite smoke --keep-on-failure
 TERRARIUM_INTEGRATION_OUTPUT_DIR=tests/integration/output/my-run bun run tests/integration/index.ts --cleanup-only
 ```
 
+The GitHub Actions full workflow checks S3 conditional writes and manifest
+readback in its own temporary prefix before provisioning any hosts. Dispatch
+it with `only=s3` for that check alone. The runner removes its test objects
+after the probe. Full runs also check the installed CLI on both Ubuntu versions.
+
 Flags:
 
 - `--suite smoke|full` selects the smoke or full suite.
