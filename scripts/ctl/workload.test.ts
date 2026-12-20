@@ -17,9 +17,10 @@ function lab() {
     "volatile.uuid": "lxd-id", "user.terrarium.revision": revision
   };
   const devices: Record<string, Record<string, string>> = { root: { type: "disk", path: "/" }, eth0: { type: "nic" } };
-  const instance = { name: "app", type: "container", status: "Running", location: "seed", config, expanded_devices: devices };
+  const instance = { name: "app", type: "container", status: "Running", location: "seed", ephemeral: false, config, expanded_devices: devices };
   const log: string[] = [];
-  const state = { fail: "", snapshots: [] as string[], renewed: false, replaced: false, blockNetwork: false };
+  const state = { fail: "", snapshots: [] as string[], renewed: false, replaced: false, blockNetwork: false,
+    expireOnInit: false, expireAfterProbe: false };
   const run: LxdRunner = async args => {
     const cmd = args.join(" ");
     log.push(cmd);
@@ -34,7 +35,17 @@ function lab() {
         if (state.renewed) config[EXPIRY] = new Date(now + 3600_000).toISOString();
         data = instance;
       }
-    } else if (cmd.includes(" device add ") && !state.blockNetwork) devices.eth0 = { type: "none" };
+    } else if (args.includes("init") && args.some(arg => arg.startsWith(LEASE + "="))) {
+      instance.status = "Stopped";
+      for (let i = 1; i < args.length; i++) {
+        if (args[i - 1] !== "--config") continue;
+        const [key, ...value] = args[i].split("=");
+        config[key] = value.join("=");
+      }
+      if (state.expireOnInit) config[EXPIRY] = new Date(0).toISOString();
+    } else if (args.includes("start")) instance.status = "Running";
+    else if (args.includes("curl") && state.expireAfterProbe) config[EXPIRY] = new Date(0).toISOString();
+    else if (cmd.includes(" device add ") && !state.blockNetwork) devices.eth0 = { type: "none" };
     else if (cmd.includes(" stop ")) {
       instance.status = "Stopped";
       if (state.replaced) instance.config = { ...instance.config, "volatile.uuid": "replacement" };
@@ -64,6 +75,23 @@ describe("bounded workloads", () => {
     await expireWorkloads(run, now);
     expect(log.filter(cmd => cmd.includes(" stop "))).toHaveLength(1);
     expect(log.join("\n")).not.toContain("delete");
+  });
+
+  test("a lease that elapsed while fetching the image never starts", async () => {
+    const { log, run, state } = lab();
+    state.expireOnInit = true;
+    const options = { owner: "ci", ttl: "1m" };
+    await expect(executeLaunch(buildLaunchPlan("ubuntu:24.04", "app", options), options, run)).rejects.toThrow("unexpired");
+    expect(log.some(cmd => cmd.includes(" init "))).toBeTrue();
+    expect(log.some(cmd => cmd.includes(" start "))).toBeFalse();
+  });
+
+  test("an ephemeral LXD instance is never stopped by lease expiry or preview cleanup", async () => {
+    const { log, run, instance } = lab();
+    instance.ephemeral = true;
+    await expect(expireWorkloads(run, now)).rejects.toThrow("ephemeral");
+    await expect(removePreview("app", preview, run)).rejects.toThrow("ephemeral");
+    expect(log.every(cmd => cmd.includes(" query "))).toBeTrue();
   });
 
   test("a concurrent renewal cancels expiry and an incorrect owner cannot renew", async () => {
@@ -142,6 +170,14 @@ describe("staged launches", () => {
 });
 
 describe("pinned previews", () => {
+  test("an expired preview cannot publish after a successful backend probe", async () => {
+    const { run, log, state } = lab();
+    state.expireAfterProbe = true;
+    const options = previewOptions(parseWorkloadFile(stringify(spec)), { owner: "ci" });
+    await expect(executeLaunch(buildLaunchPlan(spec.image, "app", options), options, run)).rejects.toThrow("expired");
+    expect(log.join("\n")).not.toContain("user.proxy=");
+  });
+
   test("the reviewed revision is verified and the public route waits for backend health", async () => {
     const { run, log } = lab();
     const options = previewOptions(parseWorkloadFile(stringify(spec)), { owner: "ci" });
@@ -165,7 +201,7 @@ describe("pinned previews", () => {
     }
   });
 
-  test.each(["id", "owner", "revision", "approval", "snapshot", "mount", "system", "changed UUID"])("cleanup refuses unsafe %s", async risk => {
+  test.each(["id", "owner", "revision", "approval", "snapshot", "mount", "system", "missing UUID", "changed UUID"])("cleanup refuses unsafe %s", async risk => {
     const { run, state, devices, config, log } = lab();
     const options = { ...preview };
     if (risk === "approval") options.yes = false;
@@ -175,6 +211,7 @@ describe("pinned previews", () => {
     if (risk === "snapshot") state.snapshots = ["saved"];
     if (risk === "mount") devices.share = { type: "disk", source: "/srv/shared", path: "/data" };
     if (risk === "system") config["user.terrarium.system"] = "idp";
+    if (risk === "missing UUID") delete config["volatile.uuid"];
     if (risk === "changed UUID") state.replaced = true;
     await expect(removePreview("app", options, run)).rejects.toThrow();
     expect(log.join("\n")).not.toContain("delete");

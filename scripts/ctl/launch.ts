@@ -5,7 +5,7 @@ import { runAllowFailure, shellEscape } from "../lib/common";
 import { parseProxyLabel } from "../terrarium-traefik-sync";
 import { cliOption } from "./context";
 import { createHash, randomUUID } from "node:crypto";
-import { disconnectWorkload, EXPIRY, LEASE, OWNER, PREVIEW, workloadLabels, workloadName, type WorkloadOptions } from "./workload";
+import { assertLease, disconnectWorkload, EXPIRY, LEASE, OWNER, PREVIEW, workloadLabels, workloadName, type WorkloadOptions } from "./workload";
 import { instanceType, lxcArgs, lxcCommand, readinessTimeout, record, vmLaunchTarget, waitForInstanceReady, readInstance, type LxdRunner } from "../lib/lxd-instance";
 
 const LAUNCH_DIR = "/var/lib/terrarium-launch";
@@ -465,7 +465,7 @@ function finalizeLaunch(inputs: ReturnType<typeof prepareLaunch>, options: Launc
   if (options.vm && options.profiles?.some((profile) => ["default", "terrarium", "strict", "dev", "kvm"].includes(profile))) {
     throw new Error("Container profiles cannot be used for VMs; choose vm, vm-dev, or a VM-compatible custom profile");
   }
-  const staged = Boolean(cloudInit || options.egress === "none");
+  const staged = Boolean(cloudInit || options.egress === "none" || options.ttl);
   if (options.resume && !staged) throw new Error("Only a staged launch can be resumed.");
   const args = lxcArgs(staged ? "init" : "launch", normalizedImage, normalizedName);
   if (options.vm) args.push("--vm");
@@ -517,14 +517,15 @@ export async function launchCmd(image: string, name: string, options: LaunchOpti
 }
 
 /** Never re-send user data to an existing guest identified by name alone. */
-async function verifyResume(plan: LaunchPlan, options: LaunchOptions, run: LxdRunner): Promise<void> {
+async function verifyStagedGuest(plan: LaunchPlan, options: LaunchOptions, run: LxdRunner): Promise<void> {
   const existing = await readInstance(plan.instanceName, run);
   const config = existing.config;
+  if (options.ttl) assertLease(existing, options.owner);
   if (existing.status.toLowerCase() !== "stopped" || !plan.operation || !plan.fingerprint ||
       config["user.terrarium.launch_id"] !== plan.operation || config["user.terrarium.launch_plan"] !== plan.fingerprint ||
       config[OWNER] !== options.owner || (options.ttl && (config[LEASE] !== plan.operation || !(Date.parse(config[EXPIRY]) > Date.now()))) ||
       (config["cloud-init.user-data"] && config["cloud-init.user-data"] !== plan.cloudInit)) {
-    throw new Error(`${plan.instanceName}: resume requires the same incomplete launch, unchanged inputs and an unexpired stopped guest.`);
+    throw new Error(`${plan.instanceName}: expected the same incomplete launch, unchanged inputs and an unexpired stopped guest.`);
   }
 }
 
@@ -532,9 +533,7 @@ export async function executeLaunch(plan: LaunchPlan, options: LaunchOptions, ru
   const name = plan.instanceName;
   const expiry = plan.args.find(arg => arg.startsWith(EXPIRY + "="))?.slice(EXPIRY.length + 1);
   if (expiry && Date.parse(expiry) <= Date.now()) throw new Error("The workload expired during planning. Review its lifetime.");
-  if (options.resume) {
-    await verifyResume(plan, options, run);
-  } else {
+  if (!options.resume) {
     const result = await run(plan.args, { timeoutMs: 30 * 60_000 });
     if (result.exitCode !== 0) {
       throw new Error(`${name}: creation failed (exit ${result.exitCode}). Check lxc info ${name} and the selected image, profile and limits.`);
@@ -543,6 +542,9 @@ export async function executeLaunch(plan: LaunchPlan, options: LaunchOptions, ru
   }
   if (plan.operation) {
     if (options.preview) console.log("Preview ID " + plan.operation);
+    // The initial image fetch can take longer than a short lease. Check the
+    // actual guest (including its original resume deadline) before starting.
+    if (options.resume || options.ttl) await verifyStagedGuest(plan, options, run);
     let phase = "network isolation";
     try {
       if (options.egress === "none") await disconnectWorkload(name, run);
@@ -578,6 +580,14 @@ export async function executeLaunch(plan: LaunchPlan, options: LaunchOptions, ru
     const probe = ["curl", "-qgsS", "--max-time", "5", "-o", "/dev/null", "-w", "%{http_code}", "--"];
     await waitForHttp(name, "backend", lxcArgs("exec", name, "--", ...probe, `http://127.0.0.1:${route.targetPort}${path}`), deadline, run);
     if (options.preview) {
+      const current = await readInstance(name, run);
+      assertLease(current, options.owner);
+      const { config } = current;
+      if (current.status.toLowerCase() !== "running" || config[PREVIEW] !== plan.operation ||
+          config[LEASE] !== plan.operation || config["user.terrarium.revision"] !== options.preview.revision ||
+          config["user.terrarium.launch_plan"] !== plan.fingerprint || Date.parse(config[EXPIRY]) <= Date.now()) {
+        throw new Error(`${name}: preview changed or expired during provisioning. No route was published.`);
+      }
       await lxcCommand(["config", "set", name, "user.proxy=" + options.proxies!.join(",")], { timeoutMs: 15_000 }, run);
     }
     if (route.wildcardBaseHost) {

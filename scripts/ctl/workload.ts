@@ -53,6 +53,8 @@ export function assertWorkload(instance: LxdInstance): void {
 
 export function assertLease(instance: LxdInstance, owner: string | undefined): void {
   assertWorkload(instance);
+  // In LXD a stop deletes an ephemeral instance, including its root volume.
+  if (instance.ephemeral) throw new Error(`${instance.name}: an ephemeral instance cannot retain its disks on stop. Inspect it manually.`);
   if (!owner || instance.config[OWNER] !== owner || !instance.config[LEASE] || !Number.isFinite(Date.parse(instance.config[EXPIRY]))) {
     throw new Error(`${instance.name}: provide the exact --owner of a leased workload.`);
   }
@@ -80,7 +82,8 @@ export async function expireWorkloads(run = runAllowFailure, now = Date.now()): 
       if (Date.parse(guest.config[EXPIRY]) > now) continue;
       // A renewal, move or name reuse after enumeration cancels this stop.
       const current = await readInstance(workloadName(guest.name), run);
-      if (current.config[LEASE] !== guest.config[LEASE] || current.location !== guest.location ||
+      if (!guest.config["volatile.uuid"] || current.config["volatile.uuid"] !== guest.config["volatile.uuid"] ||
+          current.config[LEASE] !== guest.config[LEASE] || current.location !== guest.location ||
           current.config[EXPIRY] !== guest.config[EXPIRY] || current.status.toLowerCase() === "stopped") continue;
       assertLease(current, guest.config[OWNER]);
       await lxcCommand(["stop", guest.name, "--timeout", "30"], { timeoutMs: 45_000 }, run);

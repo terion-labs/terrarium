@@ -10,6 +10,7 @@ export type LxdInstance = {
   architecture: string;
   location: string;
   status: string;
+  ephemeral?: boolean;
   config: Record<string, string>;
   expanded_config: Record<string, string>;
   devices: Record<string, LxdDevice>;
@@ -49,6 +50,7 @@ export function instanceType(value: unknown): InstanceType {
 export function parseInstance(value: unknown): LxdInstance {
   const raw = record(value, "LXD instance");
   if (typeof raw.name !== "string" || !raw.name) throw new Error("LXD instance is missing its name");
+  if (raw.ephemeral !== undefined && typeof raw.ephemeral !== "boolean") throw new Error("Invalid LXD ephemeral flag");
   const devices = (value: unknown) => Object.fromEntries(Object.entries(record(value ?? {}, "LXD devices"))
     .map(([name, device]) => [name, stringMap(device, `LXD device ${name}`)]));
   return {
@@ -56,6 +58,7 @@ export function parseInstance(value: unknown): LxdInstance {
     architecture: typeof raw.architecture === "string" ? raw.architecture : "",
     location: typeof raw.location === "string" ? raw.location : "",
     status: typeof raw.status === "string" ? raw.status : "",
+    ephemeral: raw.ephemeral === true,
     config: stringMap(raw.config, "LXD config"),
     expanded_config: stringMap(raw.expanded_config ?? raw.config, "LXD expanded config"),
     devices: devices(raw.devices), expanded_devices: devices(raw.expanded_devices ?? raw.devices),
