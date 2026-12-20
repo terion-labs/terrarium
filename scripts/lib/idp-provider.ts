@@ -45,7 +45,7 @@ export function validatePublicIdpProvider(provider: string): PublicIdpProvider {
 }
 
 export function resolveEffectiveIdpProvider(mode: string, explicitProvider = ""): EffectiveIdpProvider {
-  const provider = explicitProvider.trim();
+  const provider = explicitProvider.trim().toLowerCase();
   if (provider && provider !== "generic") {
     return validatePublicIdpProvider(provider);
   }
@@ -78,7 +78,7 @@ export function resolveLxdOidcScopes(config: IdpProviderConfig, provider: Effect
 export function resolveLocalIdpOutputsPath(config: IdpProviderConfig): string {
   return (
     nonEmptyConfigValue(config, "terrarium_local_idp_outputs_path") ||
-    (config.terrarium_idp_provider === "logto" ? "/etc/terrarium/idp-apps.json" : nonEmptyConfigValue(config, "terrarium_zitadel_outputs_path")) ||
+    (nonEmptyConfigValue(config, "terrarium_idp_provider").toLowerCase() === "logto" ? "/etc/terrarium/idp-apps.json" : nonEmptyConfigValue(config, "terrarium_zitadel_outputs_path")) ||
     DEFAULT_LOCAL_IDP_OUTPUTS_PATH
   );
 }

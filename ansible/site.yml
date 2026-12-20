@@ -199,9 +199,10 @@
           - ansible_distribution_version in ['24.04', '26.04']
         fail_msg: Terrarium supports Ubuntu 24.04 and 26.04 LTS.
     - name: Check Docker registry credentials for hardened images
-      ansible.builtin.stat:
-        path: "{{ terrarium_docker_registry_config_path }}"
+      ansible.builtin.slurp:
+        src: "{{ terrarium_docker_registry_config_path }}"
       register: terrarium_docker_registry_config
+      failed_when: false
       no_log: true
     - name: Resolve hardened image preference
       ansible.builtin.set_fact:
@@ -210,7 +211,7 @@
             (terrarium_docker_hardened_images | string | lower) in ['true', 'yes', '1']
             or (
               (terrarium_docker_hardened_images | string | lower) == 'auto'
-              and terrarium_docker_registry_config.stat.exists
+              and (terrarium_docker_registry_config.content | default('') | b64decode | terrarium_has_dhi_credentials)
             )
           }}
       no_log: true
@@ -227,9 +228,14 @@
         terrarium_idp_provider_effective: >-
           {{
             (terrarium_idp_provider | default('', true) | string | trim | lower)
-            if (terrarium_idp_provider | default('', true) | string | trim | length > 0)
+            if (terrarium_idp_provider | default('', true) | string | trim | lower) not in ['', 'generic']
             else ('zitadel' if terrarium_idp_mode == 'local' else 'generic')
           }}
+    - name: Reject unsupported identity modes and providers before provisioning
+      ansible.builtin.assert:
+        that:
+          - terrarium_idp_mode in ['local', 'oidc']
+          - terrarium_idp_provider_effective in ['generic', 'zitadel', 'logto']
     - name: Resolve OIDC claim and scope defaults
       ansible.builtin.set_fact:
         terrarium_oidc_groups_claim_effective: >-
@@ -273,7 +279,7 @@
         terrarium_zitadel_outputs_path_effective: >-
           {{
             (terrarium_local_idp_outputs_path | default('', true) | string | trim)
-            if (terrarium_local_idp_outputs_path | default('', true) | string | trim | length > 0)
+            if terrarium_idp_provider_effective == 'zitadel' and (terrarium_local_idp_outputs_path | default('', true) | string | trim | length > 0)
             else (terrarium_zitadel_outputs_path | default('/etc/terrarium/zitadel-apps.json', true))
           }}
     - name: Resolve container image defaults
@@ -463,9 +469,6 @@
         - "{{ terrarium_traefik_config_dir }}/bootstrap-certs"
         - /usr/local/share/ca-certificates/terrarium-bootstrap.crt
       register: terrarium_bootstrap_tls_retired
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
 
     - name: Refresh system CA certificates after retiring bootstrap TLS
       ansible.builtin.command: update-ca-certificates
@@ -478,112 +481,57 @@
         state: restarted
       when: terrarium_bootstrap_tls_retired is changed
 
-    - name: Wait for local auth domain to serve public TLS
-      ansible.builtin.command:
-        argv:
-          - curl
-          - -fsS
-          - --noproxy
-          - "*"
-          - --resolve
-          - "{{ terrarium_auth_domain }}:443:127.0.0.1"
-          - --connect-timeout
-          - "10"
-          - --max-time
-          - "20"
-          - "{{ terrarium_local_idp_discovery_url_effective }}"
-      register: terrarium_auth_public_tls
-      retries: 36
-      delay: 10
-      until: terrarium_auth_public_tls.rc == 0
-      changed_when: false
-      failed_when: false
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
+    - name: Require local discovery with public TLS after removing temporary trust
+      when: terrarium_idp_mode == 'local'
+      block:
+        - name: Wait for local auth domain to serve public TLS
+          ansible.builtin.command: &local_discovery
+            argv:
+              - curl
+              - --disable
+              - -fsS
+              - --noproxy
+              - "*"
+              - --resolve
+              - "{{ terrarium_auth_domain }}:443:127.0.0.1"
+              - --connect-timeout
+              - "5"
+              - --max-time
+              - "10"
+              - "{{ terrarium_local_idp_discovery_url_effective }}"
+          register: terrarium_auth_public_tls
+          retries: 36
+          delay: 10
+          until: &issuer_ready >-
+            terrarium_auth_public_tls.rc == 0 and
+            (terrarium_auth_public_tls.stdout | terrarium_discovery_matches(terrarium_oidc_issuer_effective))
+          changed_when: false
+          no_log: true
+      rescue:
+        - name: Restart Traefik to retry local auth ACME after public TLS wait failure
+          ansible.builtin.systemd:
+            name: traefik
+            state: restarted
 
-    - name: Restart Traefik to retry local auth ACME after public TLS wait failure
+        - name: Wait again for local auth domain to serve public TLS after ACME retry
+          ansible.builtin.command: *local_discovery
+          register: terrarium_auth_public_tls
+          retries: 36
+          delay: 10
+          until: *issuer_ready
+          changed_when: false
+          no_log: true
+
+    - name: Reload management proxy with the public CA bundle
       ansible.builtin.systemd:
-        name: traefik
+        name: terrarium-oauth2-proxy.service
         state: restarted
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls is defined
-        - terrarium_auth_public_tls.rc | default(0) != 0
+      when: terrarium_idp_mode == 'local' and terrarium_bootstrap_tls_retired is changed
 
-    - name: Wait again for local auth domain to serve public TLS after ACME retry
-      ansible.builtin.command:
-        argv:
-          - curl
-          - -fsS
-          - --noproxy
-          - "*"
-          - --resolve
-          - "{{ terrarium_auth_domain }}:443:127.0.0.1"
-          - --connect-timeout
-          - "10"
-          - --max-time
-          - "20"
-          - "{{ terrarium_local_idp_discovery_url_effective }}"
-      register: terrarium_auth_public_tls_retry
-      retries: 36
-      delay: 10
-      until: terrarium_auth_public_tls_retry.rc == 0
+    - name: Refresh route proxies with the public CA bundle
+      ansible.builtin.command: /usr/local/bin/terrariumctl proxy sync
       changed_when: false
-      failed_when: false
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls is defined
-        - terrarium_auth_public_tls.rc | default(0) != 0
-
-    - name: Select local auth public TLS wait result
-      ansible.builtin.set_fact:
-        terrarium_auth_public_tls_effective: >-
-          {{
-            terrarium_auth_public_tls_retry
-            if (
-              (terrarium_auth_public_tls.rc | default(1)) != 0
-              and terrarium_auth_public_tls_retry is defined
-            )
-            else terrarium_auth_public_tls
-          }}
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls is defined
-
-    - name: Show local auth TLS diagnostics after public TLS failure
-      ansible.builtin.shell: |
-        set +e
-        echo "== presented certificate =="
-        timeout 10s openssl s_client -connect 127.0.0.1:443 -servername "$TERRARIUM_AUTH_DOMAIN" -showcerts </dev/null 2>/dev/null \
-          | openssl x509 -noout -subject -issuer -ext subjectAltName 2>&1 || true
-        echo
-        echo "== Traefik static TLS resolver config =="
-        sed -n '/certificatesResolvers:/,$p' "$TERRARIUM_TRAEFIK_CONFIG_DIR/traefik.yml" 2>&1 || true
-        echo
-        echo "== recent Traefik ACME logs =="
-        journalctl -u traefik --no-pager -n 300 2>&1 | grep -Ei 'acme|certificate|challenge|letsencrypt|unable|error|self-signed' || true
-      environment:
-        TERRARIUM_AUTH_DOMAIN: "{{ terrarium_auth_domain }}"
-        TERRARIUM_TRAEFIK_CONFIG_DIR: "{{ terrarium_traefik_config_dir }}"
-      changed_when: false
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls_effective is defined
-        - terrarium_auth_public_tls_effective.rc | default(0) != 0
-
-    - name: Warn when local auth domain still does not serve public TLS
-      ansible.builtin.debug:
-        msg: "Local auth domain {{ terrarium_auth_domain }} does not serve public TLS yet after retiring bootstrap TLS; Traefik ACME will keep retrying, and diagnostics are shown above."
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls_effective is defined
-        - terrarium_auth_public_tls_effective.rc | default(0) != 0
+      when: terrarium_idp_mode == 'local' and terrarium_bootstrap_tls_retired is changed
 
     - name: Enable Traefik sync timer after dependent services are configured
       ansible.builtin.systemd:
@@ -593,7 +541,7 @@
         daemon_reload: true
 
     # Leave the old runtime available for recovery if the replacement is not ready.
-    - name: Verify replacement identity discovery before retiring other providers
+    - name: Verify external identity discovery before retiring local providers
       ansible.builtin.uri:
         url: "{{ terrarium_oidc_issuer_effective | regex_replace('/+$', '') }}/.well-known/openid-configuration"
         return_content: true
@@ -603,7 +551,20 @@
       retries: 3
       delay: 5
       until: terrarium_identity_ready.status | default(0) == 200 and terrarium_identity_ready.json.issuer | default('') | regex_replace('/+$', '') == terrarium_oidc_issuer_effective | regex_replace('/+$', '')
-      when: terrarium_idp_mode in ['local', 'oidc']
+      when: terrarium_idp_mode == 'oidc'
+      no_log: true
+
+    - name: Confirm management proxy readiness before retiring other providers
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ terrarium_oauth2_proxy_port | default(4180) }}/ping"
+        use_proxy: false
+        follow_redirects: none
+        return_content: true
+        timeout: 3
+      register: terrarium_management_proxy
+      retries: 12
+      delay: 5
+      until: terrarium_management_proxy.status | default(0) == 200 and terrarium_management_proxy.content | default('') | trim == 'OK'
       no_log: true
 
     - name: Retire inactive identity services after successful reconciliation
@@ -616,8 +577,11 @@
       loop_control:
         loop_var: inactive
       when:
-        - terrarium_identity_ready is succeeded
-        - terrarium_identity_ready is not skipped
+        - terrarium_management_proxy is succeeded
+        - terrarium_management_proxy is not skipped
+        - >-
+          (terrarium_idp_mode == 'local' and terrarium_auth_public_tls is succeeded and terrarium_auth_public_tls is not skipped)
+          or (terrarium_idp_mode == 'oidc' and terrarium_identity_ready is succeeded and terrarium_identity_ready is not skipped)
         - terrarium_idp_mode != 'local' or terrarium_idp_provider_effective != inactive.provider
 
     - name: Record the last successful reconciliation privately

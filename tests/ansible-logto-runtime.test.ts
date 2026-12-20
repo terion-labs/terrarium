@@ -95,7 +95,7 @@ describe("Ansible Logto runtime role", () => {
     expect(tasks).toContain("ensure_proxy terrarium-logto-admin {{ terrarium_logto_admin_port }}");
     expect(tasks).toContain("Run Logto reconciliation");
     expect(tasks).toContain("/usr/local/bin/terrariumctl idp sync");
-    expect(tasks).toContain("environment:\n        TERRARIUM_LOGTO_ADMIN_PASSWORD: \"{{ terrarium_logto_admin_password_raw.stdout }}\"");
+    expect(tasks).toContain("TERRARIUM_LOGTO_ADMIN_PASSWORD: \"{{ terrarium_logto_admin_password_raw.stdout }}\"");
     expect(tasks).not.toContain("TERRARIUM_LOGTO_ADMIN_PASSWORD: \"{{ terrarium_root_password_plaintext");
     expect(tasks.slice(adminPasswordReadIndex, syncIndex)).toContain("no_log: true");
     expect(tasks.slice(syncIndex, disabledIndex)).toContain("no_log: true");

@@ -1,3 +1,5 @@
+import { syncLogtoRouteCallbacks } from "./terrarium-logto-sync";
+import { zitadelApi } from "./terrarium-zitadel-sync";
 import { resolveEffectiveIdpProvider, resolveOidcScopes, resolveOidcGroupsClaim, resolveLocalIdpOutputsPath } from "./lib/idp-provider";
 import { applyFirewall, planFirewall, publishProxyFiles } from "./lib/proxy-publish";
 import { createHash } from "node:crypto";
@@ -29,9 +31,6 @@ const ZITADEL_BOOTSTRAP_DIR = "/var/lib/terrarium/zitadel/bootstrap";
 const SYSTEM_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt";
 const CONTAINER_CA_BUNDLE_PATH = "/etc/ssl/certs/terrarium-ca-certificates.crt";
 const ZITADEL_ROUTES_APP_NAME = "terrarium-routes";
-const ZITADEL_WAIT_ATTEMPTS = 12;
-const ZITADEL_WAIT_INTERVAL_MS = 3000;
-const ZITADEL_HTTP_STATUS_MARKER = "__terrarium_http_status__:";
 const PROXY_BACKEND_STATE_PATH = "/var/lib/terrarium/proxy-backends.json";
 const PROXY_BACKEND_DEVICE_PREFIX = "terrarium-proxy";
 const PROXY_BACKEND_BASE_PORT = 18081;
@@ -148,11 +147,6 @@ type RouteAuthProfile = {
 type RouteAuthComposeArtifacts = {
   composeYaml: string;
   profileConfigs: Record<string, string>;
-};
-
-type RouteAuthComposeRender = {
-  composeYaml: string;
-  changed: boolean;
 };
 
 type CommandResult = Awaited<ReturnType<typeof runAllowFailure>>;
@@ -305,57 +299,6 @@ async function withProxySyncLock<T>(run: () => Promise<T>): Promise<T> {
     return await run();
   } finally {
     release();
-  }
-}
-
-function isRetriableZitadelApiError(message: string): boolean {
-  const lowered = message.toLowerCase();
-  return [
-    "failed to connect",
-    "connection refused",
-    "empty reply from server",
-    "timed out",
-    "timeout was reached",
-    "bad gateway",
-    "service unavailable",
-    "gateway timeout",
-    "404 page not found",
-    "http 400",
-    "http 404",
-    "http 502",
-    "http 503",
-    "http 504"
-  ].some((needle) => lowered.includes(needle));
-}
-
-export function parseZitadelHttpOutput(raw: string): { status: number; body: string } {
-  const markerIndex = raw.lastIndexOf(ZITADEL_HTTP_STATUS_MARKER);
-  if (markerIndex === -1) {
-    throw new Error("ZITADEL API response did not include an HTTP status marker");
-  }
-
-  const body = raw.slice(0, markerIndex).replace(/\n$/, "");
-  const statusRaw = raw.slice(markerIndex + ZITADEL_HTTP_STATUS_MARKER.length).trim();
-  const status = Number(statusRaw);
-  if (!Number.isInteger(status) || status < 100 || status > 599) {
-    throw new Error(`ZITADEL API response included invalid HTTP status: ${statusRaw || "<empty>"}`);
-  }
-  return { status, body };
-}
-
-function formatZitadelHttpFailure(method: string, path: string, status: number, body: string): string {
-  return `ZITADEL API ${method} ${path} returned HTTP ${status}: ${compactCommandOutput(body)}`;
-}
-
-export function isZitadelNoChangesResponse(status: number, body: string): boolean {
-  if (status !== 400) {
-    return false;
-  }
-  try {
-    const parsed = JSON.parse(body) as { code?: unknown; message?: unknown };
-    return parsed.code === 9 && typeof parsed.message === "string" && parsed.message.toLowerCase().includes("no changes");
-  } catch {
-    return body.toLowerCase().includes("no changes");
   }
 }
 
@@ -528,7 +471,7 @@ function parseProxyItem(item: string): HttpProxyItem | TransportProxyItem {
   }
 
   const hostPort = proxyPort(match[2]);
-  if (match[1] === "tcp" && [80, 443, 4180, 18080].includes(hostPort)) {
+  if (match[1] === "tcp" && [22, 80, 443, 4180, 8443, 9090, 18080].includes(hostPort)) {
     throw new Error(`TCP host port ${hostPort} is reserved by Terrarium`);
   }
   return {
@@ -545,28 +488,6 @@ export function parseProxyLabel(label: string): Array<HttpProxyItem | TransportP
 
 export function validateProxyLabel(label: string): void {
   parseProxyLabel(label);
-}
-
-function zitadelCurlBase(authDomain: string, pat: string, method: "GET" | "POST" | "PUT" | "DELETE", url: string): string[] {
-  const cmd = [
-    "curl",
-    "-sS",
-    "--noproxy",
-    "*",
-    "--resolve",
-    `${authDomain}:443:127.0.0.1`,
-    "--connect-timeout",
-    "10",
-    "--max-time",
-    "20",
-    "--write-out",
-    `\n${ZITADEL_HTTP_STATUS_MARKER}%{http_code}`
-  ];
-  if (existsSync(SYSTEM_CA_BUNDLE_PATH)) {
-    cmd.push("--cacert", SYSTEM_CA_BUNDLE_PATH);
-  }
-  cmd.push("-X", method, "-H", `Authorization: Bearer ${pat}`, "-H", "Content-Type: application/json", url);
-  return cmd;
 }
 
 async function lxcInstanceExists(instanceName: string): Promise<boolean> {
@@ -594,46 +515,6 @@ async function readLocalZitadelPat(config: Record<string, unknown>): Promise<{ p
     return { error: `route auth local IDP sync requires ${patPath}` };
   }
   return { pat: readFileSync(patPath, "utf8").trim() };
-}
-
-async function zitadelApi<T>(
-  authDomain: string,
-  pat: string,
-  method: "GET" | "POST" | "PUT" | "DELETE",
-  path: string,
-  body?: unknown
-): Promise<T> {
-  const cmd = zitadelCurlBase(authDomain, pat, method, `https://${authDomain}${path}`);
-  if (body !== undefined && method !== "GET") {
-    cmd.push("-d", JSON.stringify(body));
-  }
-
-  let lastError = "";
-  for (let attempt = 0; attempt < ZITADEL_WAIT_ATTEMPTS; attempt += 1) {
-    const result = await runAllowFailure(cmd);
-    if (result.exitCode === 0) {
-      try {
-        const response = parseZitadelHttpOutput(result.stdout);
-        if (response.status >= 200 && response.status < 300) {
-          return JSON.parse(response.body || "null") as T;
-        }
-        if (isZitadelNoChangesResponse(response.status, response.body)) {
-          return JSON.parse(response.body || "null") as T;
-        }
-        lastError = formatZitadelHttpFailure(method, path, response.status, response.body);
-      } catch (error) {
-        lastError = String(error).replace(/^Error: /, "");
-      }
-    } else {
-      lastError = result.stderr.trim() || result.stdout.trim() || `ZITADEL API ${method} ${path} failed`;
-    }
-    if (!isRetriableZitadelApiError(lastError)) {
-      throw new Error(lastError);
-    }
-    await Bun.sleep(ZITADEL_WAIT_INTERVAL_MS);
-  }
-
-  throw new Error(`timed out waiting for ZITADEL API ${method} ${path}: ${lastError}`);
 }
 
 async function lookupZitadelProjectId(authDomain: string, pat: string, outputs: Record<string, { value?: string }>): Promise<string> {
@@ -671,35 +552,27 @@ async function syncLocalRoutesClient(config: Record<string, unknown>, profiles: 
     return [];
   }
   const idpProvider = resolveEffectiveIdpProvider(idpMode, configString(config, "terrarium_idp_provider"));
-  if (idpProvider !== "zitadel") {
-    return [];
-  }
-
   const authDomain = configString(config, "terrarium_auth_domain");
   const manageDomain = configString(config, "terrarium_manage_domain");
   if (!authDomain || !manageDomain) {
     return ["route auth local IDP sync requires terrarium_auth_domain and terrarium_manage_domain"];
   }
 
-  const { pat: adminPat = "", error } = await readLocalZitadelPat(config);
-  if (error) {
-    return [error];
-  }
-  if (!adminPat) {
-    return ["route auth local IDP sync requires a non-empty bootstrap PAT"];
-  }
-
   const outputs = readJsonFile<Record<string, { value?: string }>>(resolveLocalIdpOutputsPath(config), {});
+  const redirectUris = profiles.length
+    ? [...new Set(profiles.map(profile => `https://${profile.callbackHost}${profile.callbackPath}`))]
+    : [`https://${manageDomain}/oauth2/app/callback`];
+  const postLogoutRedirectUris = [...new Set([`https://${manageDomain}/`, ...profiles.map(profile => `https://${profile.callbackHost}/`)])];
 
   try {
+    if (idpProvider === "logto") {
+      await syncLogtoRouteCallbacks(config, outputs.routes_client_id?.value ?? "", { redirectUris, postLogoutRedirectUris });
+      return [];
+    }
+    const { pat: adminPat, error } = await readLocalZitadelPat(config);
+    if (!adminPat) return [error || "route auth local IDP sync requires a non-empty bootstrap PAT"];
     const projectId = await lookupZitadelProjectId(authDomain, adminPat, outputs);
     const appId = await lookupRoutesAppId(authDomain, adminPat, projectId);
-    const redirectUris =
-      profiles.length > 0
-        ? profiles.map((profile) => `https://${profile.callbackHost}${profile.callbackPath}`)
-        : [`https://${manageDomain}/oauth2/app/callback`];
-    const postLogoutRedirectUris = [...new Set([`https://${manageDomain}/`, ...profiles.map((profile) => `https://${profile.callbackHost}/`)])];
-
     await zitadelApi(
       authDomain,
       adminPat,
@@ -750,12 +623,12 @@ async function readMissing<T>(items: T[], read: (item: T) => Promise<void>): Pro
 async function loadInstancesForProxySync(): Promise<LxcInstance[]> {
   const result = await runAllowFailure(lxcArgs("list", "-f", "json"), { timeoutMs: 15_000 });
   if (result.exitCode !== 0) {
-    throw new Error(`LXD is not ready; refusing to overwrite proxy configuration: ${compactCommandOutput(result.stderr || result.stdout)}`);
+    throw new Error(`LXD is not ready; refusing to overwrite proxy configuration (exit ${result.exitCode})`);
   }
 
   const parsed = parseJsonFromOutput<LxcInstance[]>(result.stdout);
   if (!parsed) {
-    throw new Error(`LXD output was not valid JSON; refusing to overwrite proxy configuration: ${compactCommandOutput(result.stdout)}`);
+    throw new Error("LXD output was not valid JSON; refusing to overwrite proxy configuration");
   }
 
   if (!Array.isArray(parsed)) throw new Error("Invalid LXD instance list");
@@ -1389,7 +1262,8 @@ export function buildRouteAuthComposeArtifacts(
   profiles: RouteAuthProfile[],
   clientId: string,
   clientSecret: string,
-  cookieSecret: string
+  cookieSecret: string,
+  caRevision = ""
 ): RouteAuthComposeArtifacts {
   const idpMode = configString(config, "terrarium_idp_mode");
   const localIdp = idpMode === "local";
@@ -1446,6 +1320,11 @@ export function buildRouteAuthComposeArtifacts(
         profile.containerName,
         {
           image: oauth2ProxyImage,
+          // A failed compose up can leave an old inode mounted. Persist the
+          // desired content revision so retries recreate only stale services.
+          labels: {
+            "io.terrarium.auth.config": createHash("sha256").update(profileConfigs[profile.containerName]).update(caRevision).digest("hex")
+          },
           user: `${oauth2ProxyUid}:${oauth2ProxyGid}`,
           network_mode: "host",
           restart: "unless-stopped",
@@ -1454,7 +1333,10 @@ export function buildRouteAuthComposeArtifacts(
             `${ROUTE_AUTH_DIR}/${profile.containerName}.cfg:/etc/oauth2-proxy/oauth2-proxy.cfg:ro`,
             ...(localIdp ? [`${SYSTEM_CA_BUNDLE_PATH}:${CONTAINER_CA_BUNDLE_PATH}:ro`] : [])
           ],
-          ...(localIdp ? { environment: { SSL_CERT_FILE: CONTAINER_CA_BUNDLE_PATH } } : {})
+          ...(localIdp ? {
+            environment: { SSL_CERT_FILE: CONTAINER_CA_BUNDLE_PATH },
+            extra_hosts: [`${localAuthDomain}:127.0.0.1`]
+          } : {})
         }
       ];
     })
@@ -1469,16 +1351,17 @@ function buildRouteAuthCompose(
   clientId: string,
   clientSecret: string,
   cookieSecret: string
-): RouteAuthComposeRender {
-  const { composeYaml, profileConfigs } = buildRouteAuthComposeArtifacts(config, profiles, clientId, clientSecret, cookieSecret);
+): string {
+  const caRevision = configString(config, "terrarium_idp_mode") === "local"
+    ? createHash("sha256").update(readFileSync(SYSTEM_CA_BUNDLE_PATH)).digest("hex") : "";
+  const { composeYaml, profileConfigs } = buildRouteAuthComposeArtifacts(config, profiles, clientId, clientSecret, cookieSecret, caRevision);
   const oauth2ProxyGid = parseNumericId(requireRouteAuthOauth2ProxyGid(config), "terrarium_oauth2_proxy_gid");
-  let changed = false;
   for (const [containerName, content] of Object.entries(profileConfigs)) {
     const configPath = `${ROUTE_AUTH_DIR}/${containerName}.cfg`;
-    changed = writeIfChanged(configPath, content, { mode: 0o640, directoryMode: 0o700 }) || changed;
+    writeIfChanged(configPath, content, { mode: 0o640, directoryMode: 0o700 });
     chownSync(configPath, 0, oauth2ProxyGid);
   }
-  return { composeYaml, changed };
+  return composeYaml;
 }
 
 function requireRouteAuthOauth2ProxyGid(config: Record<string, unknown>): string {
@@ -1531,7 +1414,10 @@ async function probeRouteAuthListener(profile: RouteAuthProfile): Promise<string
   for (let attempt = 0; attempt < ROUTE_AUTH_READY_ATTEMPTS; attempt += 1) {
     const result = await runAllowFailure([
       "curl",
+      "--disable",
       "-fsS",
+      "--write-out",
+      "\n%{http_code}",
       "--noproxy",
       "*",
       "--connect-timeout",
@@ -1540,11 +1426,8 @@ async function probeRouteAuthListener(profile: RouteAuthProfile): Promise<string
       "3",
       endpoint
     ]);
-    if (result.exitCode === 0) {
-      return null;
-    }
-
-    lastResult = result;
+    if (result.exitCode === 0 && /^OK\s+200$/.test(result.stdout)) return null;
+    lastResult = { stdout: "", stderr: result.stderr || "unexpected OAuth readiness response" };
     if (attempt < ROUTE_AUTH_READY_ATTEMPTS - 1) {
       await Bun.sleep(ROUTE_AUTH_READY_INTERVAL_MS);
     }
@@ -1569,6 +1452,8 @@ async function syncRouteAuthStack(config: Record<string, unknown>, profiles: Rou
     if (!existsSync(ROUTE_AUTH_COMPOSE_PATH) || readFileSync(ROUTE_AUTH_COMPOSE_PATH, "utf8") === empty) return [];
     const down = await runAllowFailure(["docker", "compose", "-f", ROUTE_AUTH_COMPOSE_PATH, "down", "--remove-orphans"], { timeoutMs: 120_000 });
     if (down.exitCode !== 0) return [formatRouteAuthCommandFailure("failed to stop route auth stack", down)];
+    const callbackErrors = await syncLocalRoutesClient(config, []);
+    if (callbackErrors.length) return callbackErrors;
     writeIfChanged(ROUTE_AUTH_COMPOSE_PATH, empty, { mode: 0o600, directoryMode: 0o700 });
     return [];
   }
@@ -1593,7 +1478,7 @@ async function syncRouteAuthStack(config: Record<string, unknown>, profiles: Rou
   if (!clientId || !clientSecret) {
     if (idpMode === "local" && idpProvider === "logto") {
       errors.push(
-        "route auth local Logto client provisioning is not implemented; set terrarium_oidc_client_id and terrarium_oidc_client_secret or provide routes_client_id/routes_client_secret in local IDP outputs"
+        "Missing local Logto route credentials. Run terrariumctl idp sync."
       );
       return errors;
     }
@@ -1623,11 +1508,8 @@ async function syncRouteAuthStack(config: Record<string, unknown>, profiles: Rou
   if (clientErrors.length) return clientErrors;
 
   const rendered = buildRouteAuthCompose({ ...config, terrarium_oauth2_proxy_gid: oauth2ProxyGid }, profiles, clientId, clientSecret, cookieSecret);
-  const changed = writeIfChanged(ROUTE_AUTH_COMPOSE_PATH, rendered.composeYaml, { mode: 0o600, directoryMode: 0o700 }) || rendered.changed;
+  writeIfChanged(ROUTE_AUTH_COMPOSE_PATH, rendered, { mode: 0o600, directoryMode: 0o700 });
   const upArgs = ["docker", "compose", "-f", ROUTE_AUTH_COMPOSE_PATH, "up", "-d"];
-  if (changed) {
-    upArgs.push("--force-recreate");
-  }
   const result = await runAllowFailure(upArgs, { timeoutMs: 180_000 });
   if (result.exitCode !== 0) {
     errors.push(formatRouteAuthCommandFailure("failed to reconcile route auth stack", result));
@@ -1720,6 +1602,11 @@ export function buildDynamicConfig(
   const httpClaims = new Set<string>();
   const oauthProfileSchemes = new Map<string, "http" | "https">();
   const portClaims = new Set<string>();
+  if (configString(config, "terrarium_idp_mode") === "local") {
+    // Both providers may run during a migration.
+    for (const port of [8082, 8083, configString(config, "terrarium_logto_core_port", "3001"),
+      configString(config, "terrarium_logto_admin_port", "3002")]) portClaims.add(`tcp:${port}`);
+  }
   const dnsProvider = configString(config, "terrarium_acme_dns_provider");
   const errors: string[] = [];
   const { profiles: authProfiles, errors: authProfileErrors } = buildRouteAuthProfiles(containers, config, authPorts, inventory);

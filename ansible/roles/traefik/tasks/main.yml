@@ -99,10 +99,16 @@
     group: root
     mode: "0700"
 
+- name: Detect bootstrap trust left by an interrupted provisioning
+  ansible.builtin.stat:
+    path: /usr/local/share/ca-certificates/terrarium-bootstrap.crt
+  register: terrarium_bootstrap_trust
+
 - name: Check local trusted auth TLS before creating a temporary CA
   ansible.builtin.command:
     argv:
       - curl
+      - --disable
       - --silent
       - --noproxy
       - "*"
@@ -120,7 +126,7 @@
 
 - name: Determine whether bootstrap TLS is required
   ansible.builtin.set_fact:
-    terrarium_bootstrap_tls_enabled: "{{ terrarium_idp_mode == 'local' and (terrarium_auth_domain | default('') | length > 0) and terrarium_existing_auth_tls.rc | default(1) != 0 }}"
+    terrarium_bootstrap_tls_enabled: "{{ terrarium_idp_mode == 'local' and (terrarium_auth_domain | default('') | length > 0) and (terrarium_bootstrap_trust.stat.exists or terrarium_existing_auth_tls.rc | default(1) != 0) }}"
 
 - name: Create temporary certificate directory only during bootstrap
   ansible.builtin.file:
@@ -144,10 +150,21 @@
   register: terrarium_bootstrap_tls_openssl_config
   when: terrarium_bootstrap_tls_enabled
 
-- name: Check whether Traefik bootstrap certificate exists
-  ansible.builtin.stat:
-    path: "{{ terrarium_traefik_config_dir }}/bootstrap-certs/terrarium-bootstrap.crt"
-  register: terrarium_bootstrap_tls_cert_stat
+- name: Check whether the bootstrap key pair can still serve this domain
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cert=terrarium-bootstrap.crt
+    openssl x509 -in "$cert" -noout -checkend 3600
+    openssl verify -CAfile "$cert" -verify_hostname "$AUTH_DOMAIN" "$cert"
+    cmp <(openssl x509 -in "$cert" -noout -pubkey) <(openssl pkey -in terrarium-bootstrap.key -pubout -passin pass:)
+  args:
+    chdir: "{{ terrarium_traefik_config_dir }}/bootstrap-certs"
+    executable: /bin/bash
+  environment:
+    AUTH_DOMAIN: "{{ terrarium_auth_domain }}"
+  register: terrarium_bootstrap_key_pair
+  changed_when: false
+  failed_when: false
   when: terrarium_bootstrap_tls_enabled
 
 - name: Generate Traefik bootstrap certificate
@@ -169,7 +186,7 @@
       - "{{ terrarium_traefik_config_dir }}/bootstrap-certs/openssl.cnf"
   when:
     - terrarium_bootstrap_tls_enabled
-    - terrarium_bootstrap_tls_openssl_config.changed or not terrarium_bootstrap_tls_cert_stat.stat.exists
+    - terrarium_bootstrap_tls_openssl_config.changed or terrarium_bootstrap_key_pair.rc != 0
   notify: restart traefik
 
 - name: Render Traefik bootstrap certificate config
@@ -198,9 +215,7 @@
 
 - name: Refresh system CA certificates for bootstrap trust
   ansible.builtin.command: update-ca-certificates
-  when:
-    - terrarium_bootstrap_tls_enabled
-    - terrarium_bootstrap_tls_system_ca.changed
+  when: terrarium_bootstrap_tls_enabled
   changed_when: terrarium_bootstrap_tls_system_ca.changed
 
 - name: Restart LXD after bootstrap trust changes
@@ -294,3 +309,6 @@
     state: started
     enabled: true
     daemon_reload: true
+
+- name: Apply identity routes and TLS changes before provider reconciliation
+  ansible.builtin.meta: flush_handlers

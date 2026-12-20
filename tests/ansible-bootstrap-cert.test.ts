@@ -62,19 +62,7 @@ describe("Traefik bootstrap certificate template", () => {
     expect(playbook).toContain("Wait for local auth domain to serve public TLS");
     expect(playbook).toContain("Restart Traefik to retry local auth ACME after public TLS wait failure");
     expect(playbook).toContain("Wait again for local auth domain to serve public TLS after ACME retry");
-    expect(playbook).toContain("Select local auth public TLS wait result");
-    expect(playbook).not.toContain("Verify local auth domain serves public TLS after waits");
-    expect(playbook).toContain("- -fsS");
-    expect(playbook).toContain("Show local auth TLS diagnostics after public TLS failure");
-    expect(playbook).toContain('TERRARIUM_AUTH_DOMAIN: "{{ terrarium_auth_domain }}"');
-    expect(playbook).toContain('TERRARIUM_TRAEFIK_CONFIG_DIR: "{{ terrarium_traefik_config_dir }}"');
-    expect(playbook).toContain('-servername "$TERRARIUM_AUTH_DOMAIN"');
-    expect(playbook).toContain('"$TERRARIUM_TRAEFIK_CONFIG_DIR/traefik.yml"');
-    expect(playbook).not.toContain('-servername "{{ terrarium_auth_domain }}"');
-    expect(playbook).not.toContain('"{{ terrarium_traefik_config_dir }}/traefik.yml"');
-    expect(playbook).toContain("Warn when local auth domain still does not serve public TLS");
-    expect(playbook).toContain("terrarium_auth_public_tls_effective.rc");
-    expect(playbook).toContain("journalctl -u traefik");
+    expect(playbook).not.toContain("journalctl -u traefik");
     expect(playbook).toContain("terrarium_bootstrap_tls_retired is changed");
     expect(playbook.indexOf("Retire local auth bootstrap TLS before verifying public TLS")).toBeLessThan(
       playbook.indexOf("Wait for local auth domain to serve public TLS")

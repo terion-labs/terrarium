@@ -1,4 +1,5 @@
 import { input } from "@inquirer/prompts";
+import { stringify } from "yaml";
 import { join } from "node:path";
 import { normalizeOidcIssuer, validateEmail, validateLogtoAdminUsername } from "../terrarium-install";
 import {
@@ -18,13 +19,13 @@ import {
 import { configBoolean, configString, normalizeS3Endpoint } from "../lib/common";
 import { existsSync, readFileSync } from "node:fs";
 import { verifyOidcConfig, verifyS3Config, type OidcVerificationOptions } from "./verify";
-import { exportClusterStoreToConfigFile, importConfigFileToClusterStore, writePrivateConfig, readConfigDocument } from "../lib/config-store";
+import { exportClusterStoreToConfigFile, importConfigFileToClusterStore, writePrivateConfig, configRevision, decodeConfig } from "../lib/config-store";
 import { resolveLocalOidcIssuer, setProviderOverrides, validatePublicIdpProvider } from "../lib/idp-provider";
 
 /** Callback bundle used after any saved config change that affects the running host. */
 export type ReconcileActions = {
   reconfigure: () => Promise<void>;
-  backupsOnly?: () => Promise<void>;
+  backupsOnly?: (expectedRevision: string) => Promise<void>;
   syncProxy: () => Promise<void>;
   syncIdp: () => Promise<void>;
   readLocalIdpOutputs?: () => Promise<string> | string;
@@ -167,9 +168,22 @@ async function persistAndReconcile(config: MutableConfig, summary: string, actio
   const lastApplied = join(process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium", "last-applied.yaml");
   if (!existsSync(lastApplied)) writePrivateConfig(lastApplied, previous);
   try {
-    if (scope === "backups" && actions.backupsOnly) await actions.backupsOnly();
-    else await runReconcileActions(config, actions);
-    writePrivateConfig(lastApplied, readConfigDocument(CONFIG_PATH, "set"));
+    if (scope === "backups" && actions.backupsOnly) {
+      const baseline = readFileSync(lastApplied, "utf8");
+      await actions.backupsOnly(configRevision(stringify(config)));
+      // A tagged run cannot certify pending identity, domain or storage edits.
+      // Don't replace a newer snapshot written by a concurrent reconciliation.
+      if (readFileSync(lastApplied, "utf8") === baseline) {
+        const applied = decodeConfig(baseline);
+        for (const [key, value] of Object.entries(config)) {
+          if (/^terrarium_(?:enable_(?:s3|syncoid)$|s3_|syncoid_)/.test(key)) applied[key] = value;
+        }
+        writePrivateConfig(lastApplied, stringify(applied));
+      }
+    } else {
+      // The full play records exactly the bundle it successfully applied.
+      await runReconcileActions(config, actions);
+    }
   } catch (error) {
     throw new Error(`Reconciliation failed. Desired settings are saved. Inspect ${lastApplied} and retry reconfigure. ${error instanceof Error ? error.message : ""}`);
   }
@@ -192,12 +206,12 @@ function parseDnsCredentials(credentials: string[]): Record<string, string> {
   for (const credential of credentials) {
     const separator = credential.indexOf(":");
     if (separator <= 0) {
-      throw new Error(`DNS credential must use KEY:VALUE form: ${credential}`);
+      throw new Error("DNS credential must use KEY:VALUE form");
     }
     const key = credential.slice(0, separator);
     const value = credential.slice(separator + 1);
     if (!/^[A-Z][A-Z0-9_]*$/.test(key)) {
-      throw new Error(`DNS credential key must be an uppercase lego environment variable name: ${key}`);
+      throw new Error("DNS credential key must be an uppercase lego environment variable name");
     }
     if (/[\r\n]/.test(value)) {
       throw new Error(`DNS credential value for ${key} must be a single line`);

@@ -20,6 +20,14 @@
       failed_when: false
       changed_when: false
 
+    - name: Verify ownership before modifying an existing ZITADEL instance
+      ansible.builtin.command:
+        argv: ["/snap/bin/lxc", config, get, "{{ terrarium_zitadel_instance_name }}", user.terrarium.system]
+      register: terrarium_zitadel_owner
+      changed_when: false
+      failed_when: terrarium_zitadel_owner.rc != 0 or terrarium_zitadel_owner.stdout | trim != 'idp'
+      when: terrarium_zitadel_instance_info.rc == 0
+
     - name: Resolve local LXD member for first ZITADEL placement
       ansible.builtin.command: /snap/bin/lxc query /1.0
       register: terrarium_zitadel_local_lxd_info
@@ -48,6 +56,7 @@
       ansible.builtin.command: >-
         /snap/bin/lxc launch {{ terrarium_zitadel_instance_image }}
         {{ terrarium_zitadel_instance_name }}
+        --config user.terrarium.system=idp
         --profile {{ terrarium_zitadel_instance_profile }}
         {% if terrarium_cluster_enabled | bool %}--target {{ terrarium_zitadel_instance_target | default(ansible_hostname) }}{% endif %}
       when: terrarium_zitadel_instance_info.rc != 0
@@ -199,7 +208,7 @@
     - name: Copy Docker registry credentials into ZITADEL system instance when present
       ansible.builtin.shell: |
         set -euo pipefail
-        source=/root/.docker/config.json
+        source={{ terrarium_docker_registry_config_path | quote }}
         instance={{ terrarium_zitadel_instance_name | quote }}
         if [ ! -f "$source" ]; then
           exit 0
@@ -213,10 +222,11 @@
       no_log: true
 
     - name: Check Docker registry credentials for ZITADEL Postgres image
-      ansible.builtin.stat:
-        path: "{{ terrarium_docker_registry_config_path }}"
+      ansible.builtin.slurp:
+        src: "{{ terrarium_docker_registry_config_path }}"
       register: terrarium_zitadel_docker_registry_config
       when: terrarium_zitadel_postgres_image_effective is not defined
+      failed_when: false
       no_log: true
 
     - name: Resolve ZITADEL Postgres image
@@ -231,7 +241,7 @@
                 (terrarium_docker_hardened_images | string | lower) in ['true', 'yes', '1']
                 or (
                   (terrarium_docker_hardened_images | string | lower) == 'auto'
-                  and (terrarium_zitadel_docker_registry_config.stat.exists | default(false))
+                  and (terrarium_zitadel_docker_registry_config.content | default('') | b64decode | terrarium_has_dhi_credentials)
                 )
               )
               else (
@@ -342,7 +352,12 @@
 
     - name: Run ZITADEL reconciliation
       ansible.builtin.command: /usr/local/bin/terrariumctl idp sync
+      # The rendered bundle is imported into dqlite only after this role.
+      environment:
+        TERRARIUM_CONFIG_BACKEND: file
+        TERRARIUM_CONFIG_PATH: "{{ terrarium_config_path | default('/etc/terrarium/config.yaml') }}"
       register: terrarium_zitadel_sync
+      no_log: true
       until: terrarium_zitadel_sync.rc == 0
       retries: 6
       delay: 10
@@ -364,8 +379,34 @@
         state: absent
       notify: reload terrarium zitadel systemd
 
+    - name: Identify managed ZITADEL instance before retiring its service
+      ansible.builtin.command:
+        argv: ["/snap/bin/lxc", list, "{{ terrarium_zitadel_instance_name }}", --format, json]
+      register: terrarium_zitadel_inventory
+      changed_when: false
+      no_log: true
+
     - name: Stop ZITADEL service inside system instance when present
-      ansible.builtin.command: "/snap/bin/lxc exec {{ terrarium_zitadel_instance_name }} -- systemctl disable --now terrarium-zitadel.service"
+      ansible.builtin.command:
+        argv:
+          - /snap/bin/lxc
+          - exec
+          - "{{ terrarium_zitadel_instance_name }}"
+          - --
+          - sh
+          - -ec
+          - |
+            if test -f /etc/systemd/system/terrarium-zitadel.service; then
+              systemctl disable --now terrarium-zitadel.service
+              echo retired
+            fi
       register: terrarium_zitadel_container_disable
-      failed_when: false
-      changed_when: terrarium_zitadel_container_disable.rc == 0
+      changed_when: "'retired' in terrarium_zitadel_container_disable.stdout"
+      loop: "{{ terrarium_zitadel_inventory.stdout | from_json }}"
+      loop_control:
+        loop_var: guest
+      when:
+        - guest.name == terrarium_zitadel_instance_name
+        - guest.config.get('user.terrarium.system', '') == 'idp'
+        - guest.status == 'Running'
+      no_log: true

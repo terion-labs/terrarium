@@ -2,13 +2,14 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configString, loadConfig, readJsonFile, runAllowFailure, runText, writeIfChanged } from "./lib/common";
+import { resolveLocalIdpOutputsPath, resolveLxdOidcGroupsClaim, resolveLxdOidcScopes } from "./lib/idp-provider";
+import { waitForTrustedHttpsDiscovery } from "./lib/idp-discovery";
 
 const PREFIX = "terrariumctl idp sync";
 const DEFAULT_CONFIG_PATH = process.env.TERRARIUM_CONFIG_PATH ?? "/etc/terrarium/config.yaml";
 const DEFAULT_ZITADEL_INSTANCE_NAME = "terrarium-idp";
 const DEFAULT_ZITADEL_DIR = "/var/lib/terrarium/zitadel";
 const DEFAULT_BOOTSTRAP_DIR = "/var/lib/terrarium/zitadel/bootstrap";
-const DEFAULT_OUTPUTS_PATH = "/etc/terrarium/zitadel-apps.json";
 const DEFAULT_SYSTEM_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt";
 const WAIT_INTERVAL_MS = 5000;
 const WAIT_ATTEMPTS = 36;
@@ -125,45 +126,8 @@ async function waitForContainerApiReady(instanceName: string, stackDir: string):
   throw new Error(`timed out waiting for ZITADEL API readiness in ${instanceName}: ${lastError}`);
 }
 
-async function waitForTrustedHttpsDiscovery(authDomain: string): Promise<string> {
-  let lastError = "";
-  for (let attempt = 0; attempt < WAIT_ATTEMPTS; attempt += 1) {
-    const cmd = [
-      "curl",
-      "-fsS",
-      "--noproxy",
-      "*",
-      ...trustedCaArgs(),
-      "--resolve",
-      `${authDomain}:443:127.0.0.1`,
-      "--connect-timeout",
-      "10",
-      "--max-time",
-      "20",
-      `https://${authDomain}/.well-known/openid-configuration`
-    ];
-    const result = await runAllowFailure(cmd);
-    if (result.exitCode === 0) {
-      try {
-        const discovery = JSON.parse(result.stdout) as Record<string, unknown>;
-        const issuer = String(discovery.issuer || "").trim();
-        if (issuer) {
-          return issuer;
-        }
-        lastError = "OIDC discovery is missing issuer";
-      } catch (error) {
-        lastError = `failed to parse OIDC discovery: ${String(error).replace(/^Error: /, "")}`;
-      }
-    } else {
-      lastError = result.stderr.trim() || result.stdout.trim() || "OIDC discovery is not reachable yet";
-    }
-    await Bun.sleep(WAIT_INTERVAL_MS);
-  }
-  throw new Error(`timed out waiting for HTTPS OIDC discovery on ${authDomain}: ${lastError}`);
-}
-
 function zitadelCurlBase(authDomain: string, method: "GET" | "POST" | "PUT" | "DELETE", url: string, headerPath: string): string[] {
-  const cmd = ["curl", "-sS", "--noproxy", "*", ...trustedCaArgs()];
+  const cmd = ["curl", "--disable", "-sS", "--noproxy", "*", ...trustedCaArgs()];
   cmd.push(
     "--resolve",
     `${authDomain}:443:127.0.0.1`,
@@ -300,7 +264,7 @@ type LocalOidcApp = {
   clientSecret?: string;
 };
 
-async function zitadelApi<T>(
+export async function zitadelApi<T>(
   authDomain: string,
   pat: string,
   method: "GET" | "POST" | "PUT" | "DELETE",
@@ -601,7 +565,8 @@ async function ensureLocalOidcApp(
     appId = created.appId ?? "";
     clientId = created.clientId ?? "";
     clientSecret = created.clientSecret ?? "";
-  } else {
+  } else if (spec.outputPrefix !== "routes") {
+    // The proxy reconciler owns live callbacks after initial provisioning.
     await zitadelApi(authDomain, pat, "PUT", `/management/v1/projects/${projectId}/apps/${appId}/oidc_config`, configBody);
   }
 
@@ -678,7 +643,7 @@ export async function idpSyncCmd(configPath = DEFAULT_CONFIG_PATH): Promise<void
   const instanceName = configString(config, "terrarium_zitadel_instance_name", DEFAULT_ZITADEL_INSTANCE_NAME);
   const zitadelDir = configString(config, "terrarium_zitadel_dir") || DEFAULT_ZITADEL_DIR;
   const bootstrapDir = configString(config, "terrarium_zitadel_bootstrap_dir") || DEFAULT_BOOTSTRAP_DIR;
-  const outputsPath = configString(config, "terrarium_zitadel_outputs_path") || DEFAULT_OUTPUTS_PATH;
+  const outputsPath = resolveLocalIdpOutputsPath(config);
 
   if (!authDomain) {
     throw new Error("terrarium_auth_domain is empty");
@@ -694,7 +659,7 @@ export async function idpSyncCmd(configPath = DEFAULT_CONFIG_PATH): Promise<void
     await waitForFile(`${bootstrapDir}/login-client.pat`, "login client PAT");
     await waitForApiReady(zitadelDir);
   }
-  const discoveredIssuer = await waitForTrustedHttpsDiscovery(authDomain);
+  const discoveredIssuer = await waitForTrustedHttpsDiscovery(authDomain, "zitadel");
 
   const adminPat = (
     useLxdInstance ? await readContainerFile(instanceName, `${bootstrapDir}/admin-sa.pat`) : readFileSync(join(bootstrapDir, "admin-sa.pat"), "utf8")
@@ -716,6 +681,7 @@ export async function idpSyncCmd(configPath = DEFAULT_CONFIG_PATH): Promise<void
   if (lxdClientId && existsSync("/snap/bin/lxc")) {
     await runText(["/snap/bin/lxc", "config", "set", "oidc.issuer", discoveredIssuer], PREFIX);
     await runText(["/snap/bin/lxc", "config", "set", "oidc.client.id", lxdClientId], PREFIX);
-    await runText(["/snap/bin/lxc", "config", "set", "oidc.groups.claim", "groups"], PREFIX);
+    await runText(["/snap/bin/lxc", "config", "set", "oidc.groups.claim", resolveLxdOidcGroupsClaim(config, "zitadel")], PREFIX);
+    await runText(["/snap/bin/lxc", "config", "set", "oidc.scopes", resolveLxdOidcScopes(config, "zitadel")], PREFIX);
   }
 }
