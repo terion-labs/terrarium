@@ -100,8 +100,8 @@ export function requireConfig(): MutableConfig {
 
 const originals = new WeakMap<MutableConfig, { revision: string; document: string }>();
 
-export function loadMutableConfig(): MutableConfig {
-  const saved = readConfigSnapshot(CONFIG_PATH);
+export function loadMutableConfig(options: { requireClusterStore?: boolean } = {}): MutableConfig {
+  const saved = readConfigSnapshot(CONFIG_PATH, options);
   const config = decodeConfig(saved.document);
   originals.set(config, saved);
   return config;

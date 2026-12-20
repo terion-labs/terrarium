@@ -251,7 +251,7 @@ export function configImportCmd(): void {
 
 /** Recreates the local YAML export from the dqlite-backed LXD project store. */
 export function configExportCmd(): void {
-  if (!exportClusterStoreToConfigFile(CONFIG_PATH, "terrariumctl config export")) {
+  if (!exportClusterStoreToConfigFile(CONFIG_PATH, "terrariumctl config export", process.env.TERRARIUM_EXPECTED_REVISION)) {
     throw new Error("Terrarium config was not found in the LXD dqlite store");
   }
   console.log(success(`Exported config to ${CONFIG_PATH}`));
