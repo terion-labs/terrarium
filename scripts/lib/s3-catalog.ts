@@ -1,7 +1,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { backupChain, parseBackupManifest, type BackupComponent, type BackupManifest } from "./backup-manifest";
+import { backupChain, parseBackupManifest, selectBackup, type BackupComponent, type BackupManifest } from "./backup-manifest";
 import { configString, normalizeS3Endpoint, runAllowFailure } from "./common";
 
 export function s3Connection(config: Record<string, unknown>) {
@@ -66,6 +66,28 @@ export class S3Catalog {
       } finally { rmSync(file, {force:true}); }
     }
     return undefined;
+  }
+
+  /** Exact IDs bypass enumeration. The key index can be rebuilt by listing objects on any host. */
+  async select(instance:string, at:string, uuid?:string) {
+    const ids = at.includes("/") ? [{id:at,version:undefined}] : (await this.keys()).filter(({id}) => {
+      const parts = id.split("/");
+      return parts[2] === instance && (!uuid || parts[3] === uuid);
+    });
+    const candidates:BackupManifest[] = [];
+    if (!at && new Set(ids.map(({id}) => id.split("/").slice(0,4).join("/"))).size > 1) {
+      throw new Error(`Multiple backup identities exist for ${instance}. Pass an exact ID from backup list`);
+    }
+    const exact = ids.filter(({id}) => id.split("/")[4] === at.replace(/^@/,""));
+    // Object modification dates can change during migration. Resolve a latest-selection tie
+    // using the creation timestamps from the manifests, never the path or the upload date.
+    for (const {id,version} of exact.length ? exact : ids) {
+      const item = await this.get(id,version);
+      if (item) candidates.push(item);
+    }
+    const selected = selectBackup(candidates,instance,at,uuid);
+    if (!selected) throw new Error(`No matching versioned S3 backup for ${instance}. For legacy container backups use --source s3-legacy`);
+    return this.chain(selected);
   }
 
   async verifyStream(part: BackupComponent) {

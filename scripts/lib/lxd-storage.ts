@@ -1,10 +1,11 @@
+import { matchingPoints } from "./restore-point";
 import { runAllowFailure, shellEscape, type CommandOptions } from "./common";
 import { randomUUID } from "node:crypto";
 import { lxcCommand, record, vmCapability, type InstanceType, type LxdInstance } from "./lxd-instance";
 
 export type StorageComponent = { role: "filesystem" | "block"; dataset: string };
 export type InstanceStorage = { pool: string; root: string; type: InstanceType; components: StorageComponent[] };
-export type SnapshotComponent = StorageComponent & { snapshot: string; guid: string; txg: string };
+export type SnapshotComponent = StorageComponent & { snapshot: string; guid: string; txg: string; created?: string };
 
 export async function checkedCommand(args: string[], options: CommandOptions = {}): Promise<string> {
   const result = await runAllowFailure(args, options);
@@ -29,10 +30,11 @@ export async function physicalZfsRoot(pool: string): Promise<string> {
   return root;
 }
 
-export async function instanceStorage(instance: LxdInstance): Promise<InstanceStorage> {
+export async function instanceStorage(instance: LxdInstance, pools = new Map<string, string>()): Promise<InstanceStorage> {
   const disk = Object.values(instance.expanded_devices).find((device) => device.type === "disk" && device.path === "/");
   if (!disk?.pool) throw new Error(`${instance.name}: no root storage pool found`);
-  const root = await physicalZfsRoot(disk.pool);
+  const root = pools.get(disk.pool) ?? await physicalZfsRoot(disk.pool);
+  pools.set(disk.pool, root);
   const components = instanceComponents(root, instance.type, instance.name);
   for (const component of components) {
     const type = (await checkedCommand(["zfs", "get", "-H", "-o", "value", "type", component.dataset])).trim();
@@ -45,32 +47,61 @@ export async function instanceStorage(instance: LxdInstance): Promise<InstanceSt
   return { pool: disk.pool, root, type: instance.type, components };
 }
 
-export function selectCompleteSnapshot(components: StorageComponent[], rows: string, match = "", skipFrequent = false): SnapshotComponent[] {
-  const byDataset = new Map<string, Map<string, SnapshotComponent>>();
-  const order: string[] = [];
+type IndexedSnapshot = Omit<SnapshotComponent, "role">;
+export type SnapshotIndex = Map<string, Map<string, IndexedSnapshot>>;
+
+export function indexSnapshots(rows: string): SnapshotIndex {
+  const index: SnapshotIndex = new Map();
   for (const line of rows.trim().split("\n")) {
-    const [snapshot, guid, localTxg, sourceTxg] = line.trim().split(/\s+/);
+    if (!line.trim()) continue;
+    const [snapshot, guid, localTxg, sourceTxg, seconds] = line.trim().split(/\s+/);
     const txg = sourceTxg && sourceTxg !== "-" ? sourceTxg : localTxg;
-    if (!snapshot || !guid || !txg) continue;
-    const [dataset, suffix] = snapshot.split("@");
-    const component = components.find((component) => component.dataset === dataset);
-    const matches = !match || (match.startsWith("@") ? suffix === match.slice(1) : snapshot.includes(match));
-    if (!component || !suffix || !matches || skipFrequent && /(^|_)frequently$/.test(suffix)) continue;
-    const snapshots = byDataset.get(dataset!) ?? new Map<string, SnapshotComponent>();
-    snapshots.set(suffix, { ...component, snapshot, guid, txg });
-    byDataset.set(dataset!, snapshots);
-    if (component === components[0]) order.push(suffix);
+    const [dataset,suffix] = (snapshot ?? "").split("@");
+    if (!dataset || !suffix || !guid || !txg || !/^\d+$/.test(guid) || !/^\d+$/.test(txg)) throw new Error("Invalid ZFS snapshot inventory");
+    const points = index.get(dataset) ?? new Map<string, IndexedSnapshot>();
+    points.set(suffix, {dataset, snapshot:snapshot!, guid, txg, ...(seconds ? {created:new Date(Number(seconds)*1000).toISOString()} : {})});
+    index.set(dataset, points);
   }
-  for (const suffix of order.reverse()) {
-    const set = components.map((component) => byDataset.get(component.dataset)?.get(suffix));
-    if (set.every((item): item is SnapshotComponent => !!item) && new Set(set.map((item) => item.txg)).size === 1) return set;
-  }
-  return [];
+  return index;
+}
+
+export async function snapshotInventory() {
+  return indexSnapshots(await checkedCommand(["zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid,createtxg,org.terrarium:source-txg,creation", "-s", "creation"]));
+}
+
+export function snapshotSets(components: StorageComponent[], index: SnapshotIndex) {
+  const suffixes = new Set(components.flatMap(part => [...(index.get(part.dataset)?.keys() ?? [])]));
+  return [...suffixes].map(suffix => {
+    const parts:SnapshotComponent[] = [];
+    for (const {dataset,role} of components) {
+      const item = index.get(dataset)?.get(suffix);
+      if (item) parts.push({...item,role});
+    }
+    const issue = parts.length !== components.length ? "missing sibling" :
+      new Set(parts.map(part => part.txg)).size !== 1 ? "transaction mismatch" : undefined;
+    return {suffix,parts,issue,created:parts[0]!.created};
+  });
+}
+
+export function selectCompleteSnapshot(components: StorageComponent[], rows:string | SnapshotIndex, match = "", skipFrequent = false): SnapshotComponent[] {
+  const index = typeof rows === "string" ? indexSnapshots(rows) : rows;
+  const sets = snapshotSets(components,index).filter(set => !skipFrequent || !/(^|_)frequently$/.test(set.suffix));
+  const candidates = matchingPoints(sets,match,set => ({id:components[0]!.dataset+"@"+set.suffix,suffix:set.suffix,timestamp:set.created}));
+  return candidates.filter(set => !set.issue).at(-1)?.parts ?? [];
 }
 
 export async function completeSnapshot(storage: InstanceStorage, match = "", skipFrequent = false): Promise<SnapshotComponent[]> {
-  const rows = await checkedCommand(["zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid,createtxg,org.terrarium:source-txg", "-s", "creation"]);
-  return selectCompleteSnapshot(storage.components, rows, match, skipFrequent);
+  return selectCompleteSnapshot(storage.components,await snapshotInventory(),match,skipFrequent);
+}
+
+/** Names can be removed and reused between inventory and acquiring holds. */
+export async function verifyHeldSnapshots(parts: Pick<SnapshotComponent,"snapshot"|"guid">[], run = checkedCommand) {
+  for (let i=0; i<parts.length; i+=128) {
+    const batch = parts.slice(i,i+128);
+    const rows = await run(["zfs","get","-H","-p","-o","name,value","guid", ...batch.map(part => part.snapshot)]);
+    const guids = new Map(rows.trim().split("\n").map(line => line.split(/\s+/) as [string,string]));
+    for (const part of batch) if (guids.get(part.snapshot) !== part.guid) throw new Error(`${part.snapshot} changed before the hold was acquired`);
+  }
 }
 
 /** Flatten external image origins while retaining native LXD snapshots and child filesystems. */

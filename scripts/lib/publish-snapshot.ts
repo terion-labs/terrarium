@@ -42,7 +42,7 @@ export async function publishSnapshotSet(catalog: S3Catalog, input: ExportInput,
   const candidate = previous ? await catalog.get(previous) : undefined;
   let chain: BackupManifest[] = [];
   if (candidate && candidate.instance_type === input.instance_type && candidate.architecture === input.architecture &&
-      Date.parse(candidate.created_at) < Date.now() && await retained(candidate)) {
+      Date.parse(candidate.created_at) <= Date.now() && await retained(candidate)) {
     try { chain = await catalog.chain(candidate, true, MAX_CHAIN - 1); }
     catch (error) {
       if (!(error instanceof MissingBackup)) throw error;
@@ -54,7 +54,7 @@ export async function publishSnapshotSet(catalog: S3Catalog, input: ExportInput,
   const parent = chain.at(-1);
   const components = await prepare(parent, part => `${catalog.s3.prefix}/streams-v3/${id}/${generation}/${part.role}.zfs.zst`);
   const manifest = parseBackupManifest({
-    ...source, version: 3, id, project: "default", snapshot, generation, created_at: new Date().toISOString(),
+    ...source, version: 3, id, project: "default", snapshot, generation, created_at: new Date(Math.max(Date.now(), parent ? Date.parse(parent.created_at) + 1 : 0)).toISOString(),
     parent: parent?.id ?? null, components
   });
   backupChain([...chain, manifest], manifest);

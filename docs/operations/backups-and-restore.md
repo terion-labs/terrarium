@@ -6,14 +6,34 @@ Terrarium backs up containers and Linux VMs through local ZFS snapshots, S3 expo
 
 Sanoid retains four 15-minute snapshots, 24 hourly snapshots, 14 daily snapshots, and three monthly snapshots. A VM's metadata filesystem and block volume are sibling datasets. One recursive ZFS snapshot operation captures them in the same transaction; Terrarium skips incomplete or mismatched pairs.
 
+List complete points first. An incomplete VM row explains whether a sibling is missing or the transactions differ. Exact suffixes or full IDs take precedence over fragments. Ambiguous fragments fail.
+
 ```bash
-trm backup list
-trm backup restore --instance app
-trm backup restore --instance app --at autosnap_2026-10-02_08:00:00_hourly
+trm backup list --instance app
+```
+
+Try restoring a copy first. Allow space for a separate reconstruction and temporary stream staging. This step opens the interactive LXD recovery dialog.
+
+```bash
 trm backup restore --instance app --as-new app-recovered
 ```
 
+Boot the copy, inspect its data and check your application's normal health endpoint.
+
+```bash
+lxc start app-recovered
+lxc info app-recovered
+```
+
+Only replace live disks when ready for downtime. Choose the exact suffix printed in your list. Omitting `--at` selects the latest complete point.
+
+```bash
+trm backup restore --instance app --at autosnap_2026-10-02_08:00:00_hourly
+```
+
 Local recovery reconstructs the selected set into separate storage and verifies snapshot identities. In-place recovery then asks for confirmation, gracefully stops the guest, and replaces its disks. Previous disks remain in the reported staging dataset until you verify the result and remove them. Allow enough free space for reconstruction and the retained original. Current LXD configuration is retained for in-place recovery.
+
+Cancelled and failed preflight checks clean unpromoted staging. Once a swap starts, inspect the reported paths before retrying. After a successful replacement, start and verify the restored guest, then inspect the previous disks with `trm backup retained`. Permanently remove a verified previous set with `trm backup retire --instance app --at EXACT_DATASET`. This requires the restored guest to be running locally and asks for confirmation. Failed promotions require manual review.
 
 A restore-as-new leaves the source intact. Terrarium prepares recovery metadata, opens the native `lxd recover` dialog, and verifies that the selected instance was imported. Select the indicated pool and import the recovered instance. LXD's recovery dialog remains interactive.
 
@@ -37,9 +57,9 @@ A valid retained parent produces an incremental export. A pruned parent, missing
 
 The S3 endpoint must honor [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html). The exporter checks a small object under `probes/conditional-create` before uploading data. Run `trm reconfigure` to provision the required AWS CLI after upgrading. Upgrade every writer before resuming shared exports. Interrupted or competing uploads may leave unreferenced generation objects. Preserve all generations referenced by retained manifests, including ancestors. Avoid age-only expiration rules on these prefixes.
 
- Deleting an instance and reusing its name creates a separate backup identity. When several identities share a name, use `--at` with the full backup ID printed by `backup list`.
+Deleting an instance and reusing its name creates a separate backup identity. When several identities share a name, use `--at` with the full backup ID printed by `backup list`.
 
-Restore validates the complete parent chain, downloads and verifies each stream, and receives into staging before replacing any live disk. Missing parents, cycles, checksum failures, and incomplete VM sets are errors. Previously written single-dataset container manifests remain readable through the legacy restore path.
+Restore validates the complete parent chain, downloads and verifies each stream, and receives into staging before replacing any live disk. Missing parents, cycles, checksum failures, and incomplete VM sets are errors. Select older single-dataset container manifests explicitly with `trm backup restore --source s3-legacy --instance app --at EXACT_SUFFIX --as-new recovered`. Legacy records lack UUID provenance. The versioned S3 reader never falls back across identities.
 
 The host needs temporary space for a compressed component during export/download and ZFS staging space for full streams and restore reconstruction. Full streams preserve native LXD snapshot history and child filesystems while removing dependencies on cached image origins. S3 service results are shown by `trm status`; inspect `journalctl -u terrarium-s3-backup.service` for failures. The existing instance stays available when reconstruction fails before the replacement step.
 

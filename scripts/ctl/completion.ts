@@ -36,7 +36,7 @@ const commands = [
 ];
 
 const actions: Record<string, string[]> = {
-  backup: ["list", "export", "replicate", "restore"],
+  backup: ["list", "export", "replicate", "restore", "retained", "retire"],
   image: ["create", "list", "launch", "delete"],
   config: ["import", "export"],
   cluster: ["status", "init", "invite", "token", "join", "evacuate", "restore", "move", "remove", "ovn"],

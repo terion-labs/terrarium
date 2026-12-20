@@ -1,3 +1,4 @@
+import { matchingPoints } from "./restore-point";
 import { instanceType, record, type InstanceType } from "./lxd-instance";
 
 export type BackupComponent = {
@@ -97,7 +98,8 @@ export function backupChain(manifests: BackupManifest[], selected: BackupManifes
 }
 
 export function selectBackup(manifests: BackupManifest[], instance: string, match = "", uuid?: string): BackupManifest | undefined {
-  const matches = manifests.filter((item) => item.instance === instance && (!uuid || item.instance_uuid === uuid) && (!match || item.id === match || item.snapshot.includes(match) || item.created_at.includes(match)));
+  const eligible = manifests.filter(item => item.instance === instance && (!uuid || item.instance_uuid === uuid));
+  const matches = matchingPoints(eligible, match, item => ({ id:item.id, suffix:item.snapshot, timestamp:item.created_at }));
   if (new Set(matches.map((item) => `${item.installation}/${item.instance_uuid}`)).size > 1) throw new Error(`Multiple backup identities exist for ${instance}; use --at with the full backup ID from backup list`);
   return matches.sort((a, b) => a.created_at.localeCompare(b.created_at)).at(-1);
 }

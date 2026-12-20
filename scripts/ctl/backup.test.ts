@@ -173,7 +173,7 @@ describe("backup restore target safety", () => {
   test("rejects restore-as-new when the target LXD instance already exists", async () => {
     await expect(
       assertNewRestoreTargetIsUnused("victim", "terrarium/containers/victim", async (cmd) => {
-        if (cmd.join(" ") === "lxc info victim") {
+        if (cmd.includes("/1.0/instances/victim?project=default")) {
           return { exitCode: 0, stdout: "Name: victim\n", stderr: "" };
         }
         return { exitCode: 1, stdout: "", stderr: "not found" };
@@ -194,6 +194,6 @@ describe("backup restore target safety", () => {
       })
     ).rejects.toThrow("target dataset 'terrarium/containers/victim' already exists");
 
-    expect(commands).toEqual(["lxc info victim", "zfs list -H terrarium/containers/victim"]);
+    expect(commands).toEqual([expect.stringContaining("/1.0/instances/victim?project=default"), "zfs list -H terrarium/containers/victim"]);
   });
 });

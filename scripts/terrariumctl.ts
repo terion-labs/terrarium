@@ -81,18 +81,18 @@ cli.command("status", "Show Terrarium service and endpoint status").action(async
 });
 
 cli
-  .command("backup <action>", "Backup operations: list, export, replicate, restore")
-  .option("--source <source>", "Restore source: local or s3")
+  .command("backup <action>", "Backup operations: list, export, replicate, restore, retained, retire")
+  .option("--source <source>", "Restore source: local, s3 or s3-legacy")
   .option("--instance <name>", "Instance name")
   .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
-  .usage("backup list | backup export | backup replicate | backup restore [--source local|s3] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
+  .usage("backup list | backup export | backup replicate | backup retained | backup retire --instance NAME --at DATASET | backup restore [--source local|s3|s3-legacy] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
   .action(async (action, options) => {
     await backupActionCmd(action, {
-      source: options.source as string | undefined,
-      instance: options.instance as string | undefined,
-      at: options.at as string | undefined,
-      asNew: options.asNew as string | undefined
+      source: cliOption(options, "source"),
+      instance: cliOption(options, "instance"),
+      at: cliOption(options, "at"),
+      asNew: cliOption(options, "asNew", ["as-new"])
     });
   });
 
@@ -458,7 +458,7 @@ cli
 
 cli
   .command("idp <action>", "Identity provider operations")
-  .option("--source <source>", "Restore source: local or s3")
+  .option("--source <source>", "Restore source: local, s3 or s3-legacy")
   .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
   .option("--lines <count>", "Log lines to show", { ...STRING_OPTION, default: "120" })
