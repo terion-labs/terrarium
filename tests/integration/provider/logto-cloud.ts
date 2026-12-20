@@ -20,6 +20,12 @@ export type LogtoCloudProviderDeps = {
   generatePassword?: () => string;
 };
 
+class LogtoRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 type HttpMethod = "GET" | "POST" | "PATCH" | "DELETE";
 type TokenResponse = { access_token?: string; expires_in?: number };
 type LogtoRole = {
@@ -270,7 +276,7 @@ export class LogtoCloudProvider implements IntegrationOidcProvider {
       return {} as T;
     }
     if (!response.ok) {
-      throw new Error(`Logto ${method} ${path} failed with HTTP ${response.status}: ${this.redact(await response.text())}`);
+      throw new LogtoRequestError(response.status, `Logto ${method} ${path} failed with HTTP ${response.status}: ${this.redact(await response.text())}`);
     }
     return (await response.json()) as T;
   }
@@ -325,7 +331,25 @@ export class LogtoCloudProvider implements IntegrationOidcProvider {
     return listItems(await this.api<ListResult<LogtoRole>>("GET", "/roles", undefined, { page: "1", page_size: "100" }));
   }
 
-  private async ensureRoles(slug: string, roleNames: string[], created: CreatedResource[]): Promise<Map<string, string>> {
+  private async createRole(slug: string, name: string): Promise<LogtoRole> {
+    // An upstream timeout may arrive after the role has been committed.
+    // A per-request marker prevents adopting a concurrent caller's role.
+    const description = "Terrarium integration role " + randomBytes(16).toString("hex");
+    const role = { name, description, customData: marker(slug) };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.api<LogtoRole>("POST", "/roles", role);
+      } catch (error) {
+        if (!(error instanceof LogtoRequestError) || ![502, 503, 504, 520, 522, 524].includes(error.status)) throw error;
+        await Bun.sleep(500 * (attempt + 1));
+        const found = (await this.listRoles()).find(existing => existing.name === name);
+        if (found?.description === description) return found;
+        if (found || attempt === 1) throw error;
+      }
+    }
+  }
+
+  private async ensureRoles(slug: string, roleNames: string[], created: CreatedResource[], onProgress?: LogtoFixtureProgressHandler): Promise<Map<string, string>> {
     const existing = await this.listRoles();
     const byName = new Map<string, LogtoRole>();
     for (const role of existing) {
@@ -340,16 +364,13 @@ export class LogtoCloudProvider implements IntegrationOidcProvider {
         roleIds.set(name, found.id);
         continue;
       }
-      const role = await this.api<LogtoRole>("POST", "/roles", {
-        name,
-        description: `Terrarium integration role ${name}`,
-        customData: marker(slug)
-      });
+      const role = await this.createRole(slug, name);
       if (!role.id) {
         throw new Error(`failed to create Logto role ${name}`);
       }
       roleIds.set(name, role.id);
       created.push({ label: `role ${role.id}`, delete: () => this.deleteRole(role.id ?? "") });
+      await onProgress?.({ type: "role", fixtureSlug: slug, roleId: role.id, roleName: name });
     }
     return roleIds;
   }
@@ -439,10 +460,12 @@ export class LogtoCloudProvider implements IntegrationOidcProvider {
       const projectName = `terrarium-${slug}`;
       const appName = `terrarium-${slug}-external`;
       const lxdAppName = `terrarium-${slug}-lxd`;
-      const routeGroups = [...ROUTE_GROUPS];
+      const prefix = options.rolePrefix ?? "";
+      const routeGroups = ROUTE_GROUPS.map(group => prefix + group);
+      const deniedRole = prefix + DENIED_ROUTE_ROLE;
       await onProgress?.({ type: "project", fixtureSlug: slug, projectId, projectName, adminGroup, routeGroups });
 
-      const roles = await this.ensureRoles(slug, [adminGroup, ...routeGroups, DENIED_ROUTE_ROLE], created);
+      const roles = await this.ensureRoles(slug, [adminGroup, ...routeGroups, deniedRole], created, onProgress);
       const app = await this.createApplication(
         slug,
         appName,
@@ -465,21 +488,21 @@ export class LogtoCloudProvider implements IntegrationOidcProvider {
 
       const adminPassword = this.generatePassword();
       const admin = await this.createUser(slug, "admin", adminPassword);
-      const adminRoles = [adminGroup, "admins"];
+      const adminRoles = [adminGroup, prefix + "admins"];
       created.push({ label: `user ${admin.userId}`, delete: () => this.deleteUser(admin.userId) });
       await onProgress?.({ type: "user", fixtureSlug: slug, kind: "adminUser", userId: admin.userId, email: admin.email, roles: adminRoles });
       const adminUser: OidcTestUser = { userId: admin.userId, email: admin.email, password: adminPassword, roles: adminRoles };
 
       const routePassword = this.generatePassword();
       const route = await this.createUser(slug, "agent", routePassword);
-      const routeRoles = ["agents"];
+      const routeRoles = [prefix + "agents"];
       created.push({ label: `user ${route.userId}`, delete: () => this.deleteUser(route.userId) });
       await onProgress?.({ type: "user", fixtureSlug: slug, kind: "routeUser", userId: route.userId, email: route.email, roles: routeRoles });
       const routeUser: OidcTestUser = { userId: route.userId, email: route.email, password: routePassword, roles: routeRoles };
 
       const deniedPassword = this.generatePassword();
       const denied = await this.createUser(slug, "denied", deniedPassword);
-      const deniedRoles = [DENIED_ROUTE_ROLE];
+      const deniedRoles = [deniedRole];
       created.push({ label: `user ${denied.userId}`, delete: () => this.deleteUser(denied.userId) });
       await onProgress?.({ type: "user", fixtureSlug: slug, kind: "deniedUser", userId: denied.userId, email: denied.email, roles: deniedRoles });
       const deniedUser: OidcTestUser = { userId: denied.userId, email: denied.email, password: deniedPassword, roles: deniedRoles };

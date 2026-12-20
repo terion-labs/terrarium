@@ -12,10 +12,15 @@ import type {
 type ProjectResponse = { id?: string };
 type UserResponse = { userId?: string };
 type AppResponse = { appId?: string; clientId?: string; clientSecret?: string };
-type SearchProjectResult = { result?: Array<{ id?: string; name?: string }> };
+type DatedResource = { details?: { creationDate?: string } };
+function staleFixture(resource: DatedResource): boolean {
+  // Matrix jobs share a tenant. Missing or malformed ages must fail closed.
+  return Date.parse(resource.details?.creationDate ?? "") < Date.now() - 24 * 60 * 60 * 1000;
+}
+type SearchProjectResult = { result?: Array<DatedResource & { id?: string; name?: string }> };
 type SearchAppResult = { result?: Array<{ id?: string; name?: string }> };
 type SearchUserResult = {
-  result?: Array<{
+  result?: Array<DatedResource & {
     id?: string;
     userId?: string;
     userName?: string;
@@ -237,14 +242,14 @@ export class ZitadelCloudProvider implements IntegrationOidcProvider {
     for (const user of users.result ?? []) {
       const userId = user.userId ?? user.id ?? user.human?.userId ?? "";
       const email = user.human?.email?.email ?? user.human?.profile?.email ?? user.preferredLoginName ?? user.userName ?? user.human?.preferredLoginName ?? user.human?.userName ?? "";
-      if (userId && INTEGRATION_USER_EMAIL_PATTERN.test(email)) {
+      if (userId && INTEGRATION_USER_EMAIL_PATTERN.test(email) && staleFixture(user)) {
         await this.deleteUser(userId);
       }
     }
 
     const projects = await this.api<SearchProjectResult>("POST", "/management/v1/projects/_search", {});
     for (const project of projects.result ?? []) {
-      if (project.id && project.name && INTEGRATION_PROJECT_NAME_PATTERN.test(project.name)) {
+      if (project.id && project.name && INTEGRATION_PROJECT_NAME_PATTERN.test(project.name) && staleFixture(project)) {
         await this.deleteProject(project.id);
       }
     }
@@ -357,7 +362,6 @@ export class ZitadelCloudProvider implements IntegrationOidcProvider {
 
   private async waitForOidcAuthorizationReady(clientId: string, redirectUri: string): Promise<void> {
     const authorizationEndpoint = await this.discoverAuthorizationEndpoint();
-    let lastError = "";
     for (let attempt = 1; attempt <= this.oidcClientReadyAttempts; attempt += 1) {
       const probe = await this.probeOidcAuthorization(authorizationEndpoint, clientId, redirectUri).catch((error) => ({
         ready: false,
@@ -367,18 +371,16 @@ export class ZitadelCloudProvider implements IntegrationOidcProvider {
         this.logger.info(`ZITADEL OIDC client ${clientId} accepts authorization requests`);
         return;
       }
-      lastError = probe.message;
-      this.logger.info(`waiting for ZITADEL OIDC client ${clientId} authorization setup: ${lastError}`);
+      this.logger.info(`waiting for ZITADEL OIDC client ${clientId} authorization setup`);
       if (attempt < this.oidcClientReadyAttempts) {
         await Bun.sleep(5000);
       }
     }
-    throw new Error(`ZITADEL OIDC client ${clientId} did not become authorization-ready: ${lastError}`);
+    throw new Error(`ZITADEL OIDC client ${clientId} did not become authorization-ready`);
   }
 
   private async waitForOidcClientReady(clientId: string, clientSecret: string, redirectUri: string): Promise<void> {
     const tokenEndpoint = await this.discoverTokenEndpoint();
-    let lastError = "";
     for (let attempt = 1; attempt <= this.oidcClientReadyAttempts; attempt += 1) {
       const probe = await this.probeOidcClient(tokenEndpoint, clientId, clientSecret, redirectUri).catch((error) => ({
         ready: false,
@@ -388,13 +390,12 @@ export class ZitadelCloudProvider implements IntegrationOidcProvider {
         this.logger.info(`ZITADEL OIDC client ${clientId} is visible to the token endpoint`);
         return;
       }
-      lastError = probe.message;
-      this.logger.info(`waiting for ZITADEL OIDC client ${clientId} to become usable: ${lastError}`);
+      this.logger.info(`waiting for ZITADEL OIDC client ${clientId} to become usable`);
       if (attempt < this.oidcClientReadyAttempts) {
         await Bun.sleep(5000);
       }
     }
-    throw new Error(`ZITADEL OIDC client ${clientId} did not become usable: ${lastError}`);
+    throw new Error(`ZITADEL OIDC client ${clientId} did not become usable`);
   }
 
   private async discoverTokenEndpoint(): Promise<string> {

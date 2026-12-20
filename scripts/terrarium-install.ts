@@ -1,4 +1,6 @@
 import { $ } from "bun";
+import { installAnsibleCollections, runPlaybook as executePlaybook } from "./ctl/ansible";
+import { assertApproval, installPlanId } from "./lib/approval";
 import { confirm, input, password, select } from "@inquirer/prompts";
 import type { CAC } from "cac";
 import chalk from "chalk";
@@ -20,6 +22,8 @@ import { CONFIG_PATH } from "./ctl/context";
 import { updateCmd } from "./ctl/update";
 import { verifyOidcConfig, verifyS3Config } from "./ctl/verify";
 import { normalizeS3Endpoint } from "./lib/common";
+import { applyStorage, blockTargets, describeTarget, planStorage, type Allocation, type StoragePlan } from "./lib/storage-plan";
+import { DEFAULT_POOL, storageCommand, verifyLxdPool, verifyStorage } from "./lib/local-pool";
 import { hasConfigDocument } from "./lib/config-store";
 import {
   PUBLIC_IDP_PROVIDERS,
@@ -39,7 +43,6 @@ const BUNDLE_DIR = process.env.TERRARIUM_BUNDLE_DIR ?? "";
 const GENERATED_ROOT_PASSWORD_PATH = "/etc/terrarium/secrets/cockpit_root_password";
 const LOGTO_ADMIN_PASSWORD_PATH = "/etc/terrarium/secrets/logto_admin_password";
 const DEFAULT_LOGTO_ADMIN_USERNAME = "terrarium_admin";
-const ANSIBLE_GALAXY_ATTEMPTS = 4;
 // CAC's string transform runs after numeric coercion; readCliOption recovers exact argv values instead.
 const STRING_OPTION = {};
 
@@ -49,34 +52,12 @@ type InstallMode = "interactive" | "non-interactive";
 type IdpMode = "local" | "oidc";
 type StorageMode = "disk" | "partition" | "file";
 
-type DiskCandidate = {
-  path: string;
-  sizeBytes: number;
-  sizeLabel: string;
-};
-
-type PartitionCandidate =
-  | {
-      kind: "partition";
-      source: string;
-      sizeBytes: number;
-      sizeLabel: string;
-      description: string;
-    }
-  | {
-      kind: "free-space";
-      source: string;
-      sizeBytes: number;
-      sizeLabel: string;
-      description: string;
-      startMiB: string;
-      endMiB: string;
-    };
-
 type InstallOptions = {
   ref: string;
   mode: InstallMode;
   assumeYes: boolean;
+  expectPlan?: string;
+  joiner: boolean;
   publicIp: string;
   email: string;
   acmeEmail: string;
@@ -107,8 +88,6 @@ type InstallOptions = {
   storageMode: string;
   storageSource: string;
   storageSize: string;
-  storagePartitionStart: string;
-  storagePartitionEnd: string;
   enableS3: boolean;
   s3Endpoint: string;
   s3Bucket: string;
@@ -123,8 +102,7 @@ type InstallOptions = {
 };
 
 function fail(message: string): never {
-  console.error(chalk.red(`${PREFIX}: ${message}`));
-  process.exit(1);
+  throw new Error(`${PREFIX}: ${message}`);
 }
 
 const RESERVED_EMAIL_DOMAINS = new Set(["example.com", "example.org", "example.net"]);
@@ -147,10 +125,10 @@ function printSplash(): void {
   console.log("");
 }
 
-async function handleExistingInteractiveInstall(options: InstallOptions): Promise<boolean> {
-  if (options.mode !== "interactive" || !hasConfigDocument(CONFIG_PATH, PREFIX)) {
-    return false;
-  }
+export async function handleExistingInstall(options: InstallOptions, configured = hasConfigDocument(CONFIG_PATH, PREFIX)): Promise<boolean> {
+  if (!configured) return false;
+  if (options.joiner) fail("--joiner requires an unconfigured host. Use cluster join on an already prepared member.");
+  if (options.mode !== "interactive") fail("Terrarium is already configured. Use trm update or trm reconfigure.");
 
   const action = await select({
     message: "Existing Terrarium configuration found. What do you want to do?",
@@ -247,7 +225,6 @@ function applyGeneratedRootPassword(options: InstallOptions): void {
   }
   options.rootPassword = generateRootPassword();
   options.generatedRootPasswordPath = GENERATED_ROOT_PASSWORD_PATH;
-  persistGeneratedRootPassword(options.rootPassword);
 }
 
 export function normalizeOidcIssuer(value: string, fieldName: string): string {
@@ -305,7 +282,13 @@ function ensureOs(): void {
 
 async function ensureDeps(): Promise<void> {
   await $`apt-get -o DPkg::Lock::Timeout=900 update -y`;
-  await $`apt-get -o DPkg::Lock::Timeout=900 install -y ca-certificates curl git python3 python3-venv jq unzip`;
+  await $`apt-get -o DPkg::Lock::Timeout=900 install -y ca-certificates curl git python3 python3-venv jq unzip fdisk parted zfsutils-linux`;
+  const module = await $`modprobe zfs`.nothrow().quiet();
+  if (module.exitCode !== 0) {
+    const kernel = (await $`uname -r`.text()).trim();
+    await $`apt-get -o DPkg::Lock::Timeout=900 install -y ${"linux-modules-extra-" + kernel}`;
+    await $`modprobe zfs`;
+  }
 }
 
 async function ensureAnsibleRuntime(): Promise<void> {
@@ -357,7 +340,12 @@ function syncLocalSourceRepo(sourcePath: string, repoDir: string): void {
   });
 }
 
-function syncInstallBundle(bundleDir: string, repoDir: string): void {
+export function syncInstallBundle(bundleDir: string, repoDir: string): void {
+  const required = ["ansible/site.yml", "dist/terrariumctl", "ansible-wheelhouse"];
+  if (required.some(file => !existsSync(join(bundleDir, file))) ||
+      !readdirSync(join(bundleDir, "ansible-wheelhouse")).some(file => file.endsWith(".whl"))) {
+    fail("Incomplete install bundle. Rebuild or download it before replacing the local installation.");
+  }
   rmSync(repoDir, { recursive: true, force: true });
   mkdirSync(repoDir, { recursive: true });
   cpSync(bundleDir, repoDir, {
@@ -368,24 +356,6 @@ function syncInstallBundle(bundleDir: string, repoDir: string): void {
       return ![".git", "node_modules"].includes(base);
     }
   });
-}
-
-async function installAnsibleCollections(): Promise<void> {
-  let lastOutput = "";
-  for (let attempt = 1; attempt <= ANSIBLE_GALAXY_ATTEMPTS; attempt += 1) {
-    const result = await $`cd ${join(REPO_DIR, "ansible")}; ${TERRARIUM_ANSIBLE_GALAXY} collection install -r requirements.yml`.nothrow();
-    if (result.exitCode === 0) {
-      return;
-    }
-
-    lastOutput = `${result.stdout.toString()}\n${result.stderr.toString()}`.trim();
-    if (attempt < ANSIBLE_GALAXY_ATTEMPTS) {
-      warn(`ansible-galaxy collection install failed on attempt ${attempt}/${ANSIBLE_GALAXY_ATTEMPTS}; retrying`);
-      await Bun.sleep(attempt * 5000);
-    }
-  }
-
-  fail(`ansible-galaxy collection install failed after ${ANSIBLE_GALAXY_ATTEMPTS} attempts${lastOutput ? `\n${lastOutput}` : ""}`);
 }
 
 async function prepareRepo(ref: string): Promise<void> {
@@ -406,7 +376,7 @@ async function prepareRepo(ref: string): Promise<void> {
     await $`git clone --depth 1 --branch ${ref} ${REPO_URL} ${REPO_DIR}`;
   }
 
-  syncBundleArtifacts(BUNDLE_DIR, REPO_DIR);
+  if (!existsSync(join(REPO_DIR, "dist", "terrariumctl"))) syncBundleArtifacts(BUNDLE_DIR, REPO_DIR);
   if (!existsSync(join(REPO_DIR, "dist", "terrariumctl"))) {
     stageRunningBinary(REPO_DIR);
   }
@@ -415,7 +385,7 @@ async function prepareRepo(ref: string): Promise<void> {
   }
 
   await ensureAnsibleRuntime();
-  await installAnsibleCollections();
+  await installAnsibleCollections(REPO_DIR, TERRARIUM_ANSIBLE_GALAXY);
 }
 
 function dashedIp(ip: string): string {
@@ -437,115 +407,6 @@ async function detectPublicIp(current = ""): Promise<string> {
     fail("failed to detect public IP");
   }
   return first;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0B";
-  }
-  const units = ["B", "K", "M", "G", "T", "P"];
-  let value = bytes;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-  return `${value >= 10 || unitIndex === 0 ? value.toFixed(0) : value.toFixed(1)}${units[unitIndex]}`;
-}
-
-async function detectRootDiskPath(): Promise<string> {
-  const rootSource = await $`findmnt -n -o SOURCE /`.nothrow().quiet();
-  const rootValue = rootSource.stdout.toString().trim();
-  const rootDisk = rootValue ? (await $`lsblk -no PKNAME ${rootValue}`.nothrow().quiet()).stdout.toString().trim() : "";
-  return rootDisk ? `/dev/${rootDisk}` : "";
-}
-
-async function listCandidateDisks(): Promise<DiskCandidate[]> {
-  const rootPath = await detectRootDiskPath();
-  const lsblk = (await $`lsblk -dpno NAME,TYPE,SIZE,MOUNTPOINT`.text()).trim();
-  const diskRows = lsblk
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => line.split(/\s+/))
-    .filter((parts) => parts[1] === "disk" && parts[0] !== rootPath)
-    .map((parts) => ({ path: parts[0] ?? "", sizeLabel: parts[2] ?? "" }))
-    .filter((item) => item.path);
-
-  const result: DiskCandidate[] = [];
-  for (const row of diskRows) {
-    const sizeBytes = Number((await $`lsblk -dbno SIZE ${row.path}`.text()).trim() || "0");
-    result.push({ path: row.path, sizeBytes, sizeLabel: row.sizeLabel || formatBytes(sizeBytes) });
-  }
-  return result;
-}
-
-async function listPartitionCandidates(disks: DiskCandidate[]): Promise<PartitionCandidate[]> {
-  const candidates: PartitionCandidate[] = [];
-
-  for (const disk of disks) {
-    const partsRaw = (await $`lsblk -rnbpo NAME,TYPE,SIZE,MOUNTPOINT ${disk.path}`.text()).trim();
-    if (partsRaw) {
-      for (const line of partsRaw.split("\n")) {
-        const [path = "", type = "", sizeRaw = "0", ...rest] = line.trim().split(/\s+/);
-        const mountpoint = rest.join(" ");
-        if (type !== "part" || !path || mountpoint) {
-          continue;
-        }
-        const sizeBytes = Number(sizeRaw) || 0;
-        candidates.push({
-          kind: "partition",
-          source: path,
-          sizeBytes,
-          sizeLabel: formatBytes(sizeBytes),
-          description: `${path} existing partition (${formatBytes(sizeBytes)})`
-        });
-      }
-    }
-
-    const parted = await $`parted -sm ${disk.path} unit MiB print free`.nothrow().quiet();
-    if (parted.exitCode !== 0) {
-      continue;
-    }
-    for (const line of parted.stdout.toString().split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || !trimmed.includes(":free;")) {
-        continue;
-      }
-      const fields = trimmed.split(":");
-      if (fields.length < 5) {
-        continue;
-      }
-      const startField = fields[1]?.replace("MiB", "") ?? "";
-      const endField = fields[2]?.replace("MiB", "") ?? "";
-      const sizeField = fields[3]?.replace("MiB", "") ?? "";
-      const startMiB = Number(startField);
-      const endMiB = Number(endField);
-      const sizeMiB = Number(sizeField);
-      if (!Number.isFinite(startMiB) || !Number.isFinite(endMiB) || !Number.isFinite(sizeMiB) || sizeMiB < 256) {
-        continue;
-      }
-      candidates.push({
-        kind: "free-space",
-        source: disk.path,
-        sizeBytes: Math.round(sizeMiB * 1024 * 1024),
-        sizeLabel: `${sizeMiB >= 1024 ? `${(sizeMiB / 1024).toFixed(sizeMiB / 1024 >= 10 ? 0 : 1)}G` : `${Math.round(sizeMiB)}M`}`,
-        description: `${disk.path} free space ${startField}-${endField}MiB (${formatBytes(Math.round(sizeMiB * 1024 * 1024))})`,
-        startMiB: `${startField}MiB`,
-        endMiB: `${endField}MiB`
-      });
-    }
-  }
-
-  return candidates.sort((left, right) => right.sizeBytes - left.sizeBytes);
-}
-
-function selectLargestDisk(disks: DiskCandidate[]): DiskCandidate | null {
-  return disks.sort((left, right) => right.sizeBytes - left.sizeBytes)[0] ?? null;
-}
-
-function selectLargestPartitionCandidate(candidates: PartitionCandidate[]): PartitionCandidate | null {
-  return candidates.sort((left, right) => right.sizeBytes - left.sizeBytes)[0] ?? null;
 }
 
 async function promptText(message: string, defaultValue = ""): Promise<string> {
@@ -617,7 +478,7 @@ export function externalOidcSetupInstructions(options: {
   oidcScopes?: string;
   proxyDomain: string;
 }): string {
-  const effectiveProvider = resolveEffectiveIdpProvider("oidc", options.idpProvider);
+  const effectiveProvider = resolveEffectiveIdpProvider("oidc", options.idpProvider ? validatePublicIdpProvider(options.idpProvider) : "");
   const providerConfig = {
     terrarium_oidc_groups_claim: options.oidcGroupsClaim,
     terrarium_oidc_scopes: options.oidcScopes,
@@ -914,80 +775,37 @@ async function verifyConfiguredIntegrations(options: InstallOptions): Promise<vo
   }
 }
 
-function applyPartitionCandidate(options: InstallOptions, candidate: PartitionCandidate): void {
-  options.storageSource = candidate.source;
-  if (candidate.kind === "free-space") {
-    options.storagePartitionStart = candidate.startMiB;
-    options.storagePartitionEnd = partitionEndForCandidate(candidate, options.storageSize);
-  } else {
-    options.storagePartitionStart = "";
-    options.storagePartitionEnd = "";
+function storageRequest(options: InstallOptions): Allocation {
+  return { mode: options.storageMode, source: options.storageSource, size: options.storageSize };
+}
+
+export function requireStorageApproval(options: Pick<InstallOptions, "mode" | "storageMode" | "assumeYes">): void {
+  if (options.mode === "non-interactive" && ["disk", "partition"].includes(options.storageMode) && !options.assumeYes) {
+    throw new Error("Non-interactive disk and partition installs require --yes. Review the target with trm storage plan first.");
   }
 }
 
-export function partitionEndForCandidate(candidate: Extract<PartitionCandidate, { kind: "free-space" }>, storageSize: string): string {
-  const requestedMiB = parseStorageSizeMiB(storageSize);
-  if (!requestedMiB) {
-    return candidate.endMiB;
+async function promptStorage(options: InstallOptions): Promise<void> {
+  const targets = options.storageMode === "file" || options.storageSource ? [] : await blockTargets();
+  if (!options.storageMode) {
+    options.storageMode = await select<StorageMode>({
+      message: "Choose storage for the Terrarium pool",
+      choices: [
+        { name: "File on the root filesystem", value: "file" },
+        ...(["disk", "partition"] as const).filter(mode => targets.some(t => t.mode === mode))
+          .map(mode => ({ name: mode === "disk" ? "Dedicated blank disk" : "Unused partition or free space", value: mode }))
+      ]
+    });
   }
-
-  const startMiB = Number(candidate.startMiB.replace(/MiB$/i, ""));
-  const candidateEndMiB = Number(candidate.endMiB.replace(/MiB$/i, ""));
-  if (!Number.isFinite(startMiB) || !Number.isFinite(candidateEndMiB)) {
-    return candidate.endMiB;
-  }
-
-  const requestedEndMiB = startMiB + requestedMiB;
-  if (requestedEndMiB > candidateEndMiB) {
-    fail(`--storage-size ${storageSize} does not fit in discovered free space ${candidate.startMiB}-${candidate.endMiB}`);
-  }
-
-  return `${Math.round(requestedEndMiB)}MiB`;
-}
-
-function parseStorageSizeMiB(value: string): number | undefined {
-  const normalized = value.trim();
-  if (!normalized) {
-    return undefined;
-  }
-
-  const match = normalized.match(/^(\d+(?:\.\d+)?)([kmgt]?i?b?)?$/i);
-  if (!match) {
-    return undefined;
-  }
-
-  const amount = Number(match[1]);
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return undefined;
-  }
-
-  const unit = (match[2] || "mib").toLowerCase();
-  const multiplier =
-    unit.startsWith("t") ? 1024 * 1024 :
-    unit.startsWith("g") ? 1024 :
-    unit.startsWith("k") ? 1 / 1024 :
-    1;
-  return Math.ceil(amount * multiplier);
-}
-
-async function resolveAutoStorageSource(options: InstallOptions, disks: DiskCandidate[], partitions: PartitionCandidate[]): Promise<void> {
-  if (options.storageSource !== "auto") {
-    return;
-  }
-  if (options.storageMode === "disk") {
-    const disk = selectLargestDisk(disks);
-    if (!disk) {
-      fail("no allocatable non-root disk found for --storage-source=auto");
-    }
-    options.storageSource = disk.path;
-    return;
-  }
-  if (options.storageMode === "partition") {
-    const candidate = selectLargestPartitionCandidate(partitions);
-    if (!candidate) {
-      fail("no allocatable partition target found for --storage-source=auto");
-    }
-    applyPartitionCandidate(options, candidate);
+  if (options.storageMode === "file") {
+    options.storageSize ||= await promptText("File-backed ZFS pool size", "64G");
+  } else if (!options.storageSource) {
+    const choices = targets.filter(t => t.mode === options.storageMode);
+    if (!choices.length) throw new Error("No eligible storage targets. Attach a blank volume or use file mode.");
+    options.storageSource = await select({
+      message: "Choose the target for ZFS (only unmounted devices are shown)",
+      choices: choices.map(t => ({ name: describeTarget(t), value: t.device.name }))
+    });
   }
 }
 
@@ -1062,89 +880,13 @@ async function interactiveConfig(options: InstallOptions): Promise<void> {
     await promptAndVerifyExternalOidc(options);
   }
 
-  const disks = await listCandidateDisks();
-  const partitionCandidates = await listPartitionCandidates(disks);
-  if (disks.length > 0) {
-    for (const disk of disks) {
-      info(`detected extra disk: ${disk.path} ${disk.sizeLabel}`.trim());
-    }
-    if (!options.storageMode) {
-      options.storageMode = (await select({
-        message: "Choose storage mode",
-        choices: [
-          { name: "disk", value: "disk" },
-          { name: "partition", value: "partition" },
-          { name: "file", value: "file" }
-        ]
-      })) as StorageMode;
-    }
-  } else {
-    info("No extra block volume detected.");
-    info("Recommended production setup: attach block storage to the VPS and re-run Terrarium.");
-    info("Falling back to file mode keeps everything on the root filesystem.");
-    options.storageMode = options.storageMode || "file";
-  }
+  await promptStorage(options);
 
-  switch (options.storageMode) {
-    case "disk": {
-      await resolveAutoStorageSource(options, disks, partitionCandidates);
-      if (!options.storageSource) {
-        const suggested = selectLargestDisk(disks);
-        if (!suggested) {
-          fail("disk mode requires a non-root disk, but none were detected");
-        }
-        info(`Suggested disk target: ${suggested.path} (${suggested.sizeLabel})`);
-        if (!(await promptConfirm(`Use ${suggested.path} for whole-disk ZFS storage?`, true, options.assumeYes))) {
-          options.storageSource = await promptText("Storage source disk", suggested.path);
-        } else {
-          options.storageSource = suggested.path;
-        }
-      }
-      if (!options.storageSource) {
-        fail("storage source is required for disk mode");
-      }
-      break;
-    }
-    case "partition": {
-      await resolveAutoStorageSource(options, disks, partitionCandidates);
-      if (!options.storageSource) {
-        const suggested = selectLargestPartitionCandidate(partitionCandidates);
-        if (!suggested) {
-          fail("partition mode requires allocatable free space or an unused partition, but none were found");
-        }
-        info(`Suggested partition target: ${suggested.description}`);
-        if (!(await promptConfirm(`Use ${suggested.description}?`, true, options.assumeYes))) {
-          const chosen = (await select({
-            message: "Choose allocatable partition target",
-            choices: partitionCandidates.map((candidate) => ({
-              name: candidate.description,
-              value: JSON.stringify(candidate)
-            }))
-          })) as string;
-          applyPartitionCandidate(options, JSON.parse(chosen) as PartitionCandidate);
-        } else {
-          applyPartitionCandidate(options, suggested);
-        }
-      }
-      if (!options.storageSource) {
-        fail("storage source is required for partition mode");
-      }
-      break;
-    }
-    case "file":
-      options.storageSize = options.storageSize || (await promptText("File-backed ZFS pool size", "64G"));
-      options.storagePartitionStart = "";
-      options.storagePartitionEnd = "";
-      break;
-    default:
-      fail(`unsupported storage mode: ${options.storageMode}`);
-  }
-
-  if (await promptConfirm("Configure S3 archive backups?", false, options.assumeYes)) {
+  if (await promptConfirm("Configure S3 archive backups?", false, false)) {
     await enableAndVerifyS3(options);
   }
 
-  if (await promptConfirm("Configure syncoid replication to another ZFS host?", false, options.assumeYes)) {
+  if (await promptConfirm("Configure syncoid replication to another ZFS host?", false, false)) {
     await enableSyncoid(options);
   }
 
@@ -1235,14 +977,9 @@ function validateNonInteractive(options: InstallOptions): void {
       if (!options.storageSource) {
         fail(`--storage-source is required for ${options.storageMode}`);
       }
-      if (options.storageSource === "auto") {
-        fail(`--storage-source=auto must be resolved before validation for ${options.storageMode}`);
-      }
       break;
     case "file":
       options.storageSize = options.storageSize || "64G";
-      options.storagePartitionStart = "";
-      options.storagePartitionEnd = "";
       break;
     default:
       fail(`invalid --storage-mode value: ${options.storageMode}`);
@@ -1273,38 +1010,33 @@ function validateNonInteractive(options: InstallOptions): void {
   }
 }
 
-async function resolveNonInteractiveStorage(options: InstallOptions): Promise<void> {
-  const disks = await listCandidateDisks();
-  const partitionCandidates = await listPartitionCandidates(disks);
-  await resolveAutoStorageSource(options, disks, partitionCandidates);
-}
-
-async function confirmDestructiveActions(options: InstallOptions): Promise<void> {
-  switch (options.storageMode) {
-    case "disk":
-      if (!(await promptConfirm(`Terrarium will WIPE ${options.storageSource}. Continue?`, false, options.assumeYes))) {
-        fail("aborted");
-      }
-      break;
-    case "partition":
-      if (
-        options.storageSource &&
-        existsSync(options.storageSource) &&
-        !(await promptConfirm(
-          options.storagePartitionStart && options.storagePartitionEnd
-            ? `Terrarium will create a partition on ${options.storageSource} in free space ${options.storagePartitionStart}-${options.storagePartitionEnd}. Continue?`
-            : `Terrarium may repartition ${options.storageSource}. Continue?`,
-          false,
-          options.assumeYes
-        ))
-      ) {
-        fail("aborted");
-      }
-      break;
+async function confirmStorage(options: InstallOptions, plan: StoragePlan): Promise<void> {
+  if (plan.action === "reuse") {
+    info(`Reusing pool ${plan.identity.pool} (GUID ${plan.identity.guid}) on ${plan.identity.source}.`);
+    return;
+  }
+  if (plan.action === "create-file") {
+    info(`Creating a new sparse file ${plan.source} (${options.storageSize}).`);
+    return;
+  }
+  const target = describeTarget(plan.target);
+  info(`Storage plan: create the Terrarium pool on ${target}.`);
+  requireStorageApproval(options);
+  if (!(await promptConfirm(`Initialize ${target} for ZFS? Data there will be lost.`, false, options.assumeYes))) {
+    fail("aborted");
   }
 }
 
 export function buildConfig(options: InstallOptions): string {
+  if (options.joiner) {
+    return stringify({
+      terrarium_repo_dir: REPO_DIR,
+      terrarium_config_bundle: { terrarium_joiner: true },
+      terrarium_manage_domain: "",
+      terrarium_proxy_domain: "",
+      terrarium_lxd_domain: ""
+    });
+  }
   const config: Record<string, unknown> = {
     terrarium_repo_dir: REPO_DIR,
     terrarium_public_ip: options.publicIp,
@@ -1328,8 +1060,6 @@ export function buildConfig(options: InstallOptions): string {
     terrarium_storage_mode: options.storageMode,
     terrarium_storage_source: options.storageSource,
     terrarium_storage_size: options.storageSize,
-    terrarium_storage_partition_start: options.storagePartitionStart,
-    terrarium_storage_partition_end: options.storagePartitionEnd,
     terrarium_enable_s3: options.enableS3,
     terrarium_s3_endpoint: options.s3Endpoint,
     terrarium_s3_bucket: options.s3Bucket,
@@ -1337,6 +1067,13 @@ export function buildConfig(options: InstallOptions): string {
     terrarium_s3_prefix: options.s3Prefix,
     terrarium_s3_access_key: options.s3AccessKey,
     terrarium_s3_secret_key: options.s3SecretKey,
+    terrarium_idp_overrides: {
+      oidcGroupsClaim: options.oidcGroupsClaim,
+      oidcScopes: options.oidcScopes,
+      lxdOidcGroupsClaim: options.lxdOidcGroupsClaim,
+      lxdOidcScopes: options.lxdOidcScopes,
+      localIdpOutputsPath: options.localIdpOutputsPath
+    },
     terrarium_enable_syncoid: options.enableSyncoid,
     terrarium_syncoid_target: options.syncoidTarget,
     terrarium_syncoid_target_dataset: options.syncoidTargetDataset,
@@ -1366,8 +1103,12 @@ function buildSecretConfig(options: InstallOptions): string {
   });
 }
 
-async function runPlaybook(configPath: string, secretConfigPath: string): Promise<void> {
-  await $`cd ${join(REPO_DIR, "ansible")}; ${TERRARIUM_ANSIBLE_PLAYBOOK} -i inventory.ini site.yml -e @${configPath} -e @${secretConfigPath}`;
+async function runPlaybook(configPath: string, secretConfigPath: string, joiner: boolean): Promise<void> {
+  const tags = joiner ? ["--tags", "joiner"] : [];
+  await executePlaybook(join(REPO_DIR, "ansible"), [
+    TERRARIUM_ANSIBLE_PLAYBOOK, "-i", "inventory.ini", "site.yml", ...tags,
+    "-e", "@" + configPath, "-e", "@" + secretConfigPath
+  ], PREFIX);
 }
 
 function printDnsGuidance(options: InstallOptions): void {
@@ -1399,6 +1140,7 @@ export function defaultOptions(): InstallOptions {
     ref: "main",
     mode: "interactive",
     assumeYes: false,
+    joiner: false,
     publicIp: "",
     email: "",
     acmeEmail: "",
@@ -1429,8 +1171,6 @@ export function defaultOptions(): InstallOptions {
     storageMode: "",
     storageSource: "",
     storageSize: "",
-    storagePartitionStart: "",
-    storagePartitionEnd: "",
     enableS3: false,
     s3Endpoint: "",
     s3Bucket: "",
@@ -1511,30 +1251,47 @@ function readSecretFileCliOption(rawOptions: Record<string, unknown>, fileKey: s
 
 async function installTerrarium(options: InstallOptions): Promise<void> {
   printSplash();
+  requireStorageApproval(options);
   requireRoot();
   ensureOs();
 
-  if (await handleExistingInteractiveInstall(options)) {
+  if (options.joiner && (options.idpMode || options.enableS3 || options.enableSyncoid)) {
+    fail("--joiner uses identity and backup settings from the cluster. Omit --idp, --enable-s3 and --enable-syncoid.");
+  }
+  if (await handleExistingInstall(options)) {
     success("Terrarium update finished.");
     return;
   }
 
   await ensureDeps();
-  await prepareRepo(options.ref);
 
-  options.publicIp = await detectPublicIp(options.publicIp);
   applyGeneratedRootPassword(options);
-  if (options.mode === "interactive") {
-    await interactiveConfig(options);
+  if (options.joiner) {
+    if (!options.rootPassword && rootPasswordState() !== "usable") {
+      if (options.mode === "non-interactive") fail("Provide --generate-root-pwd or --root-pwd-file for Cockpit after joining.");
+      options.rootPassword = await promptPasswordWithConfirmation("Set a root password for Cockpit after joining");
+    }
+    if (options.mode === "interactive") await promptStorage(options);
+    if (options.storageMode === "file") options.storageSize ||= "64G";
   } else {
-    await resolveNonInteractiveStorage(options);
-    validateNonInteractive(options);
-    await verifyConfiguredIntegrations(options);
+    options.publicIp = await detectPublicIp(options.publicIp);
+    if (options.mode === "interactive") {
+      await interactiveConfig(options);
+    } else {
+      validateNonInteractive(options);
+      await verifyConfiguredIntegrations(options);
+    }
+    validateIdpProviderOption(options);
   }
 
-  validateIdpProviderOption(options);
-
-  await confirmDestructiveActions(options);
+  const request = storageRequest(options);
+  const plan = await planStorage(request);
+  if (options.expectPlan !== undefined) assertApproval(options.expectPlan, installPlanId(plan, options.joiner));
+  await confirmStorage(options, plan);
+  await prepareRepo(options.ref);
+  const identity = await applyStorage(request, plan);
+  options.storageSource = identity.partuuid ? identity.source : "";
+  if (options.generateRootPassword) persistGeneratedRootPassword(options.rootPassword);
 
   const tempDir = mkdtempSync(join(tmpdir(), "terrarium-config-"));
   const configPath = join(tempDir, "config.yml");
@@ -1543,12 +1300,17 @@ async function installTerrarium(options: InstallOptions): Promise<void> {
   writeFileSync(secretConfigPath, buildSecretConfig(options), { encoding: "utf8", mode: 0o600 });
 
   try {
-    printDnsGuidance(options);
-    await runPlaybook(configPath, secretConfigPath);
+    if (!options.joiner) printDnsGuidance(options);
+    await runPlaybook(configPath, secretConfigPath, options.joiner);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
 
+  if (options.joiner) {
+    success("Empty member prepared. Run the cluster join command from the seed to finish installation.");
+    if (options.generatedRootPasswordPath) info("Generated root password saved to " + options.generatedRootPasswordPath);
+    return;
+  }
   success("Terrarium installation finished.");
   console.log(`${chalk.cyan("Cockpit:")} ${chalk.white(`https://${options.manageDomain}`)}`);
   console.log(`${chalk.cyan("Traefik dashboard:")} ${chalk.white(`https://${options.proxyDomain}`)}`);
@@ -1571,8 +1333,36 @@ async function installTerrarium(options: InstallOptions): Promise<void> {
 }
 
 export function registerInstallCommand(cli: CAC): void {
+  cli.command("storage <action>", "Inspect a storage plan or verify the local pool")
+    .option("--storage-mode <mode>", "Plan disk, partition or file storage")
+    .option("--storage-source <source>", "Eligible local device or auto")
+    .option("--storage-size <size>", "File or new partition size")
+    .option("--pool <name>", "Local pool to verify")
+    .option("--remember", "Record the identity of a verified legacy LXD pool")
+    .option("--lxd", "Also check this member's LXD storage registration")
+    .usage("storage plan --storage-mode file [--storage-size 64G] | storage verify [--pool NAME]")
+    .action(async (action, raw) => {
+      const options = raw as Record<string, unknown>;
+      if (action === "verify") {
+        const pool = readCliOption(options, "pool") || DEFAULT_POOL;
+        const identity = await verifyStorage(pool, Boolean(options.remember));
+        if (options.lxd) await verifyLxdPool(pool, storageCommand);
+        console.log(JSON.stringify(identity, null, 2));
+      } else if (action === "plan") {
+        const plan = await planStorage({
+          mode: readCliOption(options, "storageMode"),
+          source: readCliOption(options, "storageSource"),
+          size: readCliOption(options, "storageSize")
+        });
+        console.log(JSON.stringify(plan, null, 2));
+      } else throw new Error("storage requires plan or verify");
+    });
+
+
   cli
     .command("install", "Install Terrarium on the current host")
+    .option("--expect-plan <id>", "Require the reviewed install storage and member mode")
+    .option("--joiner", "Prepare an empty cluster member without standalone services or an IdP")
     .option("--non-interactive", "Disable prompts and require full configuration through flags")
     .option("--yes", "Assume yes for confirmation prompts")
     .option("--ref <ref>", "Git branch or tag to checkout for the Terrarium repo", STRING_OPTION)
@@ -1605,7 +1395,7 @@ export function registerInstallCommand(cli: CAC): void {
     .option("--root-pwd-file <path>", "Read the root password used for Cockpit login from a root-readable file", STRING_OPTION)
     .option("--storage-mode <mode>", "Storage mode: disk, partition, or file", STRING_OPTION)
     .option("--storage-source <pathOrAuto>", "Disk or partition path for disk/partition mode, or auto", STRING_OPTION)
-    .option("--storage-size <size>", "File-backed pool size", STRING_OPTION)
+    .option("--storage-size <size>", "File or new partition size", STRING_OPTION)
     .option("--enable-s3", "Enable S3 archive backups")
     .option("--s3-endpoint <url>", "S3 endpoint URL", STRING_OPTION)
     .option("--s3-bucket <name>", "S3 bucket name", STRING_OPTION)
@@ -1624,6 +1414,8 @@ export function registerInstallCommand(cli: CAC): void {
       options.ref = readCliOption(cliOptions, "ref") || options.ref;
       options.mode = Boolean(cliOptions.nonInteractive) ? "non-interactive" : "interactive";
       options.assumeYes = Boolean(cliOptions.yes);
+      options.joiner = Boolean(cliOptions.joiner);
+      if (cliOptions.expectPlan !== undefined) options.expectPlan = readCliOption(cliOptions, "expectPlan");
       options.email = readCliOption(cliOptions, "email");
       options.acmeEmail = readCliOption(cliOptions, "acmeEmail", ["acme-email"]);
       options.domain = readCliOption(cliOptions, "domain");

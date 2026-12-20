@@ -1,3 +1,4 @@
+import { IntegrationInputError } from "./lifecycle";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -41,7 +42,7 @@ function normalizeEndpoint(endpoint: string): string {
 function requiredEnv(name: string): string {
   const value = process.env[name]?.trim();
   if (!value) {
-    throw new Error(`missing required environment variable: ${name}`);
+    throw new IntegrationInputError(`missing required environment variable: ${name}`);
   }
   return value;
 }
@@ -108,7 +109,10 @@ export function loadIntegrationConfig(options: IntegrationCliOptions): Integrati
   // Dots in the Ubuntu matrix value must not turn server names into shared hostnames.
   const slug = slugify(optionalEnv("TERRARIUM_INTEGRATION_SLUG", computeSlug()));
   const outputDir = resolve(optionalEnv("TERRARIUM_INTEGRATION_OUTPUT_DIR", join(repoRoot, "tests/integration/output", slug)));
-  mkdirSync(outputDir, { recursive: true });
+  if (options.cleanupOnly && !existsSync(join(outputDir, "resources.json"))) {
+    throw new IntegrationInputError("--cleanup-only requires an existing resources.json. Set TERRARIUM_INTEGRATION_OUTPUT_DIR to its run directory.");
+  }
+  mkdirSync(outputDir, { recursive: true, mode: 0o700 });
 
   const privateKeyPath = optionalEnv("HCLOUD_SSH_PRIVATE_KEY_FILE");
   const publicKeyPath = optionalEnv("HCLOUD_SSH_PUBLIC_KEY_FILE");
@@ -134,7 +138,6 @@ export function loadIntegrationConfig(options: IntegrationCliOptions): Integrati
 
   return {
     suite: options.suite,
-    only: new Set(options.only),
     keepOnFailure: options.keepOnFailure || optionalEnv("KEEP_ON_FAILURE") === "true",
     reuseInfra: options.reuseInfra || optionalEnv("REUSE_INFRA") === "true",
     releasePreflight: options.releasePreflight || optionalEnv("RELEASE_PREFLIGHT") === "true",

@@ -83,8 +83,8 @@ describe("browser assertion helpers", () => {
     expect(new Set([allowPath, denyPath, denyFailurePath]).size).toBe(3);
   });
 
-  test("ignores HTTPS errors for host-pinned browser flows unless explicitly disabled", () => {
-    expect(shouldIgnoreHttpsErrors({ resolveHosts: { "app.example.test": "203.0.113.10" } })).toBe(true);
+  test("checks certificates even for host-pinned browser flows", () => {
+    expect(shouldIgnoreHttpsErrors({ resolveHosts: { "app.example.test": "203.0.113.10" } })).toBe(false);
     expect(shouldIgnoreHttpsErrors({ resolveHosts: { "app.example.test": "203.0.113.10" }, ignoreHTTPSErrors: false })).toBe(false);
     expect(shouldIgnoreHttpsErrors({ ignoreHTTPSErrors: true })).toBe(true);
     expect(shouldIgnoreHttpsErrors({})).toBe(false);
@@ -292,7 +292,6 @@ describe("browser assertion helpers", () => {
 
     const result = await __browserTestHooks.waitForPasswordInputAfterUsernameSubmit(
       page,
-      '[data-testid="username-text-input"]',
       "agent@example.test",
       "app.example.test"
     );
@@ -335,7 +334,6 @@ describe("browser assertion helpers", () => {
 
     const result = await __browserTestHooks.waitForPasswordInputAfterUsernameSubmit(
       page,
-      '[data-testid="username-text-input"]',
       "agent@example.test",
       "app.example.test"
     );
@@ -360,7 +358,6 @@ describe("browser assertion helpers", () => {
 
     const result = await __browserTestHooks.waitForPasswordInputAfterUsernameSubmit(
       page,
-      '[data-testid="username-text-input"]',
       "agent@example.test",
       "app.example.test"
     );

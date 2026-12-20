@@ -12,7 +12,19 @@ function manifest(snapshot: string, parent: string | null = null): BackupManifes
   });
 }
 
-describe("complete VM backup sets", () => {
+describe("complete backup sets", () => {
+  test("export skips frequent snapshots but local restore can still select them", () => {
+    const parts = instanceComponents("tank", "container", "app");
+    const rows = [
+      "tank/containers/app@daily 1 10",
+      "tank/containers/app@autosnap_1200_frequently 2 11",
+      "tank/containers/app/rootfs@child-only 3 12",
+      "tank/containers/other@manual 4 13"
+    ].join("\n");
+    expect(selectCompleteSnapshot(parts, rows, "", true).map((part) => part.guid)).toEqual(["1"]);
+    expect(selectCompleteSnapshot(parts, rows).map((part) => part.guid)).toEqual(["2"]);
+  });
+
   test("selects the newest atomic pair, skipping missing and mismatched siblings", () => {
     const parts = instanceComponents("tank/lxd", "virtual-machine", "app");
     const rows = [
@@ -49,6 +61,22 @@ describe("complete VM backup sets", () => {
     expect(() => backupChain([{ ...base, parent: next.id }, next], next)).toThrow();
   });
 
+  test("a new full backup remains usable when an older incremental chain is broken", () => {
+    const older = manifest("base", "install/default/app/uuid/missing");
+    const full = manifest("full");
+    const catalog = [full, older];
+    expect(selectBackup(catalog, "app")).toEqual(full);
+    expect(backupChain(catalog, full)).toEqual([full]);
+    expect(() => backupChain(catalog, older)).toThrow("missing parent");
+  });
+
+  test("rejects a parent republished after its incremental child", () => {
+    const parent = manifest("base");
+    const child = manifest("next", parent.id);
+    const replaced = { ...parent, created_at: "2026-10-03T00:00:00Z" };
+    expect(() => backupChain([replaced, child], child)).toThrow("not older");
+  });
+
   test("does not silently select a different incarnation of a reused name", () => {
     const base = manifest("base");
     const other = { ...manifest("next"), instance_uuid: "new-uuid", id: "install/default/app/new-uuid/next" };
@@ -56,4 +84,17 @@ describe("complete VM backup sets", () => {
     expect(selectBackup([base, other], "app", other.id)).toBe(other);
     expect(selectBackup([base, other], "app", "", "uuid")).toBe(base);
   });
+});
+
+test("unrelated ZFS names containing spaces do not break inventory, partial replica markers are never paired", () => {
+  const parts = instanceComponents("tank", "virtual-machine", "vm");
+  const rows = [
+    "tank/Family Photos@nightly\t10\t40\t-\t1000",
+    "tank/virtual-machines/vm@done\t11\t60\t42\t1001",
+    "tank/virtual-machines/vm.block@done\t12\t61\t42\t1001",
+    "tank/virtual-machines/vm@partial\t13\t65\t63\t1002",
+    "tank/virtual-machines/vm.block@partial\t14\t63\t-\t1002"
+  ].join("\n");
+  expect(selectCompleteSnapshot(parts, rows).map((part) => part.guid)).toEqual(["11", "12"]);
+  expect(selectCompleteSnapshot(parts, rows, "@partial")).toEqual([]);
 });

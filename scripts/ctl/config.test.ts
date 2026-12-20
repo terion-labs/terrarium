@@ -52,17 +52,6 @@ describe("terrariumctl config reconciliation", () => {
     }
   });
 
-  test("wires provider set idp flags through terrariumctl source", () => {
-    const ctlSource = readFileSync(join(import.meta.dir, "..", "terrariumctl.ts"), "utf8");
-    const configSource = readFileSync(join(import.meta.dir, "config.ts"), "utf8");
-
-    expect(ctlSource).toContain('.option("--provider <provider>"');
-    expect(ctlSource).toContain('.option("--idp-provider <provider>"');
-    expect(ctlSource).toContain('.option("--logto-admin-email <email>"');
-    expect(ctlSource).toContain('.option("--logto-admin-username <username>"');
-    expect(configSource).toContain('provider: cliOption(rawOptions, "provider", ["idpProvider", "idp-provider"])');
-  });
-
   test("parses provider and claim/scope set idp flags", () => {
     const parsed = parseSetCommandOptions({
       "idp-provider": "logto",
@@ -410,13 +399,6 @@ describe("terrariumctl config reconciliation", () => {
     expect(config.terrarium_oidc_issuer).toBe("https://primary-auth.example.test/oidc");
   });
 
-  test("uses ZITADEL discovery issuer shape for local IDP config changes", () => {
-    const source = readFileSync(join(import.meta.dir, "config.ts"), "utf8");
-
-    expect(source).toContain("resolveLocalOidcIssuer(authDomain, effectiveIdpProvider(config))");
-    expect(source).not.toContain('normalizeOidcIssuer(`https://${authDomain}/`, "--oidc")');
-  });
-
   test("reads set command secrets from files without requiring inline values", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "terrarium-config-test-"));
     try {
@@ -489,4 +471,84 @@ describe("terrariumctl config reconciliation", () => {
       )
     ).toThrow("uppercase lego environment variable");
   });
+});
+
+describe("provider transitions", () => {
+  const local = (provider: string) => ({ mode: "local", provider });
+  const external = { mode: "oidc", oidc: "https://issuer.example.test", oidcClient: "cli", oidcSecret: "test", adminGroup: "admins" };
+  const providers = { zitadel: local("zitadel"), logto: local("logto"), generic: external };
+  for (const previous of Object.keys(providers)) {
+    for (const [next, options] of Object.entries(providers)) {
+      if (previous === next) continue;
+      test(previous + " to " + next + " discards old implicit defaults for both clients", () => {
+        const config: Record<string, unknown> = {
+          terrarium_idp_mode: previous === "generic" ? "oidc" : "local",
+          terrarium_idp_provider: previous,
+          terrarium_email: "ops@team.test",
+          terrarium_auth_domain: "auth.team.test",
+          terrarium_oidc_groups_claim: previous === "logto" ? "roles" : "groups",
+          terrarium_oidc_scopes: "openid profile email" + (previous === "logto" ? " roles" : "")
+        };
+        config.terrarium_lxd_oidc_groups_claim = config.terrarium_oidc_groups_claim;
+        config.terrarium_lxd_oidc_scopes = config.terrarium_oidc_scopes;
+        applySetIdpConfig(config, options);
+        expect(oidcGroupsClaim(config)).toBe(next === "logto" ? "roles" : "groups");
+        expect(lxdOidcGroupsClaim(config)).toBe(oidcGroupsClaim(config));
+        expect(oidcScopes(config).includes("roles")).toBe(next === "logto");
+        expect(lxdOidcScopes(config)).toBe(oidcScopes(config));
+      });
+    }
+  }
+  test("explicit settings survive provider changes even if equal to old defaults", () => {
+    const config = { terrarium_email: "ops@team.test", terrarium_auth_domain: "auth.team.test" };
+    applySetIdpConfig(config, { ...external, oidcGroupsClaim: "groups", lxdOidcGroupsClaim: "teams" });
+    applySetIdpConfig(config, local("logto"));
+    expect(oidcGroupsClaim(config)).toBe("groups");
+    expect(lxdOidcGroupsClaim(config)).toBe("teams");
+    expect(localIdpOutputsPath(config)).toBe("/etc/terrarium/idp-apps.json");
+  });
+});
+
+test("malformed credential errors do not echo secrets", () => {
+  for (const value of ["secret-value", "secret-value:token"]) {
+    expect(() => applySetDnsProviderConfig({}, { provider: "cloudflare", credentials: [value] })).toThrow(/^DNS credential (?!.*secret-value)/);
+  }
+});
+
+test("backup-only reconciliation preserves unrelated pending settings and records its own revision", () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrarium-applied-"));
+  const config = join(dir, "config.yaml");
+  const applied = join(dir, "last-applied.yaml");
+  try {
+    writeFileSync(config, "terrarium_email: pending@example.test\nterrarium_enable_syncoid: true\n");
+    writeFileSync(applied, "terrarium_email: active@example.test\nterrarium_enable_syncoid: true\n");
+    const task = `
+      import { setSyncoidCmd, setEmailsCmd } from "./scripts/ctl/config";
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { configRevision } from "./scripts/lib/config-store";
+      const config = process.env.TERRARIUM_CONFIG_PATH;
+      const applied = process.env.TERRARIUM_STATE_DIR + "/last-applied.yaml";
+      const actions = {
+        backupsOnly: async revision => {
+          if (revision !== configRevision(readFileSync(config, "utf8"))) throw new Error("revision mismatch");
+        },
+        reconfigure: async () => {
+          writeFileSync(applied, "terrarium_email: applied@example.test\\n");
+          writeFileSync(config, "terrarium_email: newer@example.test\\n");
+        },
+        syncProxy: async () => {}
+      };
+      await setSyncoidCmd({ disable: true }, actions);
+      if (readFileSync(applied, "utf8") !== "terrarium_email: active@example.test\\nterrarium_enable_syncoid: false\\n") throw new Error("unrelated settings changed");
+      await setEmailsCmd({email:"applied@example.test"}, actions);
+    `;
+    const result = Bun.spawnSync([process.execPath, "-e", task], {
+      cwd: join(import.meta.dir, "../.."),
+      env: { ...process.env, TERRARIUM_CONFIG_BACKEND: "file", TERRARIUM_STATE_DIR: dir, TERRARIUM_CONFIG_PATH: config }
+    });
+    if (result.exitCode) throw new Error(result.stderr.toString());
+    expect(readFileSync(applied, "utf8")).toBe("terrarium_email: applied@example.test\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

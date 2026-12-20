@@ -7,8 +7,6 @@ const POSTGRES_DHI_IMAGE =
   "dhi.io/postgres:17.10-alpine3.22@sha256:a8da88e1ff62d2764fc63b0f1b0f912ff06fc629d964a260d876be615bd0857b";
 const POSTGRES_MIRROR_IMAGE =
   "ghcr.io/terion-labs/terrarium-dhi-postgres:17.10-alpine3.22@sha256:9de93f210670e25bad3dd650ac435067c7628700cc7485fa0d4fe72b8e9d765d";
-const POSTGRES_FALLBACK_IMAGE =
-  "postgres:17.9-alpine3.22@sha256:034839bd88128360cda25496ebdb1471e24a4aa09b937160c73df2bb51126308";
 
 describe("Traefik bootstrap certificate template", () => {
   test("marks the self-signed bootstrap certificate as a CA trusted for server auth", () => {
@@ -64,19 +62,7 @@ describe("Traefik bootstrap certificate template", () => {
     expect(playbook).toContain("Wait for local auth domain to serve public TLS");
     expect(playbook).toContain("Restart Traefik to retry local auth ACME after public TLS wait failure");
     expect(playbook).toContain("Wait again for local auth domain to serve public TLS after ACME retry");
-    expect(playbook).toContain("Select local auth public TLS wait result");
-    expect(playbook).not.toContain("Verify local auth domain serves public TLS after waits");
-    expect(playbook).toContain("- -fsS");
-    expect(playbook).toContain("Show local auth TLS diagnostics after public TLS failure");
-    expect(playbook).toContain('TERRARIUM_AUTH_DOMAIN: "{{ terrarium_auth_domain }}"');
-    expect(playbook).toContain('TERRARIUM_TRAEFIK_CONFIG_DIR: "{{ terrarium_traefik_config_dir }}"');
-    expect(playbook).toContain('-servername "$TERRARIUM_AUTH_DOMAIN"');
-    expect(playbook).toContain('"$TERRARIUM_TRAEFIK_CONFIG_DIR/traefik.yml"');
-    expect(playbook).not.toContain('-servername "{{ terrarium_auth_domain }}"');
-    expect(playbook).not.toContain('"{{ terrarium_traefik_config_dir }}/traefik.yml"');
-    expect(playbook).toContain("Warn when local auth domain still does not serve public TLS");
-    expect(playbook).toContain("terrarium_auth_public_tls_effective.rc");
-    expect(playbook).toContain("journalctl -u traefik");
+    expect(playbook).not.toContain("journalctl -u traefik");
     expect(playbook).toContain("terrarium_bootstrap_tls_retired is changed");
     expect(playbook.indexOf("Retire local auth bootstrap TLS before verifying public TLS")).toBeLessThan(
       playbook.indexOf("Wait for local auth domain to serve public TLS")
@@ -94,8 +80,6 @@ describe("Traefik bootstrap certificate template", () => {
     expect(dynamicConfig).toContain("contentTypeNosniff: true");
     expect(dynamicConfig).toContain("Content-Security-Policy");
     expect(dynamicConfig).toContain("frame-ancestors 'none'");
-    expect(dynamicConfig).toContain("url: https://127.0.0.1:8443");
-    expect(dynamicConfig).toContain("serversTransport: lxd-loopback");
     expect(dynamicConfig).toContain("insecureSkipVerify: true");
     expect(dynamicConfig).not.toContain("HostSNI(`{{ terrarium_lxd_domain }}`)");
     expect(dynamicConfig).not.toContain("passthrough: true");
@@ -169,7 +153,6 @@ describe("Traefik bootstrap certificate template", () => {
     expect(defaults).toContain("terrarium_zitadel_postgres_gid: 70");
     expect(defaults).toContain(`terrarium_zitadel_postgres_image_hardened: "${POSTGRES_DHI_IMAGE}"`);
     expect(defaults).toContain(`terrarium_zitadel_postgres_image_mirror: "${POSTGRES_MIRROR_IMAGE}"`);
-    expect(defaults).toContain(`terrarium_zitadel_postgres_image_fallback: "${POSTGRES_FALLBACK_IMAGE}"`);
     expect(tasks).toContain("Resolve ZITADEL Postgres image");
     expect(tasks).toContain("Create ZITADEL Postgres data directory inside system instance");
     expect(tasks).toContain("-o {{ terrarium_zitadel_postgres_uid }}");

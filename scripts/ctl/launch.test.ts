@@ -116,8 +116,9 @@ describe("terrariumctl launch", () => {
     );
 
     const rendered = JSON.stringify(cloudInit.runcmd);
-    expect(rendered).toContain("git clone --depth 1 'https://github.com/org/repo.git'");
-    expect(rendered).toContain("checkout 'v1.0.0'");
+    expect(rendered).toContain("git clone --depth 1 --no-checkout 'https://github.com/org/repo.git'");
+    expect(rendered).toContain("fetch --depth 1 origin 'v1.0.0'");
+    expect(rendered).toContain("checkout --detach FETCH_HEAD");
     expect(rendered).toContain("/var/lib/terrarium-launch/git-1/site.yml");
     expect(rendered).toContain("/var/lib/terrarium-launch/git-2/compose/docker-compose.yml");
   });
@@ -129,7 +130,7 @@ describe("terrariumctl launch", () => {
       writeFileSync(userData, "#cloud-config\nhostname: raw-01\n");
 
       const plan = buildLaunchPlan("ubuntu:24.04", "raw-01", { cloudInit: userData });
-      expect(plan.args).toEqual([lxc, "--project", "default", "init", "ubuntu:24.04", "raw-01"]);
+      expect(plan.args.slice(0, 6)).toEqual([lxc, "--project", "default", "init", "ubuntu:24.04", "raw-01"]);
       expect(plan.cloudInit).toBe("#cloud-config\nhostname: raw-01\n");
       expect(() => buildLaunchArgs("ubuntu:24.04", "raw-01", { cloudInit: userData, playbooks: ["site.yml"] })).toThrow(
         "--cloud-init cannot be combined"
@@ -249,8 +250,8 @@ describe("terrariumctl launch", () => {
 
       const stderr = new TextDecoder().decode(result.stderr);
       expect(result.exitCode).toBe(1);
-      expect(stderr).toContain("command failed");
-      expect(stderr).toContain("lxc --project default init ubuntu:24.04 secret-fail");
+      expect(stderr).not.toContain("--project default init");
+      expect(stderr).toContain("secret-fail: creation failed (exit 42)");
       expect(stderr).not.toContain(secret);
       expect(stderr).not.toContain("cloud-init.user-data");
     } finally {

@@ -115,7 +115,7 @@ describe("LXD profiles", () => {
   });
 
   test("refreshes or installs snapd snap before installing LXD", () => {
-    const tasks = readRepoFile("ansible/roles/lxd/tasks/main.yml");
+    const tasks = readRepoFile("ansible/roles/lxd/tasks/bootstrap.yml");
     const prerequisiteBlock =
       tasks.match(
         /- name: Check whether snapd snap is installed\n[\s\S]*?\n- name: Check whether LXD snap is already installed/,
@@ -140,7 +140,7 @@ describe("LXD profiles", () => {
   });
 
   test("waits out snap install change races before accepting LXD install", () => {
-    const tasks = readRepoFile("ansible/roles/lxd/tasks/main.yml");
+    const tasks = readRepoFile("ansible/roles/lxd/tasks/bootstrap.yml");
     const installTask =
       tasks.match(
         /- name: Install LXD snap when missing\n[\s\S]*?\n- name: Wait for active snap changes to settle after LXD install/,
@@ -160,7 +160,7 @@ describe("LXD profiles", () => {
   });
 
   test("requires LXD daemon and client readiness before LXD operations", () => {
-    const tasks = readRepoFile("ansible/roles/lxd/tasks/main.yml");
+    const tasks = readRepoFile("ansible/roles/lxd/tasks/bootstrap.yml");
     const readinessTask =
       tasks.match(
         /- name: Require LXD snap readiness after install\n[\s\S]*?\n- name: Enable LXD UI/,
@@ -210,8 +210,6 @@ describe("OVN TLS", () => {
     expect(tasks).toContain("network.ovn.client_cert");
     expect(tasks).toContain("network.ovn.client_key");
     expect(tasks).toContain("network.ovn.northbound_connection");
-    expect(tasks).toContain("Pin clustered LXD API to the WireGuard tunnel address");
-    expect(tasks).toContain("core.https_address {{ terrarium_ovn_local_address }}:8443");
     expect(tasks).toContain("'ssl:' ~ host ~ ':6641'");
     expect(tasks).toContain("'ssl:' ~ host ~ ':6642'");
   });

@@ -1,0 +1,20 @@
+version: 2
+updates:
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docs:
+        patterns: ["vite*", "@vitejs/*", "vue", "@vue/*", "postcss"]
+      commands:
+        dependency-type: production
+      testing:
+        patterns: ["playwright", "typescript", "@types/*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

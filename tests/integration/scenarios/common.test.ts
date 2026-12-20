@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { localAuthDiscoveryUrl, readLocalAdmin } from "./common";
+import { localAuthDiscoveryUrl, readLocalAdmin, verifySyncoid } from "./common";
 import type { IntegrationContext } from "../context";
 import type { SshExecResult, SshHost } from "../remote/ssh";
 
@@ -132,4 +132,12 @@ describe("integration local admin credentials", () => {
     expect(ssh.commands[0]).toContain("terrariumctl config export");
     expect(ssh.commands[1]).toContain("zitadel_admin_password");
   });
+});
+
+test("Syncoid verification rejects an unrelated snapshot without losing 64-bit GUID precision", async () => {
+  const commands: string[] = [];
+  const remote = (guid: string) => ({ exec: async (cmd: string) => { commands.push(cmd); return guid; } }) as unknown as SshHost;
+  await expect(verifySyncoid(remote("9912345678912345678"), remote("9912345678912345679"), "pool/backup", "web"))
+    .rejects.toThrow("identity mismatch");
+  expect(commands[3]).toContain("pool/backup/web@" + commands[0]!.split("@")[1]);
 });

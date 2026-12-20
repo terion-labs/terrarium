@@ -1,0 +1,12 @@
+[Unit]
+Description=Notify the local backup failure handler for %i
+ConditionFileIsExecutable=/etc/terrarium/backup-alert
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+ExecStart=/etc/terrarium/backup-alert %i
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

@@ -1,17 +1,14 @@
+import { s3Connection } from "./lib/s3-catalog";
 import { randomUUID } from "node:crypto";
 import { checkedCommand } from "./lib/lxd-storage";
-import { promoteBackupSet } from "./lib/s3-backup-sets";
-import { existsSync } from "node:fs";
+import { matchingPoints } from "./lib/restore-point";
 import { join } from "node:path";
 import {
-  configString,
   loadConfig,
   makeTempDir,
-  normalizeS3Endpoint,
   readJsonFile,
   removePath,
   runAllowFailure,
-  runText,
   shellEscape
 } from "./lib/common";
 
@@ -29,18 +26,6 @@ type Manifest = {
   created_at: string;
 };
 
-function s3Env(config: Record<string, unknown>): Record<string, string> {
-  const env: Record<string, string> = {};
-  const accessKey = configString(config, "terrarium_s3_access_key");
-  const secretKey = configString(config, "terrarium_s3_secret_key");
-  const region = configString(config, "terrarium_s3_region", "us-east-1");
-  if (accessKey) env.AWS_ACCESS_KEY_ID = accessKey;
-  if (secretKey) env.AWS_SECRET_ACCESS_KEY = secretKey;
-  if (region) env.AWS_DEFAULT_REGION = region;
-  env.AWS_EC2_METADATA_DISABLED = "true";
-  return env;
-}
-
 function selectChain(directory: string, match = ""): Manifest[] {
   const manifests: Manifest[] = [];
   for (const entry of new Bun.Glob("*.json").scanSync(directory)) {
@@ -57,7 +42,8 @@ export function selectLegacyChain(manifests: Manifest[], match = ""): Manifest[]
     if (bySnapshot.has(item.snapshot)) throw new Error(`Duplicate legacy backup snapshot ${item.snapshot}`);
     bySnapshot.set(item.snapshot, item);
   }
-  const selected = manifests.filter((item) => !match || item.snapshot.includes(match) || item.created_at.includes(match)).sort((a, b) => a.created_at.localeCompare(b.created_at)).at(-1);
+  const selected = matchingPoints(manifests, match, item => ({id:item.snapshot, suffix:item.snapshot.split("@")[1]!, timestamp:item.created_at}))
+    .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)).at(-1);
   if (!selected) throw new Error("no matching manifest chain found");
   const chain: Manifest[] = [];
   const seen = new Set<string>();
@@ -179,26 +165,19 @@ async function receiveS3Chain(
     } catch (error) {
       lastError = String(error).replace(/^Error: /, "");
       if (attempt >= S3_RESTORE_ATTEMPTS || !isRetriableS3RestoreError(lastError)) {
-        throw new Error(lastError);
+        throw new Error(`Legacy S3 stream receive failed on attempt ${attempt}. Check the object and staging space`);
       }
-      console.warn(`${PREFIX}: S3 restore stream failed on attempt ${attempt}; retrying: ${lastError}`);
+      console.warn(`${PREFIX}: S3 restore stream failed on attempt ${attempt}. Retrying`);
       await Bun.sleep(S3_RESTORE_RETRY_MS);
     }
   }
 
-  throw new Error(lastError || "S3 restore failed");
+  throw new Error("S3 restore failed");
 }
 
-export async function reconstructFromS3(instance: string, at: string, targetDataset: string, configPath = DEFAULT_CONFIG_PATH, beforePromote?: () => Promise<void>): Promise<void> {
+export async function stageLegacyBackup(instance: string, at: string, root:string, configPath = DEFAULT_CONFIG_PATH) {
   const config = loadConfig(configPath, PREFIX);
-  const bucket = configString(config, "terrarium_s3_bucket");
-  const endpoint = normalizeS3Endpoint(configString(config, "terrarium_s3_endpoint"));
-  const prefix = configString(config, "terrarium_s3_prefix", "terrarium");
-  const awsEnv = s3Env(config);
-  const awsBase = ["aws"];
-  if (endpoint) {
-    awsBase.push("--endpoint-url", endpoint);
-  }
+  const {bucket,prefix,args:awsBase,env:awsEnv} = s3Connection(config);
 
   const tempDir = makeTempDir("terrarium-restore.");
   try {
@@ -207,21 +186,18 @@ export async function reconstructFromS3(instance: string, at: string, targetData
     });
     const chain = selectChain(tempDir, at);
 
-    const marker = targetDataset.indexOf("/containers/");
-    if (marker < 1) throw new Error("Legacy restore target must be a container dataset");
-    const stagingRoot = `${targetDataset.slice(0, marker)}/terrarium-restore-${randomUUID()}`;
+    const selected = chain.at(-1)!;
+    if (!selected.snapshot.split("@")[0]?.endsWith("/containers/" + instance)) throw new Error("Legacy backup does not belong to the requested instance");
+    const stagingRoot = `${root}/terrarium-restore-${randomUUID()}`;
     const stagingDataset = `${stagingRoot}/filesystem`;
     await checkedCommand(["zfs", "create", "-o", "mountpoint=none", stagingRoot]);
     try {
       await receiveS3Chain(chain, awsBase, bucket, stagingDataset, awsEnv);
-      await beforePromote?.();
-      await promoteBackupSet({ stagingRoot, components: [{ role: "filesystem", dataset: stagingDataset }] }, [{ role: "filesystem", dataset: targetDataset }], !!beforePromote);
+      return { stagingRoot, components:[{role:"filesystem" as const,dataset:stagingDataset}], point: selected.snapshot };
     } catch (error) {
-      throw new Error(`${error}; legacy restore staging retained at ${stagingRoot}`);
+      const cleanup = await runAllowFailure(["zfs","destroy","-r",stagingRoot]);
+      if (cleanup.exitCode) throw new Error(`${error}. Cleanup failed at ${stagingRoot}`);
+      throw error;
     }
-  } finally {
-    if (existsSync(tempDir)) {
-      removePath(tempDir);
-    }
-  }
+  } finally { removePath(tempDir); }
 }

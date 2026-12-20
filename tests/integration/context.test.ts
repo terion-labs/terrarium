@@ -1,3 +1,4 @@
+import { s3Failure, workflowPrefix } from "./provider/s3";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -168,6 +169,16 @@ describe("integration context external OIDC provider", () => {
         expect(context.externalOidcProvider).toBe(context.logtoCloud);
         expect(context.externalOidcProvider.provider).toBe("logto");
         expect(context.externalOidcIssuer).toBe("https://logto.example.test/oidc");
+        const prefix = context.fixtureRolePrefix("first");
+        expect(prefix).not.toBe(context.fixtureRolePrefix("second"));
+        const role = prefix + "admin";
+        const deleted: CleanupStep[] = [];
+        context.externalOidcProvider.deleteFixtureResource = async step => { deleted.push(step); };
+        context.resources.recordExternalOidcFixtureRole("logto", "first", "new-role", role);
+        context.resources.recordExternalOidcFixtureRole("logto", "first", "new-role", role);
+        await context.runCleanup();
+        expect(deleted).toHaveLength(1);
+        expect(deleted[0]).toMatchObject({ resourceType: "role", resource: { roleId: "new-role", roleName: role } });
       }
     );
   });
@@ -209,4 +220,54 @@ describe("integration context external OIDC provider", () => {
       }
     );
   });
+});
+
+test("cleanup-only rejects a missing manifest; failed deletes remain retryable while others complete", async () => {
+  await withIntegrationContext({
+    TERRARIUM_INTEGRATION_IDP_PROVIDER: "zitadel",
+    ZITADEL_CLOUD_ISSUER: "https://zitadel.example.test/",
+    ZITADEL_CLOUD_PAT: "zitadel-pat"
+  }, async context => {
+    const { createContext } = await importContextModule();
+    process.env.TERRARIUM_INTEGRATION_OUTPUT_DIR = join(context.config.outputDir, "missing");
+    expect(() => createContext({ ...defaultOptions, cleanupOnly: true })).toThrow("existing resources.json");
+    process.env.TERRARIUM_INTEGRATION_OUTPUT_DIR = context.config.outputDir;
+    for (const id of [41, 42]) {
+      context.resources.recordHetznerServer({ id, name: "host-" + id, label: "host-" + id, ipv4: "192.0.2." + id });
+    }
+    const calls: number[] = [];
+    context.hetzner.deleteServer = async id => {
+      calls.push(id);
+      if (id === 42) throw new Error("private error");
+    };
+    context.hetzner.waitForServerDeleted = async () => {};
+    await expect(context.runCleanup()).rejects.toThrow("Hetzner server 42");
+    await expect(context.runCleanup()).rejects.toThrow("Hetzner server 42");
+    expect(calls.sort()).toEqual([41, 42]);
+    const retry = createContext({ ...defaultOptions, cleanupOnly: true });
+    retry.hetzner.deleteServer = async id => { calls.push(id); };
+    retry.hetzner.waitForServerDeleted = async () => {};
+    await retry.runCleanup();
+    expect(calls).toEqual([41, 42, 42]);
+    expect(retry.resources.snapshot().hetzner.servers).toEqual([]);
+  });
+});
+
+test("S3 cleanup is confined to the normalized job path of this run and attempt", () => {
+  for (const job of ["smoke-24-04", "post-smoke-26-04"]) {
+    const slug = "gha-321-2-" + job;
+    expect(workflowPrefix(slug, "321", "2")).toBe("terrarium/" + slug + "/");
+    for (const invalid of [slug + "/../", slug + "-other", "gha-321-21-" + job, job, ""]) {
+      expect(() => workflowPrefix(invalid, "321", "2")).toThrow("outside");
+    }
+    expect(() => workflowPrefix(slug, "321", "3")).toThrow("outside");
+    expect(() => workflowPrefix(slug, "322", "2")).toThrow("outside");
+    expect(() => workflowPrefix(slug)).toThrow("outside");
+  }
+});
+
+test("S3 failures expose only recognized provider codes", () => {
+  expect(s3Failure("An error occurred (412) when calling PutObject: private details")).toBe("HTTP 412");
+  expect(s3Failure("403 (AccessDenied) private endpoint and key")).toBe("AccessDenied");
+  expect(s3Failure("Failure with unexpected details from a private endpoint")).toBe("AWS CLI failed");
 });

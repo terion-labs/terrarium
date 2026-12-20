@@ -1,5 +1,6 @@
 import { input } from "@inquirer/prompts";
 import { stringify } from "yaml";
+import { join } from "node:path";
 import { normalizeOidcIssuer, validateEmail, validateLogtoAdminUsername } from "../terrarium-install";
 import {
   cliOption,
@@ -18,12 +19,13 @@ import {
 import { configBoolean, configString, normalizeS3Endpoint } from "../lib/common";
 import { existsSync, readFileSync } from "node:fs";
 import { verifyOidcConfig, verifyS3Config, type OidcVerificationOptions } from "./verify";
-import { exportClusterStoreToConfigFile, importConfigFileToClusterStore } from "../lib/config-store";
-import { resolveLocalOidcIssuer, validatePublicIdpProvider } from "../lib/idp-provider";
+import { exportClusterStoreToConfigFile, importConfigFileToClusterStore, writePrivateConfig, configRevision, decodeConfig } from "../lib/config-store";
+import { resolveLocalOidcIssuer, setProviderOverrides, validatePublicIdpProvider } from "../lib/idp-provider";
 
 /** Callback bundle used after any saved config change that affects the running host. */
 export type ReconcileActions = {
   reconfigure: () => Promise<void>;
+  backupsOnly?: (expectedRevision: string) => Promise<void>;
   syncProxy: () => Promise<void>;
   syncIdp: () => Promise<void>;
   readLocalIdpOutputs?: () => Promise<string> | string;
@@ -161,9 +163,30 @@ export async function runReconcileActions(config: MutableConfig, actions: Reconc
   await actions.syncProxy();
 }
 
-async function persistAndReconcile(config: MutableConfig, summary: string, actions: ReconcileActions): Promise<void> {
-  saveMutableConfig(stringify(config));
-  await runReconcileActions(config, actions);
+async function persistAndReconcile(config: MutableConfig, summary: string, actions: ReconcileActions, scope: "all" | "backups" = "all"): Promise<void> {
+  const previous = saveMutableConfig(config);
+  const lastApplied = join(process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium", "last-applied.yaml");
+  if (!existsSync(lastApplied)) writePrivateConfig(lastApplied, previous);
+  try {
+    if (scope === "backups" && actions.backupsOnly) {
+      const baseline = readFileSync(lastApplied, "utf8");
+      await actions.backupsOnly(configRevision(stringify(config)));
+      // A tagged run cannot certify pending identity, domain or storage edits.
+      // Don't replace a newer snapshot written by a concurrent reconciliation.
+      if (readFileSync(lastApplied, "utf8") === baseline) {
+        const applied = decodeConfig(baseline);
+        for (const [key, value] of Object.entries(config)) {
+          if (/^terrarium_(?:enable_(?:s3|syncoid)$|s3_|syncoid_)/.test(key)) applied[key] = value;
+        }
+        writePrivateConfig(lastApplied, stringify(applied));
+      }
+    } else {
+      // The full play records exactly the bundle it successfully applied.
+      await runReconcileActions(config, actions);
+    }
+  } catch (error) {
+    throw new Error(`Reconciliation failed. Desired settings are saved. Inspect ${lastApplied} and retry reconfigure. ${error instanceof Error ? error.message : ""}`);
+  }
   console.log(success(summary));
 }
 
@@ -183,12 +206,12 @@ function parseDnsCredentials(credentials: string[]): Record<string, string> {
   for (const credential of credentials) {
     const separator = credential.indexOf(":");
     if (separator <= 0) {
-      throw new Error(`DNS credential must use KEY:VALUE form: ${credential}`);
+      throw new Error("DNS credential must use KEY:VALUE form");
     }
     const key = credential.slice(0, separator);
     const value = credential.slice(separator + 1);
     if (!/^[A-Z][A-Z0-9_]*$/.test(key)) {
-      throw new Error(`DNS credential key must be an uppercase lego environment variable name: ${key}`);
+      throw new Error("DNS credential key must be an uppercase lego environment variable name");
     }
     if (/[\r\n]/.test(value)) {
       throw new Error(`DNS credential value for ${key} must be a single line`);
@@ -228,7 +251,7 @@ export function configImportCmd(): void {
 
 /** Recreates the local YAML export from the dqlite-backed LXD project store. */
 export function configExportCmd(): void {
-  if (!exportClusterStoreToConfigFile(CONFIG_PATH, "terrariumctl config export")) {
+  if (!exportClusterStoreToConfigFile(CONFIG_PATH, "terrariumctl config export", process.env.TERRARIUM_EXPECTED_REVISION)) {
     throw new Error("Terrarium config was not found in the LXD dqlite store");
   }
   console.log(success(`Exported config to ${CONFIG_PATH}`));
@@ -319,13 +342,10 @@ export function applySetIdpConfig(config: MutableConfig, options: SetIdpOptions)
   }
   const explicitProvider = options.provider === undefined ? undefined : validatePublicIdpProvider(options.provider);
 
+  setProviderOverrides(config, options);
+  if (config.terrarium_idp_mode !== nextMode || config.terrarium_idp_provider === "generic") delete config.terrarium_idp_provider;
   setConfigValue(config, "terrarium_idp_mode", nextMode);
   if (explicitProvider !== undefined) setConfigValue(config, "terrarium_idp_provider", explicitProvider);
-  if (options.oidcGroupsClaim !== undefined) setConfigValue(config, "terrarium_oidc_groups_claim", options.oidcGroupsClaim);
-  if (options.oidcScopes !== undefined) setConfigValue(config, "terrarium_oidc_scopes", options.oidcScopes);
-  if (options.lxdOidcGroupsClaim !== undefined) setConfigValue(config, "terrarium_lxd_oidc_groups_claim", options.lxdOidcGroupsClaim);
-  if (options.lxdOidcScopes !== undefined) setConfigValue(config, "terrarium_lxd_oidc_scopes", options.lxdOidcScopes);
-  if (options.localIdpOutputsPath !== undefined) setConfigValue(config, "terrarium_local_idp_outputs_path", options.localIdpOutputsPath);
 
   if (nextMode === "local") {
     const nextAdminGroup = options.adminGroup || configString(config, "terrarium_admin_group") || "terrarium-admins";
@@ -436,7 +456,7 @@ export async function setS3Cmd(options: SetS3Options, actions: ReconcileActions)
     });
   }
 
-  await persistAndReconcile(config, nextEnabled ? "Updated S3 settings" : "Disabled S3 backups", actions);
+  await persistAndReconcile(config, nextEnabled ? "Updated S3 settings" : "Disabled S3 backups", actions, "backups");
 }
 
 /** Updates or disables syncoid replication settings. */
@@ -460,7 +480,7 @@ export async function setSyncoidCmd(options: SetSyncoidOptions, actions: Reconci
     }
   }
 
-  await persistAndReconcile(config, nextEnabled ? "Updated syncoid settings" : "Disabled syncoid replication", actions);
+  await persistAndReconcile(config, nextEnabled ? "Updated syncoid settings" : "Disabled syncoid replication", actions, "backups");
 }
 
 /**

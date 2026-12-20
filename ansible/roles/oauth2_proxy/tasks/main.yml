@@ -44,10 +44,11 @@
         enabled: true
 
     - name: Check Docker registry credentials for oauth2-proxy image
-      ansible.builtin.stat:
-        path: "{{ terrarium_docker_registry_config_path }}"
+      ansible.builtin.slurp:
+        src: "{{ terrarium_docker_registry_config_path }}"
       register: terrarium_oauth2_proxy_docker_registry_config
       when: terrarium_oauth2_proxy_image_effective is not defined
+      failed_when: false
       no_log: true
 
     - name: Resolve oauth2-proxy image
@@ -62,7 +63,7 @@
                 (terrarium_docker_hardened_images | string | lower) in ['true', 'yes', '1']
                 or (
                   (terrarium_docker_hardened_images | string | lower) == 'auto'
-                  and (terrarium_oauth2_proxy_docker_registry_config.stat.exists | default(false))
+                  and (terrarium_oauth2_proxy_docker_registry_config.content | default('') | b64decode | terrarium_has_dhi_credentials)
                 )
               )
               else (
@@ -81,7 +82,8 @@
     - name: Ensure oauth2-proxy host group
       ansible.builtin.group:
         name: "{{ terrarium_oauth2_proxy_group }}"
-        gid: "{{ (terrarium_oauth2_proxy_gid | default('', true) | string | length > 0) | ternary(terrarium_oauth2_proxy_gid, omit) }}"
+        # Older shared configs persisted the seed's numeric GID.
+        gid: "{{ omit if terrarium_cluster_enabled | default(false) | bool else terrarium_oauth2_proxy_gid | default(omit, true) }}"
         system: true
         state: present
 
@@ -89,12 +91,10 @@
       ansible.builtin.getent:
         database: group
         key: "{{ terrarium_oauth2_proxy_group }}"
-      when: terrarium_oauth2_proxy_gid_effective is not defined
 
     - name: Set oauth2-proxy host GID
       ansible.builtin.set_fact:
         terrarium_oauth2_proxy_gid_effective: "{{ ansible_facts.getent_group[terrarium_oauth2_proxy_group][1] }}"
-      when: terrarium_oauth2_proxy_gid_effective is not defined
 
     - name: Create oauth2-proxy directories
       ansible.builtin.file:
@@ -120,6 +120,7 @@
     - name: Read existing oauth2-proxy cookie secret for validation
       ansible.builtin.command: cat {{ terrarium_oauth2_proxy_cookie_secret_path }}
       register: terrarium_oauth2_proxy_cookie_secret_existing
+      no_log: true
       changed_when: false
 
     - name: Regenerate invalid oauth2-proxy cookie secret
@@ -138,6 +139,7 @@
     - name: Read oauth2-proxy cookie secret
       ansible.builtin.command: cat {{ terrarium_oauth2_proxy_cookie_secret_path }}
       register: terrarium_oauth2_proxy_cookie_secret_raw
+      no_log: true
       changed_when: false
 
     - name: Resolve local IdP output path for oauth2-proxy

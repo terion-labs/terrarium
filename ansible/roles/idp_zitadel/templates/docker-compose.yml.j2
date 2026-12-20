@@ -3,7 +3,7 @@ x-zitadel-db-env: &zitadel-db-env
 
 services:
   zitadel-init:
-    image: ghcr.io/zitadel/zitadel:{{ terrarium_zitadel_version }}
+    image: {{ terrarium_zitadel_api_image_effective }}
     restart: "no"
     user: "0"
     command: init
@@ -16,7 +16,7 @@ services:
       - zitadel
 
   zitadel-setup:
-    image: ghcr.io/zitadel/zitadel:{{ terrarium_zitadel_version }}
+    image: {{ terrarium_zitadel_api_image_effective }}
     restart: "no"
     user: "0"
     command: setup --masterkey "{{ terrarium_zitadel_masterkey }}"
@@ -61,7 +61,7 @@ services:
       - zitadel
 
   zitadel-api:
-    image: ghcr.io/zitadel/zitadel:{{ terrarium_zitadel_version }}
+    image: {{ terrarium_zitadel_api_image_effective }}
     restart: unless-stopped
     user: "0"
     command: start --masterkey "{{ terrarium_zitadel_masterkey }}"
@@ -97,7 +97,7 @@ services:
       - zitadel
 
   zitadel-login:
-    image: ghcr.io/zitadel/zitadel-login:{{ terrarium_zitadel_version }}
+    image: {{ terrarium_zitadel_login_image_effective }}
     restart: unless-stopped
     user: "0"
     environment:

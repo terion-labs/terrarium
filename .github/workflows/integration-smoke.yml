@@ -25,39 +25,26 @@ jobs:
         ubuntu: ["24.04", "26.04"]
     timeout-minutes: 360
     concurrency:
-      group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-smoke-${{ matrix.ubuntu }}
+      group: terrarium-integration-smoke-${{ matrix.ubuntu }}
       cancel-in-progress: false
     env:
       HCLOUD_IMAGE: ubuntu-${{ matrix.ubuntu }}
-      HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
-      HCLOUD_LOCATION: ${{ secrets.HCLOUD_LOCATION }}
-      HCLOUD_SERVER_TYPE: ${{ secrets.HCLOUD_SERVER_TYPE }}
-      HCLOUD_SSH_PRIVATE_KEY: ${{ secrets.HCLOUD_SSH_PRIVATE_KEY }}
-      HCLOUD_SSH_PUBLIC_KEY: ${{ secrets.HCLOUD_SSH_PUBLIC_KEY }}
-      ZITADEL_CLOUD_ISSUER: ${{ secrets.ZITADEL_CLOUD_ISSUER }}
-      ZITADEL_CLOUD_PAT: ${{ secrets.ZITADEL_CLOUD_PAT }}
-      ZITADEL_CLOUD_ORG_ID: ${{ secrets.ZITADEL_CLOUD_ORG_ID }}
-      S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-      S3_BUCKET: ${{ secrets.S3_BUCKET }}
-      S3_REGION: ${{ secrets.S3_REGION }}
-      S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
-      S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
-      CIFS_ADDRESS: ${{ secrets.CIFS_ADDRESS }}
-      CIFS_USERNAME: ${{ secrets.CIFS_USERNAME }}
-      CIFS_PASSWORD: ${{ secrets.CIFS_PASSWORD }}
-      CIFS_HOST_PATH_BASE: ${{ secrets.CIFS_HOST_PATH_BASE }}
       TERRARIUM_INTEGRATION_IP_DNS_DOMAIN: ${{ vars.TERRARIUM_INTEGRATION_IP_DNS_DOMAIN || 'nip.io' }}
       TERRARIUM_INTEGRATION_SLUG: gha-${{ github.run_id }}-${{ github.run_attempt }}-smoke-${{ matrix.ubuntu }}
       TERRARIUM_INTEGRATION_OUTPUT_DIR: ${{ github.workspace }}/tests/integration/output/smoke-${{ matrix.ubuntu }}
       KEEP_ON_FAILURE: ${{ inputs.keep_on_failure && 'true' || 'false' }}
       ONLY_SCENARIO: ${{ inputs.only }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
       - name: Install integration dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssh-client tar
+          sudo apt-get install -y openssh-client zip unzip
           bun install --frozen-lockfile
           bunx playwright install --with-deps chromium
       - name: Generate integration SSH key
@@ -69,9 +56,34 @@ jobs:
             echo "HCLOUD_SSH_PUBLIC_KEY_FILE=${RUNNER_TEMP}/terrarium-integration-id_ed25519.pub"
           } >> "${GITHUB_ENV}"
       - name: Run smoke suite
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          HCLOUD_LOCATION: ${{ secrets.HCLOUD_LOCATION }}
+          HCLOUD_SERVER_TYPE: ${{ secrets.HCLOUD_SERVER_TYPE }}
+          ZITADEL_CLOUD_ISSUER: ${{ secrets.ZITADEL_CLOUD_ISSUER }}
+          ZITADEL_CLOUD_PAT: ${{ secrets.ZITADEL_CLOUD_PAT }}
+          ZITADEL_CLOUD_ORG_ID: ${{ secrets.ZITADEL_CLOUD_ORG_ID }}
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+          CIFS_ADDRESS: ${{ secrets.CIFS_ADDRESS }}
+          CIFS_USERNAME: ${{ secrets.CIFS_USERNAME }}
+          CIFS_PASSWORD: ${{ secrets.CIFS_PASSWORD }}
+          CIFS_HOST_PATH_BASE: ${{ secrets.CIFS_HOST_PATH_BASE }}
         run: |
           if [ -n "${ONLY_SCENARIO}" ]; then
             bun run tests/integration/index.ts --suite smoke --only "${ONLY_SCENARIO}"
           else
             bun run tests/integration/index.ts --suite smoke
           fi
+
+      - name: Upload smoke status reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-smoke-output-${{ matrix.ubuntu }}
+          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json
+          retention-days: 3
+          if-no-files-found: warn

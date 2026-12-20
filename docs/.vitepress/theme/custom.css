@@ -1,4 +1,10 @@
 :root {
+  --vp-button-brand-bg: #1f7a66;
+  --vp-button-brand-hover-bg: #165a4d;
+  --vp-button-brand-active-bg: #10483d;
+  --vp-button-brand-text: #fff;
+  --vp-button-brand-hover-text: #fff;
+  --vp-button-brand-active-text: #fff;
   --vp-c-brand-1: #1f7a66;
   --vp-c-brand-2: #165a4d;
   --vp-c-brand-3: #2c9d86;
@@ -8,7 +14,7 @@
   --vp-c-bg-soft: #f0f5f0;
   --vp-c-bg-elv: rgba(255, 255, 255, 0.86);
   --terrarium-ink: #12342d;
-  --terrarium-moss: #5f7c72;
+  --terrarium-moss: #48665c;
   --terrarium-sand: #f5f1e6;
   --terrarium-panel: rgba(255, 255, 255, 0.82);
   --terrarium-border: rgba(18, 52, 45, 0.12);
@@ -78,14 +84,10 @@ html.dark .VPHome {
   padding-bottom: 40px;
 }
 
-/* .VPHome .VPHero .heading {
-  max-width: 38rem;
-} */
-
 .VPHome .VPHero .text {
-  /* font-size: clamp(2rem,3vw,3rem); */
   font-size: 2rem;
-  line-height: 1.02;
+  line-height: 1.12;
+  text-wrap: balance;
 }
 
 .VPHome .VPHero .image-container,
@@ -107,7 +109,6 @@ html.dark .VPHome {
 
 .VPHome .VPHero .image {
   padding-top: 2em;
-  /* max-width: min(640px, 46vw); */
 }
 
 .VPHome .VPHero .image img {
@@ -125,7 +126,7 @@ html.dark .VPHome {
 
 .VPHome .VPHero .tagline {
   max-width: 37rem;
-  font-size: clamp(0.84rem, 0.95vw, 0.96rem);
+  font-size: 1rem;
   line-height: 1.45;
   color: var(--terrarium-moss);
 }
@@ -295,5 +296,25 @@ html.dark .terrarium-panel-accent {
   .VPHome .VPHero {
     padding-top: 72px;
     padding-bottom: 24px;
+  }
+}
+
+.VPHome .VPButton:focus-visible {
+  outline: 3px solid var(--vp-c-brand-1);
+  outline-offset: 4px;
+}
+
+@media (max-width: 640px) {
+  .VPHome .VPHero .image-container {
+    height: 192px;
+  }
+
+  .VPHome .VPHero .image img {
+    max-height: 184px;
+    object-fit: contain;
+  }
+
+  .VPHome .VPHero .text {
+    font-size: 1.65rem;
   }
 }

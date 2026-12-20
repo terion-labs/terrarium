@@ -1,8 +1,7 @@
 import { confirm, input } from "@inquirer/prompts";
-import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { stringify } from "yaml";
 import { configString, runAllowFailure, runText, shellEscape, writeIfChanged } from "../lib/common";
 import {
@@ -14,15 +13,18 @@ import {
   success
 } from "./context";
 import { exportClusterStoreToConfigFile } from "../lib/config-store";
-import { lxcArgs, lxcCommand, readInstance, listInstances, vmCapability, isInfrastructureInstance, MANAGED_PROFILES, type InstanceType } from "../lib/lxd-instance";
+import { lxdEnvironment, storageCommand, type PoolIdentity } from "../lib/local-pool";
+import { acquireHostLock } from "../lib/host-lock";
+import { lxcCommand, readInstance, listInstances, vmCapability, isInfrastructureInstance, MANAGED_PROFILES, type InstanceType } from "../lib/lxd-instance";
+import { assertJoinStorage, preflightJoinStorage, prepareJoinStorage } from "./join-storage";
 import { reconfigureCmd } from "./system";
+import { assertRetainedDisk } from "./workload";
 
 const PREFIX = "terrariumctl cluster";
 const DEFAULT_CLUSTER_PORT = "8443";
 const DEFAULT_OVN_NETWORK = "terrarium-ovn";
 const DEFAULT_OVN_PARENT = "lxdbr0";
 const DEFAULT_STORAGE_POOL = "terrarium";
-const DEFAULT_STATE_DIR = "/var/lib/terrarium";
 const DEFAULT_WIREGUARD_INTERFACE = "terrarium-wg0";
 const DEFAULT_WIREGUARD_CIDR = "10.255.54.0/24";
 const DEFAULT_WIREGUARD_PORT = "51820";
@@ -32,17 +34,10 @@ const LXC = process.env.TERRARIUM_LXC_BIN ?? "/snap/bin/lxc";
 const LXD = process.env.TERRARIUM_LXD_BIN ?? "/snap/bin/lxd";
 const UFW = process.env.TERRARIUM_UFW_BIN ?? "ufw";
 const WG = process.env.TERRARIUM_WG_BIN ?? "wg";
-const ZPOOL = process.env.TERRARIUM_ZPOOL_BIN ?? "zpool";
-const MKDIR = process.env.TERRARIUM_MKDIR_BIN ?? "mkdir";
-const RM = process.env.TERRARIUM_RM_BIN ?? "rm";
-const TRUNCATE = process.env.TERRARIUM_TRUNCATE_BIN ?? "truncate";
 const IP = process.env.TERRARIUM_IP_BIN ?? "ip";
 const HOSTNAME = process.env.TERRARIUM_HOSTNAME_BIN ?? "hostname";
-const TIMEOUT = process.env.TERRARIUM_TIMEOUT_BIN ?? "timeout";
 const GETENT = process.env.TERRARIUM_GETENT_BIN ?? "getent";
-const SYSTEMD_RUN = process.env.TERRARIUM_SYSTEMD_RUN_BIN ?? "systemd-run";
 const SYSTEMCTL = process.env.TERRARIUM_SYSTEMCTL_BIN ?? "systemctl";
-const TERRARIUMCTL = process.env.TERRARIUMCTL_BIN ?? "/usr/local/bin/terrariumctl";
 const OPENSSL = process.env.TERRARIUM_OPENSSL_BIN ?? "openssl";
 const CLUSTER_FIREWALL_RULES = [
   { port: "8443", proto: "tcp" },
@@ -67,6 +62,7 @@ export type ClusterInitOptions = {
 };
 
 export type ClusterJoinOptions = {
+  expectedStorage?: PoolIdentity;
   token?: string;
   wireguard?: string;
   address?: string;
@@ -109,14 +105,6 @@ export type ClusterMemberActionOptions = {
 type JoinPreseedOptions = {
   serverAddress: string;
   clusterToken: string;
-  storagePool: string;
-};
-
-type JoinStorageConfig = {
-  pool: string;
-  mode: string;
-  source: string;
-  size: string;
 };
 
 type AddressCandidate = {
@@ -165,12 +153,9 @@ export type ClusterMovePlanItem = {
 type PendingClusterInvite = {
   peer_cidr: string;
   expires_at: string;
-};
-
-type PendingWireGuardInvite = {
-  tunnel_ip: string;
+  issuer?: string;
+  tunnel_ip?: string;
   endpoint_cidr?: string;
-  expires_at: string;
 };
 
 type OvnCaMaterial = {
@@ -215,7 +200,7 @@ export function normalizeClusterEndpoint(value: string, defaultPort = DEFAULT_CL
   if (/^[^:]+:\d+$/.test(trimmed)) {
     return trimmed;
   }
-  return `${trimmed}:${defaultPort}`;
+  return `${wireGuardEndpointHost(trimmed)}:${defaultPort}`;
 }
 
 export function parseCsv(value: string | undefined): string[] {
@@ -772,15 +757,10 @@ export function buildJoinPreseed(options: JoinPreseedOptions): string {
     cluster: {
       enabled: true,
       server_address: options.serverAddress,
-      cluster_token: options.clusterToken,
-      member_config: [
-        {
-          entity: "storage-pool",
-          name: options.storagePool,
-          key: "source",
-          value: options.storagePool
-        }
-      ]
+      // prepareJoinStorage registers the verified pool before joining. LXD
+      // updates existing pools with a global PUT during join. A source in
+      // member_config would be rejected there as a member-specific setting.
+      cluster_token: options.clusterToken
     }
   });
 }
@@ -801,45 +781,9 @@ export function extractLxdJoinToken(output: string): string {
   return token;
 }
 
-export function partitionDeviceForStorageSource(source: string): string {
-  return /nvme[0-9]+n[0-9]+$/.test(source) ? `${source}p1` : `${source}1`;
-}
-
-export function resolveJoinStorageConfig(config: MutableConfig, pool: string): JoinStorageConfig {
-  const stateDir = configString(config, "terrarium_state_dir", DEFAULT_STATE_DIR);
-  const mode = configString(config, "terrarium_storage_mode", "file");
-  const size = configString(config, "terrarium_storage_size", "64G");
-
-  if (mode === "file") {
-    return {
-      pool,
-      mode,
-      source: `${stateDir}/storage/${pool}.img`,
-      size
-    };
-  }
-
-  const configuredSource = configString(config, "terrarium_storage_source");
-  if (mode === "partition" && configuredSource) {
-    const start = configString(config, "terrarium_storage_partition_start");
-    const end = configString(config, "terrarium_storage_partition_end");
-    return {
-      pool,
-      mode,
-      source: start && end ? partitionDeviceForStorageSource(configuredSource) : configuredSource,
-      size
-    };
-  }
-
-  return {
-    pool,
-    mode,
-    source: configuredSource,
-    size
-  };
-}
-
 export function applyClusterConfig(config: MutableConfig, options: { network: string; parent: string; centralAddresses: string[]; peerCidrs: string[] }): void {
+  // System group IDs are assigned independently on each member.
+  delete config.terrarium_oauth2_proxy_gid;
   setConfigValue(config, "terrarium_cluster_enabled", true);
   setConfigValue(config, "terrarium_lxd_network_name", options.network);
   setConfigValue(config, "terrarium_lxd_network_parent", options.parent);
@@ -865,53 +809,6 @@ function applyWireGuardConfig(
   if (options.endpointCidrs !== undefined) {
     setWireGuardEndpointCidrs(config, options.endpointCidrs);
   }
-}
-
-function pendingWireGuardInvites(config: MutableConfig): PendingWireGuardInvite[] {
-  const value = config[PENDING_WIREGUARD_INVITES_KEY];
-  if (!Array.isArray(value)) {
-    return [];
-  }
-
-  return value.flatMap((item): PendingWireGuardInvite[] => {
-    if (typeof item !== "object" || item === null) {
-      return [];
-    }
-    const record = item as Record<string, unknown>;
-    if (typeof record.tunnel_ip !== "string" || typeof record.expires_at !== "string") {
-      return [];
-    }
-    const invite: PendingWireGuardInvite = {
-      tunnel_ip: record.tunnel_ip,
-      expires_at: record.expires_at
-    };
-    if (typeof record.endpoint_cidr === "string") {
-      invite.endpoint_cidr = record.endpoint_cidr;
-    }
-    return [invite];
-  });
-}
-
-function setPendingWireGuardInvites(config: MutableConfig, invites: PendingWireGuardInvite[]): void {
-  setConfigValue(config, PENDING_WIREGUARD_INVITES_KEY, invites);
-}
-
-function upsertPendingWireGuardInvite(
-  config: MutableConfig,
-  tunnelIp: string,
-  endpointCidr: string | undefined,
-  expiresAt: string | undefined
-): void {
-  if (!expiresAt) {
-    return;
-  }
-  const next = pendingWireGuardInvites(config).filter((invite) => invite.tunnel_ip !== tunnelIp);
-  const invite: PendingWireGuardInvite = { tunnel_ip: tunnelIp, expires_at: expiresAt };
-  if (endpointCidr) {
-    invite.endpoint_cidr = endpointCidr;
-  }
-  next.push(invite);
-  setPendingWireGuardInvites(config, next);
 }
 
 async function createOvnCaMaterial(): Promise<OvnCaMaterial> {
@@ -1101,57 +998,60 @@ function mergeClusterPeerCidrs(config: MutableConfig, peerCidrs: string[]): stri
   return added;
 }
 
-function saveMergedClusterPeerCidrs(peerCidrs: string[]): boolean {
-  if (peerCidrs.length === 0) {
-    return false;
-  }
-  const config = loadMutableConfig();
-  if (mergeClusterPeerCidrs(config, peerCidrs).length === 0) {
-    return false;
-  }
-  saveMutableConfig(stringify(config));
-  return true;
-}
-
+// Older releases could persist only the WireGuard half of an invitation.
+// Normalize both shapes and keep a single record per exact peer on next save.
 function pendingClusterInvites(config: MutableConfig): PendingClusterInvite[] {
-  const value = config[PENDING_INVITES_KEY];
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  return value.flatMap((item): PendingClusterInvite[] => {
-    if (typeof item !== "object" || item === null) {
-      return [];
+  const invites = new Map<string, PendingClusterInvite>();
+  for (const key of [PENDING_WIREGUARD_INVITES_KEY, PENDING_INVITES_KEY]) {
+    const records = config[key];
+    if (!Array.isArray(records)) continue;
+    for (const record of records) {
+      if (typeof record?.expires_at !== "string") continue;
+      const peer = typeof record.tunnel_ip === "string" ? exactPeerCidrForHost(record.tunnel_ip) : record.peer_cidr;
+      if (typeof peer !== "string" || !isExactPeerCidr(peer)) continue;
+      invites.set(peer, { ...invites.get(peer), ...record, peer_cidr: peer });
     }
-    const record = item as Record<string, unknown>;
-    return typeof record.peer_cidr === "string" && typeof record.expires_at === "string"
-      ? [{ peer_cidr: record.peer_cidr, expires_at: record.expires_at }]
-      : [];
-  });
+  }
+  return [...invites.values()];
 }
 
 function setPendingClusterInvites(config: MutableConfig, invites: PendingClusterInvite[]): void {
   setConfigValue(config, PENDING_INVITES_KEY, invites);
+  setConfigValue(config, PENDING_WIREGUARD_INVITES_KEY, []);
 }
 
-function upsertPendingClusterInvites(config: MutableConfig, peerCidrs: string[], expiresAt: string | undefined): string[] {
-  if (!expiresAt) {
-    return [];
+function registerInvite(config: MutableConfig, invite: PendingClusterInvite): void {
+  const current = pendingClusterInvites(config);
+  const existing = current.find(item => item.peer_cidr === invite.peer_cidr);
+  if (existing && (existing.issuer && existing.issuer !== invite.issuer || existing.endpoint_cidr !== invite.endpoint_cidr)) {
+    throw new Error("Renew this invitation on its original issuing member with the same endpoint, or wait for expiry.");
   }
+  if (!existing && configStringArray(config, "terrarium_cluster_peer_cidrs").includes(invite.peer_cidr)) {
+    if (invite.tunnel_ip) throw new Error("The selected tunnel address is already reserved.");
+    return;
+  }
+  setPendingClusterInvites(config, [...current.filter(item => item.peer_cidr !== invite.peer_cidr), invite]);
+}
 
-  const currentPeers = configStringArray(config, "terrarium_cluster_peer_cidrs");
-  const currentPending = pendingClusterInvites(config);
-  const pendingPeerCidrs = new Set(currentPending.map((invite) => invite.peer_cidr));
-  const temporaryPeers = peerCidrs.filter((cidr) => isExactPeerCidr(cidr) && (!currentPeers.includes(cidr) || pendingPeerCidrs.has(cidr)));
-  if (temporaryPeers.length === 0) {
-    return [];
+export function registerWireGuardInvite(
+  config: MutableConfig, issuer: string, member: Omit<WireGuardMember, "tunnel_ip">, endpointCidr: string | undefined, expiresAt: string
+): string {
+  const members = wireGuardMembers(config);
+  const previous = members.find(item => item.name === member.name);
+  if (previous && !pendingClusterInvites(config).some(invite => invite.tunnel_ip === previous.tunnel_ip)) {
+    throw new Error(`A permanent WireGuard peer named ${member.name} already exists.`);
   }
-
-  const nextByPeer = new Map(currentPending.map((invite) => [invite.peer_cidr, invite]));
-  for (const peerCidr of temporaryPeers) {
-    nextByPeer.set(peerCidr, { peer_cidr: peerCidr, expires_at: expiresAt });
-  }
-  setPendingClusterInvites(config, [...nextByPeer.values()]);
-  return temporaryPeers;
+  const tunnelIp = previous?.tunnel_ip ?? nextWireGuardTunnelIp(config);
+  const peer = exactPeerCidrForHost(tunnelIp);
+  if (!peer) throw new Error("Cannot resolve the joining tunnel address");
+  registerInvite(config, { peer_cidr: peer, issuer, tunnel_ip: tunnelIp, expires_at: expiresAt, ...(endpointCidr ? { endpoint_cidr: endpointCidr } : {}) });
+  const next = [...members.filter(item => item.name !== member.name), { ...member, tunnel_ip: tunnelIp }];
+  applyWireGuardConfig(config, {
+    members: next,
+    endpointCidrs: [...wireGuardEndpointCidrs(config), ...(endpointCidr ? [endpointCidr] : [])]
+  });
+  mergeClusterPeerCidrs(config, wireGuardPeerCidrs(next));
+  return tunnelIp;
 }
 
 function removeClusterPeerCidrs(config: MutableConfig, peerCidrs: string[]): boolean {
@@ -1176,20 +1076,6 @@ function removePendingClusterInvites(config: MutableConfig, peerCidrs: string[])
   return true;
 }
 
-function removePendingWireGuardInvites(config: MutableConfig, tunnelIps: string[]): { changed: boolean; endpointCidrs: string[] } {
-  const remove = new Set(tunnelIps);
-  const current = pendingWireGuardInvites(config);
-  const removed = current.filter((invite) => remove.has(invite.tunnel_ip));
-  const next = current.filter((invite) => !remove.has(invite.tunnel_ip));
-  if (next.length !== current.length) {
-    setPendingWireGuardInvites(config, next);
-  }
-  return {
-    changed: next.length !== current.length,
-    endpointCidrs: removed.map((invite) => invite.endpoint_cidr).filter((cidr): cidr is string => Boolean(cidr))
-  };
-}
-
 function removeWireGuardMembers(config: MutableConfig, tunnelIps: string[]): boolean {
   const remove = new Set(tunnelIps);
   const current = wireGuardMembers(config);
@@ -1198,26 +1084,14 @@ function removeWireGuardMembers(config: MutableConfig, tunnelIps: string[]): boo
     return false;
   }
   setWireGuardMembers(config, next);
-  const remainingEndpoints = new Set(next.map((member) => (member.endpoint ? endpointCidrFromWireGuardEndpoint(member.endpoint) : null)).filter(Boolean));
+  const endpoints = (members: WireGuardMember[]) => new Set(members.map(member => member.endpoint && endpointCidrFromWireGuardEndpoint(member.endpoint)));
+  const previousEndpoints = endpoints(current);
+  const remainingEndpoints = endpoints(next);
   setWireGuardEndpointCidrs(
     config,
-    wireGuardEndpointCidrs(config).filter((cidr) => remainingEndpoints.has(cidr))
+    wireGuardEndpointCidrs(config).filter(cidr => !previousEndpoints.has(cidr) || remainingEndpoints.has(cidr))
   );
   return true;
-}
-
-function saveInvitedPeerCidrs(peerCidrs: string[], expiresAt: string | undefined): { temporaryPeerCidrs: string[]; changed: boolean } {
-  if (peerCidrs.length === 0) {
-    return { temporaryPeerCidrs: [], changed: false };
-  }
-  const config = loadMutableConfig();
-  const temporaryPeerCidrs = upsertPendingClusterInvites(config, peerCidrs, expiresAt);
-  const added = mergeClusterPeerCidrs(config, peerCidrs);
-  if (temporaryPeerCidrs.length === 0 && added.length === 0) {
-    return { temporaryPeerCidrs: [], changed: false };
-  }
-  saveMutableConfig(stringify(config));
-  return { temporaryPeerCidrs, changed: true };
 }
 
 async function discoverPeerCidrsForInvite(member: string): Promise<string[]> {
@@ -1247,89 +1121,27 @@ async function peerCidrsForInvite(member: string, explicitPeerCidr: string | und
   return parsePeerCidrs(answer);
 }
 
-export function secondsUntilInviteCleanup(expiresAt: string, nowMs = Date.now()): number | null {
-  const expiresMs = Date.parse(expiresAt);
-  if (!Number.isFinite(expiresMs)) {
-    return null;
-  }
-  return Math.max(60, Math.ceil((expiresMs - nowMs) / 1000));
-}
-
-function inviteCleanupUnitName(peerCidrs: string[], expiresAt: string): string {
-  const hash = createHash("sha256").update(`${peerCidrs.join(",")}|${expiresAt}`).digest("hex").slice(0, 16);
-  return `terrarium-cluster-invite-cleanup-${hash}`;
-}
-
-async function scheduleInviteCleanup(peerCidrs: string[], expiresAt: string | undefined): Promise<void> {
-  const exactPeerCidrs = peerCidrs.filter(isExactPeerCidr);
-  if (!expiresAt || exactPeerCidrs.length === 0) {
-    return;
-  }
-
-  const delaySeconds = secondsUntilInviteCleanup(expiresAt);
-  if (delaySeconds === null) {
-    console.warn(`LXD join token expiry ${expiresAt} could not be parsed; temporary firewall cleanup was not scheduled.`);
-    return;
-  }
-
-  try {
-    const result = await runAllowFailure([
-      SYSTEMD_RUN,
-      `--unit=${inviteCleanupUnitName(exactPeerCidrs, expiresAt)}`,
-      "--collect",
-      `--on-active=${delaySeconds}s`,
-      TERRARIUMCTL,
-      "cluster",
-      "invite-cleanup",
-      "--peer-cidr",
-      exactPeerCidrs.join(","),
-      "--expires-at",
-      expiresAt
-    ]);
-    if (result.exitCode !== 0) {
-      const details = (result.stderr || result.stdout).trim();
-      console.warn(`Could not schedule temporary cluster peer cleanup${details ? `: ${details}` : ""}`);
-    }
-  } catch (error) {
-    console.warn(`Could not schedule temporary cluster peer cleanup: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-function expiredPendingInvitePeerCidrs(
-  config: MutableConfig,
-  requestedPeerCidrs: string[],
-  cleanupExpiresAt: string | undefined,
-  nowMs = Date.now()
-): string[] {
-  const requested = new Set(requestedPeerCidrs);
-  const cleanupExpiryMs = cleanupExpiresAt ? Date.parse(cleanupExpiresAt) : Number.NaN;
-
-  return pendingClusterInvites(config)
-    .filter((invite) => requested.has(invite.peer_cidr))
-    .filter((invite) => {
-      const inviteExpiryMs = Date.parse(invite.expires_at);
-      if (Number.isFinite(cleanupExpiryMs) && Number.isFinite(inviteExpiryMs) && inviteExpiryMs > cleanupExpiryMs) {
-        return false;
-      }
-      return !Number.isFinite(inviteExpiryMs) || inviteExpiryMs <= nowMs;
-    })
-    .map((invite) => invite.peer_cidr);
-}
-
-function expiredPendingWireGuardTunnelIps(config: MutableConfig, requestedPeerCidrs: string[], cleanupExpiresAt: string | undefined, nowMs = Date.now()): string[] {
-  const requestedHosts = new Set(requestedPeerCidrs.map(exactHostFromPeerCidr).filter((host): host is string => host !== null));
-  const cleanupExpiryMs = cleanupExpiresAt ? Date.parse(cleanupExpiresAt) : Number.NaN;
-
-  return pendingWireGuardInvites(config)
-    .filter((invite) => requestedHosts.has(invite.tunnel_ip))
-    .filter((invite) => {
-      const inviteExpiryMs = Date.parse(invite.expires_at);
-      if (Number.isFinite(cleanupExpiryMs) && Number.isFinite(inviteExpiryMs) && inviteExpiryMs > cleanupExpiryMs) {
-        return false;
-      }
-      return !Number.isFinite(inviteExpiryMs) || inviteExpiryMs <= nowMs;
-    })
-    .map((invite) => invite.tunnel_ip);
+export function reconcileExpiredInvites(
+  config: MutableConfig, issuer: string, memberAddresses: string[], options: ClusterInviteCleanupOptions = {}, nowMs = Date.now()
+) {
+  if (!memberAddresses.length || !issuer) throw new Error("Missing cluster membership. Keeping pending invites.");
+  const requested = options.peerCidr ? parsePeerCidrs(options.peerCidr) : [];
+  const cutoff = options.expiresAt ? Math.min(nowMs, Date.parse(options.expiresAt)) : nowMs;
+  const expired = pendingClusterInvites(config).filter(invite =>
+    (!invite.issuer || issuer === invite.issuer) &&
+    (!requested.length || requested.includes(invite.peer_cidr)) &&
+    Date.parse(invite.expires_at) <= cutoff
+  );
+  const expiredPeers = expired.map(item => item.peer_cidr);
+  const removed = unjoinedExactInvitePeerCidrs(expiredPeers, memberAddresses);
+  const joined = expiredPeers.filter(peer => !removed.includes(peer));
+  const unused = expired.filter(invite => removed.includes(invite.peer_cidr));
+  const tunnels = unused.flatMap(item => item.tunnel_ip ? [item.tunnel_ip] : []);
+  removePendingClusterInvites(config, expiredPeers);
+  removeClusterPeerCidrs(config, removed);
+  const changedWireGuard = removeWireGuardMembers(config, tunnels);
+  const endpoints = unused.flatMap(item => item.endpoint_cidr && !wireGuardEndpointCidrs(config).includes(item.endpoint_cidr) ? [item.endpoint_cidr] : []);
+  return { removed, joined, endpoints, changedWireGuard };
 }
 
 export function unjoinedExactInvitePeerCidrs(peerCidrs: string[], memberAddresses: string[]): string[] {
@@ -1393,11 +1205,6 @@ function singleAddressFromJoinToken(token: string): string | undefined {
   return address ? endpointHost(address) : undefined;
 }
 
-async function discoverClusterMemberAddresses(): Promise<string[]> {
-  const result = await runAllowFailure([LXC, "cluster", "list", "--format", "json"]);
-  return result.exitCode === 0 ? clusterMemberAddressesFromJson(result.stdout) : [];
-}
-
 async function discoverClusterMembers(options: { onlineOnly?: boolean } = {}): Promise<ClusterMember[]> {
   const result = await runText([LXC, "cluster", "list", "--format", "json"], PREFIX);
   return clusterMembersFromJson(result, options);
@@ -1407,18 +1214,13 @@ async function listInstanceNamesOnMember(member: string): Promise<string[]> {
   return (await listInstancesOnMember(member)).map((instance) => instance.name);
 }
 
-async function listInstancesOnMember(member: string): Promise<ClusterWorkload[]> {
+async function listInstancesOnMember(member: string) {
   return (await listInstances()).filter((instance) => instance.location === member && !isInfrastructureInstance(instance));
 }
 
-async function inspectWorkload(name: string): Promise<ClusterWorkload> {
+async function preflightWorkloadMove(name: string, target: string) {
   const instance = await readInstance(name);
-  if (isInfrastructureInstance(instance)) throw new Error(`${name} is a host-owned ingress helper and cannot be moved as a workload`);
-  return instance;
-}
-
-async function preflightWorkloadMove(name: string, target: string): Promise<void> {
-  const instance = await readInstance(name);
+  assertRetainedDisk(instance);
   if (isInfrastructureInstance(instance)) throw new Error(`${name} is Terrarium infrastructure`);
   if (instance.location === target) throw new Error(`${name} is already on ${target}`);
   const members = await discoverClusterMembers();
@@ -1436,42 +1238,35 @@ async function preflightWorkloadMove(name: string, target: string): Promise<void
     }
     if (device.type === "nic" && !device.network) throw new Error(`${instance.name}/${name}: a host-local NIC must be replaced with a managed network before moving`);
   }
+  return instance;
 }
 
-async function reconcileAfterMemberRemove(removedAddress: string | undefined, skipReconfigure: boolean | undefined): Promise<void> {
-  const config = loadMutableConfig();
-  const network = configString(config, "terrarium_lxd_network_name", DEFAULT_OVN_NETWORK);
-  const parent = configString(config, "terrarium_lxd_network_parent", DEFAULT_OVN_PARENT);
-  const discoveredAddresses = await discoverClusterMemberAddresses();
-  const removedExactCidr = removedAddress ? exactPeerCidrForHost(removedAddress) : null;
-  const existingCentralAddresses = configStringArray(config, "terrarium_ovn_central_addresses").filter((address) => address !== removedAddress);
-  const centralAddresses =
-    discoveredAddresses.length > 0 ? selectOvnCentralAddresses(discoveredAddresses) : selectOvnCentralAddresses(existingCentralAddresses);
-  const discoveredPeerCidrs = discoveredAddresses
-    .map((address) => exactPeerCidrForHost(address))
-    .filter((cidr): cidr is string => cidr !== null);
-  const pendingPeerCidrs = pendingClusterInvites(config).map((invite) => invite.peer_cidr);
-  const peerCidrs =
-    discoveredPeerCidrs.length > 0
-      ? [...new Set([...discoveredPeerCidrs, ...pendingPeerCidrs])]
-      : configStringArray(config, "terrarium_cluster_peer_cidrs").filter((cidr) => cidr !== removedExactCidr);
-  const removedWireGuardEndpointCidrs = removedAddress
-    ? wireGuardMembers(config)
-        .filter((member) => member.tunnel_ip === removedAddress && member.endpoint)
-        .map((member) => endpointCidrFromWireGuardEndpoint(member.endpoint ?? ""))
-        .filter((cidr): cidr is string => cidr !== null)
-    : [];
-  if (removedAddress) {
-    removeWireGuardMembers(config, [removedAddress]);
-    removePendingWireGuardInvites(config, [removedAddress]);
+// Revoke only the departed member. A pending invite may still be present for
+// a recently joined member, and multiple members can share one NAT endpoint.
+export function removeMemberAccess(config: MutableConfig, removedAddress: string, survivors: string[]) {
+  const peer = exactPeerCidrForHost(removedAddress);
+  const previous = wireGuardEndpointCidrs(config);
+  if (peer) {
+    removePendingClusterInvites(config, [peer]);
+    removeClusterPeerCidrs(config, [peer]);
   }
+  removeWireGuardMembers(config, [removedAddress]);
+  const remaining = wireGuardEndpointCidrs(config);
+  const central = configStringArray(config, "terrarium_ovn_central_addresses");
+  if (central.includes(removedAddress)) {
+    const candidates = [...central.filter(address => address !== removedAddress), ...survivors];
+    setConfigValue(config, "terrarium_ovn_central_addresses", selectOvnCentralAddresses(candidates));
+  }
+  return { peer, endpoints: previous.filter(cidr => !remaining.includes(cidr)) };
+}
 
-  applyClusterConfig(config, { network, parent, centralAddresses, peerCidrs });
-  saveMutableConfig(stringify(config));
-  if (removedExactCidr) {
-    await closeClusterFirewall([removedExactCidr]);
-  }
-  await closeWireGuardFirewall(removedWireGuardEndpointCidrs, wireGuardPort(config));
+async function reconcileAfterMemberRemove(removedAddress: string, survivors: string[], skipReconfigure: boolean | undefined): Promise<void> {
+  const config = loadMutableConfig();
+  const { peer, endpoints } = removeMemberAccess(config, removedAddress, survivors);
+  saveMutableConfig(config);
+  if (peer) await closeClusterFirewall([peer]);
+  await closeWireGuardFirewall(endpoints, wireGuardPort(config));
+  if (skipReconfigure) await configureLocalWireGuard(config);
   await converge(skipReconfigure);
 }
 
@@ -1528,17 +1323,6 @@ function printMovePlan(plan: ClusterMovePlanItem[]): void {
   }
 }
 
-async function assertNoLocalInstancesBeforeJoin(): Promise<void> {
-  const instances = await listInstances();
-  const workloads = instances.filter((instance) => !isInfrastructureInstance(instance));
-  if (workloads.length) throw new Error(`cluster join requires an empty local LXD server; remove or migrate these instances first: ${workloads.map((instance) => instance.name).join(", ")}`);
-  const host = await vmCapability();
-  for (const instance of instances) {
-    if (instance.config["user.terrarium.member"] !== host.member) throw new Error(`${instance.name}: unexpected ingress helper ownership`);
-    await lxcCommand(["delete", instance.name, "--force"], { timeoutMs: 60_000 });
-  }
-}
-
 async function removeProfileDeviceIfPresent(profile: string, device: string): Promise<void> {
   await runAllowFailure([LXC, "profile", "device", "remove", profile, device]);
 }
@@ -1555,59 +1339,10 @@ async function deleteNetworkIfPresent(network: string): Promise<void> {
   }
 }
 
-async function deleteStoragePoolIfPresent(pool: string): Promise<void> {
-  if (await commandSucceeds([LXC, "storage", "show", pool])) {
-    await runText([LXC, "storage", "delete", pool], PREFIX);
-  }
-}
-
-async function recreateImportedZpoolForClusterJoin(storage: JoinStorageConfig): Promise<void> {
-  if (!storage.source) {
-    return;
-  }
-
-  await runAllowFailure([ZPOOL, "destroy", "-f", storage.pool]);
-
-  if (storage.mode === "file") {
-    await runText([MKDIR, "-p", dirname(storage.source)], PREFIX);
-    await runAllowFailure([RM, "-f", storage.source]);
-    await runText([TRUNCATE, "-s", storage.size, storage.source], PREFIX);
-  }
-
-  await runText(
-    [
-      ZPOOL,
-      "create",
-      "-f",
-      "-o",
-      "ashift=12",
-      "-O",
-      "compression=zstd",
-      "-O",
-      "atime=off",
-      "-O",
-      "xattr=sa",
-      "-O",
-      "normalization=formD",
-      "-m",
-      "none",
-      storage.pool,
-      storage.source
-    ],
-    PREFIX
-  );
-}
-
-async function prepareLocalLxdForClusterJoin(storage: JoinStorageConfig): Promise<void> {
-  await assertNoLocalInstancesBeforeJoin();
-
-  // A Terrarium-installed join node has local LXD config already. LXD cluster
-  // join rejects that standalone pool because source is member-specific, so
-  // clear only Terrarium-managed empty LXD entities before importing cluster
-  // state from the seed. Recreate the underlying zpool afterwards and leave it
-  // imported; file-backed pools are not discoverable by plain `zpool import`.
+async function prepareLocalLxdForClusterJoin(): Promise<void> {
+  // Remove standalone network references. Preserve the matching LXD storage
+  // pool and its underlying ZFS vdev, even if LXD later rejects the join.
   for (const profile of MANAGED_PROFILES) {
-    await removeProfileDeviceIfPresent(profile, "root");
     await removeProfileDeviceIfPresent(profile, "eth0");
   }
 
@@ -1617,8 +1352,6 @@ async function prepareLocalLxdForClusterJoin(storage: JoinStorageConfig): Promis
 
   await deleteNetworkIfPresent(DEFAULT_OVN_NETWORK);
   await deleteNetworkIfPresent(DEFAULT_OVN_PARENT);
-  await deleteStoragePoolIfPresent(storage.pool);
-  await recreateImportedZpoolForClusterJoin(storage);
 }
 
 export async function clusterStatusCmd(): Promise<void> {
@@ -1632,7 +1365,17 @@ export async function clusterStatusCmd(): Promise<void> {
   }
 }
 
+export function assertClusterSeed(config: MutableConfig, environment: Record<string, unknown>) {
+  if (config.terrarium_joiner === true) throw new Error("This host was prepared as a joining member. Run cluster join with an invitation.");
+  if (environment.server_clustered !== false || configBoolean(config, "terrarium_cluster_enabled") ||
+      configBoolean(config, "terrarium_cluster_wireguard_enabled") || wireGuardMembers(config).length) {
+    throw new Error("Cluster initialization requires a standalone server. Inspect cluster status before changing its mesh.");
+  }
+}
+
 export async function clusterInitCmd(options: ClusterInitOptions): Promise<void> {
+  const config = loadMutableConfig();
+  assertClusterSeed(config, await lxdEnvironment(storageCommand));
   const discovered = options.address ? undefined : await discoverClusterNetwork();
   const member = options.member || (await discoverMemberName());
   const bootstrapAddress = options.address ?? discovered?.address;
@@ -1642,9 +1385,9 @@ export async function clusterInitCmd(options: ClusterInitOptions): Promise<void>
 
   const network = options.network || DEFAULT_OVN_NETWORK;
   const parent = options.parent || DEFAULT_OVN_PARENT;
-  const wireguardCidr = options.wireguardCidr || DEFAULT_WIREGUARD_CIDR;
-  const wireguardPort = options.wireguardPort || DEFAULT_WIREGUARD_PORT;
-  const wireguardEndpoint = normalizeWireGuardEndpoint(options.wireguardEndpoint || bootstrapAddress, wireguardPort);
+  const wireguardCidr = requireWireGuardCidr(options.wireguardCidr || DEFAULT_WIREGUARD_CIDR);
+  const wireguardPort = requireWireGuardPort(options.wireguardPort || DEFAULT_WIREGUARD_PORT);
+  const wireguardEndpoint = requireWireGuardEndpoint(normalizeWireGuardEndpoint(options.wireguardEndpoint || bootstrapAddress, wireguardPort), wireguardPort);
   const keyPair = await ensureLocalWireGuardKeyPair();
   const localTunnelIp = ipv4FromCidr(wireguardCidr, 1);
   const localMember: WireGuardMember = {
@@ -1658,7 +1401,6 @@ export async function clusterInitCmd(options: ClusterInitOptions): Promise<void>
     options.peerCidr === undefined ? [exactPeerCidrForHost(localTunnelIp)].filter((cidr): cidr is string => cidr !== null) : parsePeerCidrs(options.peerCidr);
 
   await openClusterFirewall(peerCidrs);
-  const config = loadMutableConfig();
   applyWireGuardConfig(config, {
     cidr: wireguardCidr,
     port: wireguardPort,
@@ -1674,7 +1416,7 @@ export async function clusterInitCmd(options: ClusterInitOptions): Promise<void>
   if (centralAddresses.length > 0) {
     await ensureOvnCaMaterial(config);
   }
-  saveMutableConfig(stringify(config));
+  saveMutableConfig(config);
   await converge(options.skipReconfigure);
 
   console.log(success(`Initialized LXD cluster member ${member} at ${endpoint}`));
@@ -1699,14 +1441,32 @@ export async function clusterTokenCmd(member: string): Promise<void> {
   console.log(await mintClusterToken(member));
 }
 
-export async function clusterInviteCmd(member: string, options: ClusterInviteOptions = {}): Promise<void> {
+// The dqlite revision check protects the saved document. Serialize the
+// issuer's local firewall and WireGuard changes with its cleanup timer too.
+export async function withInviteLock(work: () => Promise<void>, lock = acquireHostLock): Promise<void> {
+  const release = await lock("cluster-invite", 10);
+  if (!release) throw new Error("Another cluster invitation operation is running. Retry after it completes.");
+  try { await work(); } finally { await release(); }
+}
+
+export function clusterInviteCmd(member: string, options: ClusterInviteOptions = {}): Promise<void> {
+  return withInviteLock(() => issueInvitation(member, options));
+}
+
+async function issueInvitation(member: string, options: ClusterInviteOptions): Promise<void> {
   const normalized = member.trim();
   if (!normalized) {
     throw new Error("cluster invite requires a member name");
   }
 
+  await runText([SYSTEMCTL, "is-active", "--quiet", "terrarium-invite-cleanup.timer"], PREFIX);
   const token = await mintClusterToken(normalized);
   const tokenExpiry = decodeLxdJoinToken(token).expiresAt;
+  if (!tokenExpiry || !Number.isFinite(Date.parse(tokenExpiry)) || Date.parse(tokenExpiry) <= Date.now()) {
+    throw new Error("LXD did not provide a future token expiry. Configure cluster.join_token_expiry before inviting a member.");
+  }
+  const issuer = (await vmCapability()).member;
+  if (!issuer) throw new Error("LXD did not report the issuing member name.");
   const peerCidrs = await peerCidrsForInvite(normalized, options.peerCidr);
   const config = loadMutableConfig();
 
@@ -1716,38 +1476,16 @@ export async function clusterInviteCmd(member: string, options: ClusterInviteOpt
     const endpoint = normalizeWireGuardEndpoint(endpointInput, wireGuardPort(config));
     const endpointCidrs = endpointCidr ? [endpointCidr] : [];
     const joinerKeyPair = await generateWireGuardKeyPair();
-    const joinerTunnelIp = nextWireGuardTunnelIp(config);
-    const joinerMember: WireGuardMember = {
-      name: normalized,
-      public_key: joinerKeyPair.publicKey,
-      tunnel_ip: joinerTunnelIp,
-      endpoint
-    };
     const seedKeyPair = await ensureLocalWireGuardKeyPair();
     const seedMember = wireGuardMembers(config).find((item) => item.public_key === seedKeyPair.publicKey);
     if (!seedMember?.endpoint) {
       throw new Error("local WireGuard member is missing an endpoint; rerun cluster init with --wireguard-endpoint");
     }
 
-    const nextMembers = [...wireGuardMembers(config).filter((item) => item.name !== normalized), joinerMember];
-    const joinerPeerCidr = exactPeerCidrForHost(joinerTunnelIp);
-    const nextPeerCidrs = [...new Set([...configStringArray(config, "terrarium_cluster_peer_cidrs"), ...wireGuardPeerCidrs(nextMembers)])];
-    applyWireGuardConfig(config, {
-      members: nextMembers,
-      endpointCidrs: [...wireGuardEndpointCidrs(config), ...endpointCidrs]
-    });
-    setConfigValue(config, "terrarium_cluster_peer_cidrs", nextPeerCidrs);
-    if (joinerPeerCidr) {
-      upsertPendingClusterInvites(config, [joinerPeerCidr], tokenExpiry);
-      upsertPendingWireGuardInvite(config, joinerTunnelIp, endpointCidr, tokenExpiry);
-    }
-    saveMutableConfig(stringify(config));
-
+    const joinerTunnelIp = registerWireGuardInvite(config, issuer, { name: normalized, public_key: joinerKeyPair.publicKey, endpoint }, endpointCidr, tokenExpiry);
+    saveMutableConfig(config);
     await openWireGuardFirewall(endpointCidrs, wireGuardPort(config));
-    if (joinerPeerCidr) {
-      await openClusterFirewall([joinerPeerCidr]);
-      await scheduleInviteCleanup([joinerPeerCidr], tokenExpiry);
-    }
+    await openClusterFirewall([joinerTunnelIp + "/32"]);
     await configureLocalWireGuard(config);
 
     const bundle = encodeWireGuardJoinBundle({
@@ -1773,17 +1511,11 @@ export async function clusterInviteCmd(member: string, options: ClusterInviteOpt
   }
 
   if (peerCidrs.length > 0) {
+    for (const peer of peerCidrs.filter(isExactPeerCidr)) registerInvite(config, { issuer, peer_cidr: peer, expires_at: tokenExpiry });
+    mergeClusterPeerCidrs(config, peerCidrs);
+    saveMutableConfig(config);
     await openClusterFirewall(peerCidrs);
-    const { temporaryPeerCidrs, changed } = saveInvitedPeerCidrs(peerCidrs, tokenExpiry);
-    if (temporaryPeerCidrs.length > 0) {
-      await scheduleInviteCleanup(temporaryPeerCidrs, tokenExpiry);
-    }
-    if (changed) {
-      console.log(success(`Allowed cluster peer ${peerCidrs.join(", ")}`));
-    }
-    if (!tokenExpiry && peerCidrs.some(isExactPeerCidr)) {
-      console.warn("LXD join token did not include an expiry; temporary cluster peer cleanup was not scheduled.");
-    }
+    console.log(success(`Allowed cluster peer ${peerCidrs.join(", ")}`));
   } else {
     console.warn(
       `Terrarium could not resolve ${normalized} to an IP address, so this member's firewall was not pre-opened for the joining node. If join cannot reach this member, rerun with --peer-cidr <joining-node-ip>/32.`
@@ -1794,57 +1526,38 @@ export async function clusterInviteCmd(member: string, options: ClusterInviteOpt
   console.log(`terrariumctl cluster join --token ${shellEscape(token)}`);
 }
 
-export async function clusterInviteCleanupCmd(options: ClusterInviteCleanupOptions): Promise<void> {
-  const peerCidrs = parsePeerCidrs(options.peerCidr);
-  if (peerCidrs.length === 0) {
-    throw new Error("cluster invite-cleanup requires --peer-cidr");
-  }
-  if (options.expiresAt) {
-    const expiresMs = Date.parse(options.expiresAt);
-    if (Number.isFinite(expiresMs) && Date.now() < expiresMs) {
-      console.log(`Invite cleanup for ${peerCidrs.join(", ")} is not due yet.`);
-      return;
-    }
-  }
+export function clusterInviteCleanupCmd(options: ClusterInviteCleanupOptions = {}): Promise<void> {
+  return withInviteLock(() => cleanInvitations(options));
+}
 
+async function cleanInvitations(options: ClusterInviteCleanupOptions): Promise<void> {
   const config = loadMutableConfig();
-  const expiredPeerCidrs = expiredPendingInvitePeerCidrs(config, peerCidrs, options.expiresAt);
-  if (expiredPeerCidrs.length === 0) {
-    console.log(`No expired pending invite peer rules found for ${peerCidrs.join(", ")}.`);
-    return;
+  if (!pendingClusterInvites(config).some(item => Date.parse(item.expires_at) <= Date.now())) return;
+  const issuer = (await vmCapability()).member;
+  // Include offline members. Unknown or incomplete membership must never evict a peer.
+  const response = await runText([LXC, "cluster", "list", "--format", "json"], PREFIX);
+  const members = clusterMembersFromJson(response, { onlineOnly: false });
+  if (members.length !== JSON.parse(response).length || !members.some(item => item.name === issuer)) {
+    throw new Error("Incomplete LXD cluster membership. Keeping pending invites.");
   }
+  const { removed, joined, endpoints, changedWireGuard } = reconcileExpiredInvites(config, issuer, members.map(item => item.address), options);
+  if (!removed.length && !joined.length) return;
+  if (removed.length) {
+    await closeClusterFirewall(removed);
+    await closeWireGuardFirewall(endpoints, wireGuardPort(config));
+    if (changedWireGuard) await configureLocalWireGuard(config);
+  }
+  saveMutableConfig(config);
+  if (removed.length) console.log(success(`Removed expired cluster invite peer ${removed.join(", ")}`));
+  if (joined.length) console.log(success(`Kept joined cluster peer ${joined.join(", ")}`));
+}
 
-  let members: ClusterMember[];
-  try {
-    members = await discoverClusterMembers({ onlineOnly: false });
-  } catch (error) {
-    console.warn(`Could not inspect LXD cluster membership; keeping pending peer rules: ${error instanceof Error ? error.message : String(error)}`);
-    return;
-  }
-
-  const memberAddresses = members.map((member) => member.address);
-  const removablePeerCidrs = unjoinedExactInvitePeerCidrs(expiredPeerCidrs, memberAddresses);
-  const joinedPeerCidrs = expiredPeerCidrs.filter((cidr) => !removablePeerCidrs.includes(cidr));
-  const removableTunnelIps = expiredPendingWireGuardTunnelIps(config, removablePeerCidrs, options.expiresAt);
-  const changedPending = removePendingClusterInvites(config, expiredPeerCidrs);
-  const changedPeers = removeClusterPeerCidrs(config, removablePeerCidrs);
-  const removedWireGuard = removePendingWireGuardInvites(config, removableTunnelIps);
-  const changedWireGuard = removeWireGuardMembers(config, removableTunnelIps);
-
-  if (changedPending || changedPeers || removedWireGuard.changed || changedWireGuard) {
-    saveMutableConfig(stringify(config));
-  }
-  if (removablePeerCidrs.length > 0) {
-    await closeClusterFirewall(removablePeerCidrs);
-    await closeWireGuardFirewall(removedWireGuard.endpointCidrs, wireGuardPort(config));
-    if (changedWireGuard) {
-      await configureLocalWireGuard(config);
-    }
-    console.log(success(`Removed expired cluster invite peer ${removablePeerCidrs.join(", ")}`));
-  }
-  if (joinedPeerCidrs.length > 0) {
-    console.log(success(`Kept joined cluster peer ${joinedPeerCidrs.join(", ")}`));
-  }
+export function classifyJoinError(stderr: string): string {
+  if (/storage[- ]pool|cluster member specific|zfs/i.test(stderr)) return "storage registration";
+  if (/connection (?:refused|reset)|no route|timeout|timed out|network is unreachable/i.test(stderr)) return "peer connection";
+  if (/trust|token|certificate|fingerprint/i.test(stderr)) return "peer authentication";
+  if (/ovn|network/i.test(stderr)) return "network registration";
+  return "membership setup";
 }
 
 export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void> {
@@ -1852,9 +1565,17 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
     throw new Error("--token is required");
   }
 
+  console.log("Checking cluster invitation and local storage");
+  const { expiresAt } = decodeLxdJoinToken(options.token);
+  if (expiresAt && !(Date.parse(expiresAt) > Date.now())) throw new Error("The cluster token expired. Request a new invitation.");
+  const storagePool = options.storagePool || DEFAULT_STORAGE_POOL;
+  const joiner = loadMutableConfig().terrarium_joiner === true;
+  const storage = await preflightJoinStorage(storagePool, undefined, undefined, joiner);
+  if (options.expectedStorage) assertJoinStorage(storage, options.expectedStorage);
+  console.log(`Preserve ${storage.pool} (GUID ${storage.guid}) on ${storage.source}${storage.partuuid ? " PARTUUID " + storage.partuuid : ""}.`);
   if (!options.yes) {
     const approved = await confirm({
-      message: "Joining an LXD cluster replaces this node's local LXD database. Continue?",
+      message: "Replace this node's local LXD database, profiles and networks and join the cluster?",
       default: false
     });
     if (!approved) {
@@ -1862,8 +1583,6 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
     }
   }
 
-  const storagePool = options.storagePool || DEFAULT_STORAGE_POOL;
-  const storage = resolveJoinStorageConfig(loadMutableConfig(), storagePool);
   const wireGuardBundle = options.wireguard ? decodeWireGuardJoinBundle(options.wireguard) : undefined;
   const tokenPeerHost = wireGuardBundle?.peer.tunnelIp ?? singleAddressFromJoinToken(options.token);
   const discovered = options.address || wireGuardBundle ? undefined : await discoverClusterNetwork(tokenPeerHost);
@@ -1871,10 +1590,26 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
   if (!address) {
     throw new Error("could not discover this node's cluster address; pass --address explicitly");
   }
+  const preseed = buildJoinPreseed({
+    serverAddress: normalizeClusterEndpoint(address),
+    clusterToken: options.token
+  });
+  const peerCidrs =
+    options.peerCidr === undefined
+      ? wireGuardBundle
+        ? [exactPeerCidrForHost(wireGuardBundle.peer.tunnelIp)].filter((cidr): cidr is string => cidr !== null)
+        : peerCidrsFromJoinToken(options.token)
+      : parsePeerCidrs(options.peerCidr);
+  if (wireGuardBundle && endpointHost(address) !== wireGuardBundle.tunnelIp) {
+    throw new Error("The join address must match the WireGuard tunnel address in the invitation.");
+  }
+  console.log("Registering verified member storage");
+  await prepareJoinStorage(storage, joiner);
+  console.log("Configuring member networking and firewall");
   if (wireGuardBundle) {
     const localMemberName = decodeLxdJoinToken(options.token).serverName || (await discoverMemberName());
     const localPublicKey = await wireGuardPublicKey(wireGuardBundle.privateKey);
-    const config = loadMutableConfig();
+    const config: MutableConfig = {};
     applyWireGuardConfig(config, {
       interfaceName: wireGuardBundle.interface,
       cidr: wireGuardBundle.cidr,
@@ -1894,37 +1629,34 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
       ],
       endpointCidrs: [endpointCidrFromWireGuardEndpoint(wireGuardBundle.peer.endpoint)].filter((cidr): cidr is string => cidr !== null)
     });
-    saveMutableConfig(stringify(config));
     await openWireGuardFirewall(wireGuardEndpointCidrs(config), wireGuardPort(config));
     await configureLocalWireGuard(config, wireGuardBundle.privateKey);
   }
-  const preseed = buildJoinPreseed({
-    serverAddress: normalizeClusterEndpoint(address),
-    clusterToken: options.token,
-    storagePool
-  });
-  const peerCidrs =
-    options.peerCidr === undefined
-      ? wireGuardBundle
-        ? [exactPeerCidrForHost(wireGuardBundle.peer.tunnelIp)].filter((cidr): cidr is string => cidr !== null)
-        : peerCidrsFromJoinToken(options.token)
-      : parsePeerCidrs(options.peerCidr);
   await openClusterFirewall(peerCidrs);
-  await prepareLocalLxdForClusterJoin(storage);
-  await runText([LXD, "init", "--preseed"], PREFIX, { stdin: preseed });
-
-  if (!options.skipExport && !exportClusterStoreToConfigFile(CONFIG_PATH, PREFIX)) {
-    throw new Error("joined cluster, but Terrarium config was not found in the LXD dqlite store");
+  if (!joiner) await prepareLocalLxdForClusterJoin();
+  console.log("Joining the LXD cluster");
+  const result = await runAllowFailure([LXD, "init", "--preseed"], { stdin: preseed, timeoutMs: 600000 });
+  if (result.exitCode !== 0) {
+    // The preseed and some LXD errors include credentials. Share only the category.
+    const reason = classifyJoinError(result.stderr);
+    throw new Error(`LXD join failed during ${reason} (exit ${result.exitCode}). Check membership on the seed before retrying.`);
   }
+  console.log("Reading shared cluster configuration");
+
   if (!options.skipExport) {
+    const shared = loadMutableConfig({ requireClusterStore: true });
     const localPeerCidr = exactPeerCidrForHost(endpointHost(normalizeClusterEndpoint(address)));
-    saveMergedClusterPeerCidrs([...peerCidrs, localPeerCidr].filter((cidr): cidr is string => cidr !== null));
-    if (wireGuardBundle) {
-      await configureLocalWireGuard(loadMutableConfig(), wireGuardBundle.privateKey);
+    const peers = [...peerCidrs, localPeerCidr].filter((cidr): cidr is string => cidr !== null);
+    if (mergeClusterPeerCidrs(shared, peers).length) saveMutableConfig(shared);
+    if (!exportClusterStoreToConfigFile(CONFIG_PATH, PREFIX)) {
+      throw new Error("joined cluster, but Terrarium config was not found in the LXD dqlite store");
     }
+    if (wireGuardBundle) await configureLocalWireGuard(shared, wireGuardBundle.privateKey);
   }
   if (!options.skipReconfigure) {
-    await reconfigureCmd({ applyHardening: false });
+    // The joiner consumes the seed's configuration. Ansible may normalize
+    // timestamps and other YAML values when rendering its local export.
+    await reconfigureCmd({ applyHardening: joiner, readOnlyClusterConfig: true });
   }
 
   console.log(success("Joined the LXD cluster"));
@@ -1948,8 +1680,10 @@ export async function clusterEvacuateCmd(member: string, options: ClusterMemberA
   if (!normalized) {
     throw new Error("cluster evacuate requires a member name");
   }
-  const workloads = (await listInstancesOnMember(normalized)).filter((instance) => instance.type === "virtual-machine");
-  const plan = await buildRemovalMovePlan(normalized, workloads, undefined);
+  const workloads = await listInstancesOnMember(normalized);
+  for (const instance of workloads) assertRetainedDisk(instance);
+  const vms = workloads.filter((instance) => instance.type === "virtual-machine");
+  const plan = await buildRemovalMovePlan(normalized, vms, undefined);
   for (const item of plan) await preflightWorkloadMove(item.workload.name, item.target);
   await confirmClusterMemberAction(normalized, "evacuate", options);
   await runText([LXC, "cluster", "evacuate", normalized], PREFIX, { stdin: "yes\n" });
@@ -1972,13 +1706,12 @@ export async function clusterMoveCmd(workload: string, targetMember: string): Pr
   if (!normalizedWorkload || !normalizedTarget) {
     throw new Error("cluster move requires a workload name and target member");
   }
-  await moveWorkload(await inspectWorkload(normalizedWorkload), normalizedTarget);
+  await moveWorkload(normalizedWorkload, normalizedTarget);
   console.log(success(`Moved ${normalizedWorkload} to ${normalizedTarget}`));
 }
 
-async function moveWorkload(workload: ClusterWorkload, targetMember: string): Promise<void> {
-  await preflightWorkloadMove(workload.name, targetMember);
-  const instance = await readInstance(workload.name);
+async function moveWorkload(name: string, targetMember: string): Promise<void> {
+  const instance = await preflightWorkloadMove(name, targetMember);
   const wasRunning = instance.status.toLowerCase() === "running";
   if (wasRunning) {
     console.log(`Stopping ${instance.name} before moving it to ${targetMember}`);
@@ -2006,8 +1739,11 @@ export async function clusterRemoveCmd(member: string, options: ClusterRemoveOpt
     throw new Error("cluster remove requires a member name");
   }
 
-  const members = await discoverClusterMembers({ onlineOnly: false }).catch(() => []);
+  const members = await discoverClusterMembers({ onlineOnly: false });
   const removedAddress = members.find((item) => item.name === normalized)?.address;
+  if (!removedAddress) throw new Error("Cannot establish the member address for removal. Inspect cluster status.");
+  const survivors = members.filter(item => item.name !== normalized && item.online).map(item => item.address);
+  if (!survivors.length) throw new Error("Cannot remove the last online cluster member.");
 
   if (options.force) {
     if (!options.yes) {
@@ -2019,8 +1755,8 @@ export async function clusterRemoveCmd(member: string, options: ClusterRemoveOpt
         throw new Error("operation cancelled");
       }
     }
-    await runText([LXC, "cluster", "remove", normalized, "--force"], PREFIX);
-    await reconcileAfterMemberRemove(removedAddress, options.skipReconfigure);
+    await runText([LXC, "cluster", "remove", normalized, "--force", "--yes"], PREFIX);
+    await reconcileAfterMemberRemove(removedAddress, survivors, options.skipReconfigure);
     console.log(success(`Force-removed LXD cluster member ${normalized}`));
     return;
   }
@@ -2052,7 +1788,7 @@ export async function clusterRemoveCmd(member: string, options: ClusterRemoveOpt
     }
 
     for (const item of plan) {
-      await moveWorkload(item.workload, item.target);
+      await moveWorkload(item.workload.name, item.target);
     }
 
     const remaining = await listInstanceNamesOnMember(normalized);
@@ -2075,7 +1811,7 @@ export async function clusterRemoveCmd(member: string, options: ClusterRemoveOpt
     if (instance.location === normalized && isInfrastructureInstance(instance) && instance.config["user.terrarium.member"] === normalized) await lxcCommand(["delete", instance.name, "--force"], { timeoutMs: 60_000 });
   }
   await runText([LXC, "cluster", "remove", normalized], PREFIX);
-  await reconcileAfterMemberRemove(removedAddress, options.skipReconfigure);
+  await reconcileAfterMemberRemove(removedAddress, survivors, options.skipReconfigure);
   console.log(success(`Removed LXD cluster member ${normalized}`));
 }
 
@@ -2083,8 +1819,9 @@ export async function clusterOvnConfigureCmd(options: ClusterOvnOptions): Promis
   const network = options.network || DEFAULT_OVN_NETWORK;
   const parent = options.parent || DEFAULT_OVN_PARENT;
   const config = loadMutableConfig();
-  const discoveredMemberAddresses =
-    options.centralAddresses === undefined || options.peerCidr === undefined ? await discoverClusterMemberAddresses() : [];
+  const members =
+    options.centralAddresses === undefined || options.peerCidr === undefined ? await discoverClusterMembers({ onlineOnly: false }) : [];
+  const discoveredMemberAddresses = members.filter(member => member.online).map(member => member.address);
   const existingCentralAddresses = configStringArray(config, "terrarium_ovn_central_addresses");
   const discoveredCentralAddresses = selectOvnCentralAddresses(discoveredMemberAddresses);
   const usedDiscoveredCentralAddresses =
@@ -2096,8 +1833,8 @@ export async function clusterOvnConfigureCmd(options: ClusterOvnOptions): Promis
         : existingCentralAddresses
       : parseCsv(options.centralAddresses);
   const existingPeerCidrs = configStringArray(config, "terrarium_cluster_peer_cidrs");
-  const discoveredPeerCidrs = discoveredMemberAddresses
-    .map((address) => exactPeerCidrForHost(address))
+  const discoveredPeerCidrs = members
+    .map(member => exactPeerCidrForHost(member.address))
     .filter((cidr): cidr is string => cidr !== null);
   const pendingPeerCidrs = pendingClusterInvites(config).map((invite) => invite.peer_cidr);
   const peerCidrs =
@@ -2116,7 +1853,7 @@ export async function clusterOvnConfigureCmd(options: ClusterOvnOptions): Promis
   if (centralAddresses.length > 0) {
     await ensureOvnCaMaterial(config);
   }
-  saveMutableConfig(stringify(config));
+  saveMutableConfig(config);
   await converge(options.skipReconfigure);
 
   console.log(success(`Configured Terrarium OVN network ${network}`));

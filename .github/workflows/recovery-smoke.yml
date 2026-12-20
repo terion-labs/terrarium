@@ -1,0 +1,46 @@
+name: Native backup recovery smoke
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Install backup tools on the disposable runner
+        env:
+          HOST_KIND: ${{ runner.environment }}
+        run: |
+          test "$HOST_KIND" = github-hosted
+          bun install --frozen-lockfile
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zfsutils-linux zstd fdisk parted
+          if ! modinfo zfs >/dev/null 2>&1; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+          fi
+          sudo modprobe zfs
+          if ! snap list lxd >/dev/null 2>&1; then
+            sudo snap install lxd --channel=latest/stable
+          fi
+          sudo /snap/bin/lxd waitready --timeout=120
+          sudo /snap/bin/lxc version
+      - name: Allocate disposable GPT storage and prepare it for an LXD join
+        env:
+          HOST_KIND: ${{ runner.environment }}
+        run: |
+          test "$HOST_KIND" = github-hosted
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TRM_RECOVERY_RUNNER="$HOST_KIND" \
+            "$(command -v bun)" run tests/integration/recovery/partition.ts
+      - name: Export and reconstruct paired ZFS snapshots
+        env:
+          HOST_KIND: ${{ runner.environment }}
+        run: bash tests/integration/recovery/runner.sh

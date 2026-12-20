@@ -9,10 +9,11 @@ on:
         default: false
         type: boolean
       only:
-        description: Optional scenario filter (smoke or full)
+        description: Run all scenarios or a single suite
         required: false
-        default: ""
-        type: string
+        default: all
+        type: choice
+        options: [all, smoke, full, s3]
   workflow_call:
     inputs:
       keep_on_failure:
@@ -27,16 +28,20 @@ on:
         required: false
         type: boolean
         default: false
+      release_tag:
+        type: string
+      previous_tag:
+        type: string
+      revision:
+        type: string
+      manifest:
+        type: string
     secrets:
       HCLOUD_TOKEN:
         required: true
       HCLOUD_LOCATION:
         required: true
       HCLOUD_SERVER_TYPE:
-        required: true
-      HCLOUD_SSH_PRIVATE_KEY:
-        required: true
-      HCLOUD_SSH_PUBLIC_KEY:
         required: true
       ZITADEL_CLOUD_ISSUER:
         required: false
@@ -75,7 +80,37 @@ permissions:
   contents: read
 
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate selected scenarios
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          case "$ONLY" in
+            ""|all|smoke|full|s3) ;;
+            *) echo "Expected smoke, full, s3 or no filter" >&2; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Check conditional S3 publication and readback
+        env:
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+        run: bun tests/integration/provider/catalog-probe.ts
+
   smoke:
+    needs: validate
     name: smoke
     runs-on: ubuntu-24.04
     strategy:
@@ -83,46 +118,47 @@ jobs:
       matrix:
         ubuntu: ["24.04", "26.04"]
     timeout-minutes: 360
-    if: ${{ inputs.only == '' || inputs.only == 'smoke' }}
+    if: ${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'smoke' }}
     concurrency:
-      group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-smoke-${{ matrix.ubuntu }}
-      cancel-in-progress: ${{ inputs.release_preflight == true }}
+      group: terrarium-integration-smoke-${{ matrix.ubuntu }}
+      cancel-in-progress: false
     env:
       HCLOUD_IMAGE: ubuntu-${{ matrix.ubuntu }}
-      HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
-      HCLOUD_LOCATION: ${{ secrets.HCLOUD_LOCATION }}
-      HCLOUD_SERVER_TYPE: ${{ secrets.HCLOUD_SERVER_TYPE }}
-      HCLOUD_SSH_PRIVATE_KEY: ${{ secrets.HCLOUD_SSH_PRIVATE_KEY }}
-      HCLOUD_SSH_PUBLIC_KEY: ${{ secrets.HCLOUD_SSH_PUBLIC_KEY }}
       TERRARIUM_INTEGRATION_IDP_PROVIDER: ${{ inputs.release_preflight && 'logto' || '' }}
-      ZITADEL_CLOUD_ISSUER: ${{ secrets.ZITADEL_CLOUD_ISSUER }}
-      ZITADEL_CLOUD_PAT: ${{ secrets.ZITADEL_CLOUD_PAT }}
-      ZITADEL_CLOUD_ORG_ID: ${{ secrets.ZITADEL_CLOUD_ORG_ID }}
-      LOGTO_TENANT_ENDPOINT: ${{ secrets.LOGTO_TENANT_ENDPOINT }}
-      LOGTO_M2M_CLIENT_ID: ${{ secrets.LOGTO_M2M_CLIENT_ID }}
-      LOGTO_M2M_CLIENT_SECRET: ${{ secrets.LOGTO_M2M_CLIENT_SECRET }}
-      LOGTO_MANAGEMENT_API_RESOURCE: ${{ secrets.LOGTO_MANAGEMENT_API_RESOURCE }}
-      S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-      S3_BUCKET: ${{ secrets.S3_BUCKET }}
-      S3_REGION: ${{ secrets.S3_REGION }}
-      S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
-      S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
-      CIFS_ADDRESS: ${{ secrets.CIFS_ADDRESS }}
-      CIFS_USERNAME: ${{ secrets.CIFS_USERNAME }}
-      CIFS_PASSWORD: ${{ secrets.CIFS_PASSWORD }}
-      CIFS_HOST_PATH_BASE: ${{ secrets.CIFS_HOST_PATH_BASE }}
       TERRARIUM_INTEGRATION_IP_DNS_DOMAIN: ${{ vars.TERRARIUM_INTEGRATION_IP_DNS_DOMAIN || 'nip.io' }}
       TERRARIUM_INTEGRATION_SLUG: gha-${{ github.run_id }}-${{ github.run_attempt }}-smoke-${{ matrix.ubuntu }}
       TERRARIUM_INTEGRATION_OUTPUT_DIR: ${{ github.workspace }}/tests/integration/output/smoke-${{ matrix.ubuntu }}
       KEEP_ON_FAILURE: ${{ inputs.keep_on_failure && 'true' || 'false' }}
       RELEASE_PREFLIGHT: ${{ inputs.release_preflight && 'true' || 'false' }}
+      TERRARIUM_VERSION: ${{ inputs.release_tag }}
+      TERRARIUM_PREVIOUS_VERSION: ${{ inputs.previous_tag }}
+      TERRARIUM_REVISION: ${{ inputs.revision }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.release_preflight
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Verify release manifest before provisioning
+        if: inputs.release_preflight
+        working-directory: ${{ runner.temp }}/candidate
+        env:
+          MANIFEST: ${{ inputs.manifest }}
+        run: |
+          printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "TERRARIUM_RELEASE_DIR=$PWD" >> "$GITHUB_ENV"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
       - name: Install integration dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssh-client tar
+          sudo apt-get install -y openssh-client zip unzip
           bun install --frozen-lockfile
           bunx playwright install --with-deps chromium
       - name: Generate integration SSH key
@@ -134,6 +170,26 @@ jobs:
             echo "HCLOUD_SSH_PUBLIC_KEY_FILE=${RUNNER_TEMP}/terrarium-integration-id_ed25519.pub"
           } >> "${GITHUB_ENV}"
       - name: Run smoke suite
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          HCLOUD_LOCATION: ${{ secrets.HCLOUD_LOCATION }}
+          HCLOUD_SERVER_TYPE: ${{ secrets.HCLOUD_SERVER_TYPE }}
+          ZITADEL_CLOUD_ISSUER: ${{ secrets.ZITADEL_CLOUD_ISSUER }}
+          ZITADEL_CLOUD_PAT: ${{ secrets.ZITADEL_CLOUD_PAT }}
+          ZITADEL_CLOUD_ORG_ID: ${{ secrets.ZITADEL_CLOUD_ORG_ID }}
+          LOGTO_TENANT_ENDPOINT: ${{ secrets.LOGTO_TENANT_ENDPOINT }}
+          LOGTO_M2M_CLIENT_ID: ${{ secrets.LOGTO_M2M_CLIENT_ID }}
+          LOGTO_M2M_CLIENT_SECRET: ${{ secrets.LOGTO_M2M_CLIENT_SECRET }}
+          LOGTO_MANAGEMENT_API_RESOURCE: ${{ secrets.LOGTO_MANAGEMENT_API_RESOURCE }}
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+          CIFS_ADDRESS: ${{ secrets.CIFS_ADDRESS }}
+          CIFS_USERNAME: ${{ secrets.CIFS_USERNAME }}
+          CIFS_PASSWORD: ${{ secrets.CIFS_PASSWORD }}
+          CIFS_HOST_PATH_BASE: ${{ secrets.CIFS_HOST_PATH_BASE }}
         run: |
           if [ "${RELEASE_PREFLIGHT}" = "true" ]; then
             bun run tests/integration/index.ts --suite smoke --release-preflight
@@ -142,13 +198,15 @@ jobs:
           fi
       - name: Upload smoke integration output
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-smoke-output-${{ matrix.ubuntu }}
-          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}
+          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json
+          retention-days: 3
           if-no-files-found: warn
 
   post_smoke:
+    needs: validate
     name: post-smoke
     runs-on: ubuntu-24.04
     strategy:
@@ -158,46 +216,47 @@ jobs:
       matrix:
         ubuntu: ["24.04", "26.04"]
     timeout-minutes: 360
-    if: ${{ inputs.only == '' || inputs.only == 'full' }}
+    if: ${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'full' }}
     concurrency:
-      group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-post-smoke-${{ matrix.ubuntu }}
-      cancel-in-progress: ${{ inputs.release_preflight == true }}
+      group: terrarium-integration-post-smoke
+      cancel-in-progress: false
     env:
       HCLOUD_IMAGE: ubuntu-${{ matrix.ubuntu }}
-      HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
-      HCLOUD_LOCATION: ${{ secrets.HCLOUD_LOCATION }}
-      HCLOUD_SERVER_TYPE: ${{ secrets.HCLOUD_SERVER_TYPE }}
-      HCLOUD_SSH_PRIVATE_KEY: ${{ secrets.HCLOUD_SSH_PRIVATE_KEY }}
-      HCLOUD_SSH_PUBLIC_KEY: ${{ secrets.HCLOUD_SSH_PUBLIC_KEY }}
       TERRARIUM_INTEGRATION_IDP_PROVIDER: ${{ inputs.release_preflight && 'logto' || '' }}
-      ZITADEL_CLOUD_ISSUER: ${{ secrets.ZITADEL_CLOUD_ISSUER }}
-      ZITADEL_CLOUD_PAT: ${{ secrets.ZITADEL_CLOUD_PAT }}
-      ZITADEL_CLOUD_ORG_ID: ${{ secrets.ZITADEL_CLOUD_ORG_ID }}
-      LOGTO_TENANT_ENDPOINT: ${{ secrets.LOGTO_TENANT_ENDPOINT }}
-      LOGTO_M2M_CLIENT_ID: ${{ secrets.LOGTO_M2M_CLIENT_ID }}
-      LOGTO_M2M_CLIENT_SECRET: ${{ secrets.LOGTO_M2M_CLIENT_SECRET }}
-      LOGTO_MANAGEMENT_API_RESOURCE: ${{ secrets.LOGTO_MANAGEMENT_API_RESOURCE }}
-      S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-      S3_BUCKET: ${{ secrets.S3_BUCKET }}
-      S3_REGION: ${{ secrets.S3_REGION }}
-      S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
-      S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
-      CIFS_ADDRESS: ${{ secrets.CIFS_ADDRESS }}
-      CIFS_USERNAME: ${{ secrets.CIFS_USERNAME }}
-      CIFS_PASSWORD: ${{ secrets.CIFS_PASSWORD }}
-      CIFS_HOST_PATH_BASE: ${{ secrets.CIFS_HOST_PATH_BASE }}
       TERRARIUM_INTEGRATION_IP_DNS_DOMAIN: ${{ vars.TERRARIUM_INTEGRATION_IP_DNS_DOMAIN || 'nip.io' }}
       TERRARIUM_INTEGRATION_SLUG: gha-${{ github.run_id }}-${{ github.run_attempt }}-post-smoke-${{ matrix.ubuntu }}
       TERRARIUM_INTEGRATION_OUTPUT_DIR: ${{ github.workspace }}/tests/integration/output/post-smoke-${{ matrix.ubuntu }}
       KEEP_ON_FAILURE: ${{ inputs.keep_on_failure && 'true' || 'false' }}
       RELEASE_PREFLIGHT: ${{ inputs.release_preflight && 'true' || 'false' }}
+      TERRARIUM_VERSION: ${{ inputs.release_tag }}
+      TERRARIUM_PREVIOUS_VERSION: ${{ inputs.previous_tag }}
+      TERRARIUM_REVISION: ${{ inputs.revision }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.release_preflight
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Verify release manifest before provisioning
+        if: inputs.release_preflight
+        working-directory: ${{ runner.temp }}/candidate
+        env:
+          MANIFEST: ${{ inputs.manifest }}
+        run: |
+          printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "TERRARIUM_RELEASE_DIR=$PWD" >> "$GITHUB_ENV"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
       - name: Install integration dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssh-client tar
+          sudo apt-get install -y openssh-client zip unzip
           bun install --frozen-lockfile
           bunx playwright install --with-deps chromium
       - name: Generate integration SSH key
@@ -209,6 +268,26 @@ jobs:
             echo "HCLOUD_SSH_PUBLIC_KEY_FILE=${RUNNER_TEMP}/terrarium-integration-id_ed25519.pub"
           } >> "${GITHUB_ENV}"
       - name: Run post-smoke suite
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+          HCLOUD_LOCATION: ${{ secrets.HCLOUD_LOCATION }}
+          HCLOUD_SERVER_TYPE: ${{ secrets.HCLOUD_SERVER_TYPE }}
+          ZITADEL_CLOUD_ISSUER: ${{ secrets.ZITADEL_CLOUD_ISSUER }}
+          ZITADEL_CLOUD_PAT: ${{ secrets.ZITADEL_CLOUD_PAT }}
+          ZITADEL_CLOUD_ORG_ID: ${{ secrets.ZITADEL_CLOUD_ORG_ID }}
+          LOGTO_TENANT_ENDPOINT: ${{ secrets.LOGTO_TENANT_ENDPOINT }}
+          LOGTO_M2M_CLIENT_ID: ${{ secrets.LOGTO_M2M_CLIENT_ID }}
+          LOGTO_M2M_CLIENT_SECRET: ${{ secrets.LOGTO_M2M_CLIENT_SECRET }}
+          LOGTO_MANAGEMENT_API_RESOURCE: ${{ secrets.LOGTO_MANAGEMENT_API_RESOURCE }}
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+          CIFS_ADDRESS: ${{ secrets.CIFS_ADDRESS }}
+          CIFS_USERNAME: ${{ secrets.CIFS_USERNAME }}
+          CIFS_PASSWORD: ${{ secrets.CIFS_PASSWORD }}
+          CIFS_HOST_PATH_BASE: ${{ secrets.CIFS_HOST_PATH_BASE }}
         run: |
           if [ "${RELEASE_PREFLIGHT}" = "true" ]; then
             bun run tests/integration/index.ts --suite full --release-preflight --only full
@@ -217,8 +296,9 @@ jobs:
           fi
       - name: Upload post-smoke integration output
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: integration-post-smoke-output-${{ matrix.ubuntu }}
-          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}
+          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json
+          retention-days: 3
           if-no-files-found: warn

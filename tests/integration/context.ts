@@ -1,9 +1,11 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./lib/process";
 import { IntegrationLogger } from "./lib/logger";
 import { loadIntegrationConfig } from "./config";
-import { TERRARIUM_ANSIBLE_PIP_PACKAGES } from "../../scripts/ctl/ansible-runtime";
+import { attestationFile, buildBundle, bundleName, releaseMetadata, type Release } from "../../scripts/release";
+import { failureLocation, IntegrationInputError } from "./lifecycle";
 import type {
   DomainBundle,
   ExternalOidcFixture,
@@ -49,16 +51,6 @@ function describeCleanupStep(step: CleanupStep): string {
   return `External OIDC ${step.idpProvider} project ${step.projectId}`;
 }
 
-function ansibleWheelhousePlatform(binaryTarget: string): string {
-  if (binaryTarget === "x64") {
-    return "manylinux2014_x86_64";
-  }
-  if (binaryTarget === "arm64") {
-    return "manylinux2014_aarch64";
-  }
-  throw new Error(`unsupported integration binary target for Ansible wheelhouse: ${binaryTarget}`);
-}
-
 /** Global per-run context shared by all integration scenarios. */
 export class IntegrationContext {
   readonly config: IntegrationConfig;
@@ -72,24 +64,43 @@ export class IntegrationContext {
   readonly cifs: CifsProvider;
   readonly results: ScenarioResult[] = [];
   readonly localArtifactsDir: string;
-  readonly linuxBundleDir: string;
-  readonly linuxBinaryPath: string;
-  readonly sourceArchivePath: string;
+  readonly bundleDir: string;
+  readonly bundle: string;
+  readonly candidate?: Release & { previous: string };
   readonly resources: CleanupManifestStore;
   private readonly cleanupTasks: CleanupTask[] = [];
   private readonly sshKeyIdByName = new Map<string, number>();
   private cleanupPromise?: Promise<void>;
+  private cleanupS3 = false;
+
+  trackS3Writes() {
+    if (this.cleanupS3 || process.env.GITHUB_ACTIONS !== "true") return;
+    this.cleanupS3 = true;
+    this.registerCleanup(() => this.s3.clearWorkflowPrefix(this.config.slug));
+  }
   private resourceGuard?: IntegrationResourceGuard;
 
   constructor(options: IntegrationCliOptions) {
     this.config = loadIntegrationConfig(options);
     this.localArtifactsDir = join(this.config.outputDir, "artifacts");
-    this.linuxBundleDir = join(this.config.outputDir, "bundle");
-    this.linuxBinaryPath = join(this.linuxBundleDir, "dist", "terrariumctl");
-    this.sourceArchivePath = join(this.linuxBundleDir, "terrarium-src.tar.gz");
+    this.bundleDir = join(this.config.outputDir, "bundle");
+    const target = this.config.hcloudBinaryTarget;
+    if (target !== "arm64" && target !== "x64") throw new IntegrationInputError("Unsupported HCLOUD_BINARY_TARGET");
+    this.bundle = bundleName(target);
+    if (this.config.releasePreflight && !options.cleanupOnly) {
+      const dir = process.env.TERRARIUM_RELEASE_DIR;
+      if (!dir || [this.bundle, "install.sh", "SHA256SUMS", attestationFile].some(file => !existsSync(join(dir, file)))) {
+        throw new IntegrationInputError("Release preflight requires the signed release assets in TERRARIUM_RELEASE_DIR.");
+      }
+      this.bundleDir = dir;
+      const revision = process.env.TERRARIUM_REVISION ?? "";
+      const metadata = releaseMetadata(process.env.TERRARIUM_VERSION ?? "", revision);
+      const previous = releaseMetadata(process.env.TERRARIUM_PREVIOUS_VERSION ?? "", revision).tag;
+      if (previous === metadata.tag) throw new IntegrationInputError("The upgrade must start from a different version.");
+      this.candidate = { ...metadata, previous };
+    }
     this.resources = new CleanupManifestStore(join(this.config.outputDir, "resources.json"), this.config.slug);
     mkdirSync(this.localArtifactsDir, { recursive: true });
-    mkdirSync(join(this.linuxBundleDir, "dist"), { recursive: true });
 
     this.logger = new IntegrationLogger(join(this.config.outputDir, "integration.log"));
     this.hetzner = new HetznerCloudProvider(this.config, this.logger.child("hetzner"));
@@ -102,78 +113,13 @@ export class IntegrationContext {
   }
 
   async buildLinuxBundle(): Promise<void> {
-    this.logger.info("building linux terrariumctl bundle for remote installation");
-    await run(
-      [
-        "bun",
-        "build",
-        "--compile",
-        `--target=bun-linux-${this.config.hcloudBinaryTarget}`,
-        "scripts/terrariumctl.ts",
-        "--outfile",
-        this.linuxBinaryPath
-      ],
-      { cwd: this.config.repoRoot }
-    );
-
-    const wheelhousePath = join(this.linuxBundleDir, "ansible-wheelhouse");
-    rmSync(wheelhousePath, { recursive: true, force: true });
-    mkdirSync(wheelhousePath, { recursive: true });
-    for (const pythonVersion of ["312", "314"]) {
-      await run(
-        [
-          "python3",
-          "-m",
-          "pip",
-          "download",
-          "--dest",
-          wheelhousePath,
-          "--only-binary=:all:",
-          "--implementation",
-          "cp",
-          "--python-version",
-          pythonVersion,
-          "--abi",
-          `cp${pythonVersion}`,
-          "--platform",
-          ansibleWheelhousePlatform(this.config.hcloudBinaryTarget),
-          ...TERRARIUM_ANSIBLE_PIP_PACKAGES
-        ],
-        { cwd: this.config.repoRoot }
-      );
+    if (this.candidate) {
+      this.logger.info("using the signed release candidate");
+      return;
     }
-
-    const sourceTarPath = join(this.linuxBundleDir, "terrarium-src.tar");
-    rmSync(sourceTarPath, { force: true });
-    rmSync(this.sourceArchivePath, { force: true });
-    await run(
-      [
-        "tar",
-        "-cf",
-        sourceTarPath,
-        "--exclude=.git",
-        "--exclude=node_modules",
-        "--exclude=dist",
-        "--exclude=ansible-wheelhouse",
-        "--exclude=tests/integration/output",
-        "-C",
-        this.config.repoRoot,
-        "."
-      ],
-      { cwd: this.config.repoRoot }
-    );
-    await run(
-      [
-        "tar",
-        "-rf",
-        sourceTarPath,
-        "-C",
-        this.linuxBundleDir,
-        "ansible-wheelhouse"
-      ],
-      { cwd: this.config.repoRoot }
-    );
-    await run(["gzip", "-f", sourceTarPath], { cwd: this.config.repoRoot });
+    this.logger.info("building Linux bundle for remote installation");
+    await run(["bun", "scripts/build.ts", "--metadata-only"], { cwd: this.config.repoRoot });
+    buildBundle(this.bundleDir, this.config.hcloudBinaryTarget);
   }
 
   domainBundle(prefix: string, ip: string): DomainBundle {
@@ -228,6 +174,10 @@ export class IntegrationContext {
     return volume;
   }
 
+  fixtureRolePrefix(slug: string): string {
+    return this.config.idpProvider === "logto" ? "trm-" + createHash("sha256").update(slug).digest("hex").slice(0, 16) + "-" : "";
+  }
+
   async provisionExternalOidcFixture(
     slug: string,
     domains: DomainBundle,
@@ -235,7 +185,8 @@ export class IntegrationContext {
     routeCallbackUris: string[] = [],
     extraDomains: DomainBundle[] = []
   ): Promise<ExternalOidcFixture> {
-    return await this.externalOidcProvider.provisionFixture(slug, domains, adminGroup, routeCallbackUris, { extraDomains }, (progress) => {
+    const rolePrefix = this.fixtureRolePrefix(slug);
+    return await this.externalOidcProvider.provisionFixture(slug, domains, rolePrefix + adminGroup, routeCallbackUris, { extraDomains, rolePrefix }, (progress) => {
       this.recordExternalOidcFixtureProgress(this.externalOidcProvider.provider, progress);
     });
   }
@@ -268,6 +219,10 @@ export class IntegrationContext {
         appId: progress.appId,
         appName: progress.appName
       });
+      return;
+    }
+    if (progress.type === "role") {
+      this.resources.recordExternalOidcFixtureRole(idpProvider, progress.fixtureSlug, progress.roleId, progress.roleName);
       return;
     }
     this.resources.recordExternalOidcFixtureUser({
@@ -307,6 +262,7 @@ export class IntegrationContext {
         });
         return;
       }
+      if (progress.type === "role") throw new Error("ZITADEL roles belong to the fixture project");
       this.resources.recordZitadelFixtureUser({
         slug: progress.fixtureSlug,
         kind: progress.kind,
@@ -391,26 +347,29 @@ export class IntegrationContext {
       try {
         await this.runCleanupStep(step);
         this.removeCleanupStep(step);
-      } catch (error) {
-        failures.push(`${describeCleanupStep(step)}: ${error instanceof Error ? error.message : String(error)}`);
+      } catch {
+        failures.push(describeCleanupStep(step));
       }
     }
 
     for (const task of this.cleanupTasks) {
       try {
         await task();
-      } catch (error) {
-        failures.push(String(error));
+      } catch {
+        failures.push("custom cleanup task");
       }
     }
     if (failures.length > 0) {
-      this.logger.warn(`cleanup completed with ${failures.length} failures:\n${failures.join("\n")}`);
+      const message = `cleanup failed for ${failures.length} resources or tasks:\n${failures.join("\n")}`;
+      this.logger.error(message);
+      throw new Error(message);
     }
   }
 
   private async runCleanupStep(step: CleanupStep): Promise<void> {
     if (step.provider === "hetzner" && step.resourceType === "server") {
       await this.hetzner.deleteServer(step.resource.id);
+      await this.hetzner.waitForServerDeleted(step.resource.id);
       return;
     }
     if (step.provider === "hetzner" && step.resourceType === "volume") {
@@ -484,11 +443,6 @@ export class IntegrationContext {
   }
 
   async withScenario(name: string, runScenario: () => Promise<void>): Promise<void> {
-    if (this.config.only.size > 0 && !this.config.only.has(name)) {
-      this.logger.info(`skip scenario ${name} because it is not in --only`);
-      return;
-    }
-
     const result: ScenarioResult = {
       name,
       startedAt: new Date().toISOString(),
@@ -497,13 +451,12 @@ export class IntegrationContext {
       notes: []
     };
     this.results.push(result);
+    this.logger.info(`scenario ${name} started`);
     try {
       await runScenario();
       result.success = true;
     } catch (error) {
-      const rendered = error instanceof Error ? error.stack || error.message : String(error);
-      result.notes.push(rendered);
-      this.logger.error(`scenario ${name} failed:\n${rendered}`);
+      this.logger.error(`scenario ${name} failed at ${failureLocation(error)}`);
       throw error;
     } finally {
       result.finishedAt = new Date().toISOString();

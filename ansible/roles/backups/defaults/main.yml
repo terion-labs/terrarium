@@ -1,7 +1,7 @@
 terrarium_sanoid_recursion_root: "{{ terrarium_backup_zfs_root }}/containers"
-terrarium_awscli_version: "2.34.41"
+terrarium_awscli_version: "2.44.5"
 terrarium_awscli_download_dir: /var/lib/terrarium/downloads/awscli
 terrarium_awscli_stage_dir: /var/lib/terrarium/staging/awscli
 terrarium_awscli_sha256:
-  x86_64: 634b14ec79f0437d5f82562365532bb79f106478fa472fc199aa24fde10023d4
-  aarch64: b531b7def2b11646bd494f0e79dd1867d7c6b22c1ed0b59ff56f16dee6ca118b
+  x86_64: 3a82acac31f98f4d89e09ac9d2ced10ec21a1092608d433f5b4949bac2688aa5
+  aarch64: 6b06897de683ac09777eb96f8b1a5834fbf16a814f9a81dee23ba9960f43702b

@@ -37,7 +37,17 @@ terrariumctl cluster init --wireguard-endpoint 203.0.113.11:51820
 
 ## 2. Inviting Additional Nodes
 
-On your existing cluster member, generate an invite for the new server:
+Prepare a fresh Ubuntu server first. Run the bootstrap as root on that new server.
+
+```bash
+curl -fsSL https://github.com/terion-labs/terrarium/releases/latest/download/install.sh | bash -s -- \
+  --joiner --non-interactive --generate-root-pwd --storage-mode file --storage-size 64G
+trm storage verify
+```
+
+This prepares LXD and an empty pool without a standalone identity provider, workloads or snapshots. The member imports the cluster's identity and backup configuration after joining. Keep the generated root password on this member. For dedicated storage, see [reviewing an allocation](../getting-started/installation.md#reviewing-an-allocation).
+
+On an existing cluster member, generate an invite for the new server.
 
 ```bash
 terrariumctl cluster invite node2
@@ -51,11 +61,13 @@ The command will print a copy-paste join command for you:
 terrariumctl cluster join --token '<token-from-existing-member>' --wireguard '<join-bundle>'
 ```
 
-Log into your **new, fresh Ubuntu server**. Install Terrarium, and then paste that join command. 
+Paste the command on the prepared new server. Keep the token and WireGuard bundle private. The issuing member checks expired invitations every minute and after a restart. It keeps peers that appear in LXD, including offline members. To check outstanding expired invitations manually, run `trm cluster invite-cleanup` on the issuer.
 
 The new server will automatically connect to the WireGuard mesh, download the shared configuration, and become an active cluster member.
 
-*(Note: Joining a cluster wipes the new node's local LXD database, so make sure the new node is fresh.)*
+Join replaces the local LXD database, managed profiles and networks. It preserves the verified ZFS pool. Check the displayed GUID and device before confirming. The preflight checks all projects and refuses instances, volumes, unexpected datasets and snapshots. If it fails, migrate the data or prepare an empty member. Terrarium never deletes workloads to make a join possible.
+
+Once LXD accepts the member, Terrarium applies the shared configuration and verifies its revision before recording it locally. If this step fails, check `trm cluster status` on the seed and the new member before issuing another invitation. If both show the member online, review the shared configuration and use `trm reconfigure` on the member to finish applying it.
 
 ## Traefik and Published Routes
 
@@ -76,9 +88,9 @@ If one node goes down, some clients might experience a brief connection issue un
 
 ## OVN Networking (Advanced)
 
-Terrarium creates a virtual workload network called `terrarium-ovn`. Your containers attach to this network, allowing them to talk to each other across different physical servers. 
+Terrarium connects containers across physical servers through the `terrarium-ovn` network. When a member joins over WireGuard, Terrarium reduces the shared bridge MTU if needed to leave room for Geneve encapsulation. It preserves smaller values. If an existing guest can send small packets but stalls on larger transfers, check its interface MTU against `lxc network get terrarium-ovn bridge.mtu`. Renew its DHCP lease or restart it during a maintenance window if the guest still uses the old value.
 
-If you ever add or remove servers and need to manually refresh the internal network configuration, run:
+After adding or removing servers, use this command to refresh the internal network configuration manually.
 
 ```bash
 terrariumctl cluster ovn configure

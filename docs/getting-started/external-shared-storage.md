@@ -51,6 +51,12 @@ Terrarium will safely ask for your password, establish an encrypted connection, 
 
 *(Want to check that it worked? Head over to your Cockpit dashboard at `manage.<your-domain>`, open the terminal, and type `ls /srv/shared/storage-box` to see your files.)*
 
+### Updating or removing a share
+
+Run `trm mount list` to check the configured address and host path. Use the exact absolute host directory for each mount. Two shares mounted at `/srv/team-a` and `/srv/team_a` have separate credentials. Repeating `mount add` for the same path updates the existing entry. Terrarium migrates older markers and credentials on the next update or ownership remap. Check older installations for missing entries if the paths previously collided.
+
+Detach any guest disks that use the share before replacing or removing it. For removal, run `trm mount remove /srv/shared/storage-box` and confirm the displayed share. Terrarium serializes mount changes and checks for other edits to `/etc/fstab`. If mounting or guest attachment fails, it attempts to restore the previous credentials, entry and mounted state. If rollback fails, inspect `findmnt /srv/shared/storage-box`, `/etc/fstab` and the guest's LXD devices before retrying.
+
 ## 3. Give Containers Access
 
 Now that the host is connected to the cloud drive, you can hand specific folders over to your containers.
@@ -61,7 +67,7 @@ Let's attach the `/knowledge-base` folder to an AI agent called `openclaw`:
 
 **The CLI Way:**
 ```bash
-lxc config device add openclaw my-kb disk source=/srv/shared/storage-box/knowledge-base path=/mnt/knowledge-base
+trm mount attach /srv/shared/storage-box/knowledge-base openclaw /mnt/knowledge-base --device my-kb
 ```
 
 **The Visual Way:**

@@ -1,3 +1,4 @@
+import aws from "../../ansible/roles/backups/defaults/main.yml" with { type: "yaml" };
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,13 +31,10 @@ export type OidcVerificationResult = {
   issuer: string;
 };
 
-const AWS_CLI_VERSION = "2.34.41";
-const AWS_CLI_DOWNLOAD_DIR = "/var/lib/terrarium/downloads/awscli";
-const AWS_CLI_STAGE_DIR = "/var/lib/terrarium/staging/awscli";
-const AWS_CLI_SHA256: Record<string, string> = {
-  x86_64: "634b14ec79f0437d5f82562365532bb79f106478fa472fc199aa24fde10023d4",
-  aarch64: "b531b7def2b11646bd494f0e79dd1867d7c6b22c1ed0b59ff56f16dee6ca118b"
-};
+const AWS_CLI_VERSION = aws.terrarium_awscli_version;
+const AWS_CLI_DOWNLOAD_DIR = aws.terrarium_awscli_download_dir;
+const AWS_CLI_STAGE_DIR = aws.terrarium_awscli_stage_dir;
+const AWS_CLI_SHA256: Record<string, string> = aws.terrarium_awscli_sha256;
 const S3_VERIFICATION_ATTEMPTS = 3;
 const S3_VERIFICATION_RETRY_MS = 3000;
 
@@ -52,7 +50,7 @@ async function runAwsInstallerStep(cmd: string[], message: string): Promise<void
   }
 }
 
-function validateAwsCliZipPath(member: string): void {
+export function validateAwsCliZipPath(member: string): void {
   if (!member) {
     return;
   }
@@ -366,15 +364,18 @@ async function verifyConfidentialClientProbe(
 
   const errorCode = String(parsed.error || "").trim();
   const errorDescription = String(parsed.error_description || "").trim();
-  if (errorCode === "invalid_client" || tokenResponse.status === 401 || tokenResponse.status === 403) {
-    throw new Error(errorDescription || errorCode || `OIDC token probe failed with HTTP ${tokenResponse.status}`);
+  const failure = `OIDC token probe failed with HTTP ${tokenResponse.status}`;
+  if (errorCode === "invalid_client") throw new Error(failure + " (invalid_client)");
+  if (tokenResponse.status === 401 || tokenResponse.status === 403) {
+    throw new Error(failure);
   }
 
   if (errorCode === "invalid_grant" || [errorCode, errorDescription].some((value) => value.includes("Errors.User.Code.Invalid"))) {
     return;
   }
 
-  throw new Error(errorDescription || errorCode || `OIDC token probe failed with HTTP ${tokenResponse.status}`);
+  const known = ["unsupported_grant_type", "invalid_request", "unauthorized_client", "invalid_scope"];
+  throw new Error(known.includes(errorCode) ? failure + " (" + errorCode + ")" : failure);
 }
 
 /**

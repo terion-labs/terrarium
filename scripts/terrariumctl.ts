@@ -1,3 +1,4 @@
+import { restoreStreamModes } from "./lib/stdio";
 import { cac, type Command } from "cac";
 import chalk from "chalk";
 import { registerInstallCommand } from "./terrarium-install";
@@ -42,6 +43,11 @@ import { execCmd } from "./ctl/exec";
 import { imageCreateCmd, imageDeleteCmd, imageLaunchCmd, imageListCmd } from "./ctl/image";
 import { idpBackupCmd, idpLogsCmd, idpRestoreCmd, idpStatusCmd } from "./ctl/idp";
 import { launchCmd, launchOptionsFromCli } from "./ctl/launch";
+import { diagnosticsCmd } from "./ctl/health";
+import { approvedPlan, proxyReview, renderPlan, reviewPlan } from "./ctl/plan";
+import { assertApproval } from "./lib/approval";
+import { previewCmd } from "./ctl/preview";
+import { expireWorkloads, renewWorkload, forkWorkload } from "./ctl/workload";
 import { statusCmd } from "./ctl/status";
 import { reconfigureCmd } from "./ctl/system";
 import { updateCmd } from "./ctl/update";
@@ -64,50 +70,107 @@ async function confirmDestructive(message: string): Promise<void> {
 /** Shared callback bundle used by all `set ...` commands after config changes. */
 const reconcileActions = {
   reconfigure: () => reconfigureCmd({ applyHardening: false }),
+  backupsOnly: (expectedRevision?: string) => reconfigureCmd({ applyHardening: false, backupsOnly: true, expectedRevision }),
   syncProxy: syncProxyConfig,
   syncIdp: syncIdpConfig
 };
 
 /** Main CLI definition for the compiled Terrarium binary. */
-const cli = cac("terrariumctl");
+export const cli = cac("terrariumctl");
 // CAC's string transform runs after numeric coercion; cliOption recovers exact argv values instead.
 const STRING_OPTION = {};
 cli.version(TERRARIUM_VERSION);
 
 registerInstallCommand(cli);
 
-cli.command("status", "Show Terrarium service and endpoint status").action(async () => {
-  await statusCmd();
-});
+cli.command("plan <operation>", "Review install, join, update, reconfigure, proxy or restore without applying changes")
+  .option("--json", "Print the versioned plan and approval ID")
+  .option("--storage-mode <mode>", "Install using file, disk or partition")
+  .option("--storage-source <source>", "Install device or auto")
+  .option("--storage-size <size>", "New partition or file size")
+  .option("--joiner", "Prepare an empty member on install")
+  .option("--token <token>", "Cluster join token")
+  .option("--wireguard <bundle>", "Cluster join bundle")
+  .option("--storage-pool <pool>", "Local storage pool for cluster join")
+  .option("--address <ip>", "Address for cluster join")
+  .option("--peer-cidr <cidr>", "Cluster peer addresses")
+  .option("--skip-export", "Skip config export after a join")
+  .option("--ref <version>", "Exact release version for an update")
+  .option("--skip-reconfigure", "Skip reconciliation after update or join")
+  .option("--skip-hardening", "Skip SSH and host hardening during reconfigure")
+  .option("--source <source>", "Restore from local or s3")
+  .option("--instance <name>", "Guest to recover")
+  .option("--as-new <name>", "Recover to a new guest")
+  .option("--at <point>", "Exact recovery point or timestamp")
+  .action(async (operation, options) => {
+    const plan = await reviewPlan(operation, options);
+    console.log(options.json ? JSON.stringify(plan) : renderPlan(plan));
+  });
+
+cli.command("status", "Show Terrarium service and endpoint status")
+  .option("--json", "Print versioned JSON")
+  .action(async options => statusCmd({ json: options.json }));
+cli.command("doctor", "Check storage, services, configuration, backups and endpoints")
+  .option("--json", "Print versioned JSON")
+  .action(async options => diagnosticsCmd("doctor", options.json));
+cli.command("inspect <name>", "Show local workload placement, resources, routing and backups")
+  .option("--json", "Print compact JSON")
+  .action(async (name, options) => diagnosticsCmd("inspect", options.json, name));
 
 cli
-  .command("backup <action>", "Backup operations: list, export, replicate, restore")
-  .option("--source <source>", "Restore source: local or s3")
+  .command("backup <action>", "Backup operations: list, coverage, snapshot, export, replicate, verify, restore, retained, retire")
+  .option("--source <source>", "Restore source: local, s3 or s3-legacy")
   .option("--instance <name>", "Instance name")
-  .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
+  .option("--at <snapshotOrTimestamp>", "Exact snapshot, backup ID or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
-  .usage("backup list | backup export | backup replicate | backup restore [--source local|s3] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
+  .option("--expect-plan <id>", "Require the reviewed restore point and target")
+  .option("--level <level>", "Verification level: catalog, stream, boot, application")
+  .option("--check <path>", "Executable inside an isolated application drill guest")
+  .option("--max-age <hours>", "Reject verification points older than this many hours")
+  .option("--before <path>", "Guest executable before a manual snapshot")
+  .option("--after <path>", "Guest cleanup executable paired with --before")
+  .usage("backup list | backup coverage | backup snapshot --instance NAME [--before PATH --after PATH] | backup verify --instance NAME [--source local|s3] [--level LEVEL] | backup export | backup replicate | backup retained | backup retire --instance NAME --at DATASET | backup restore [--source local|s3|s3-legacy] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
   .action(async (action, options) => {
+    if (options.expectPlan !== undefined && action !== "restore") throw new Error("--expect-plan requires backup restore");
+    const plan = await approvedPlan("restore", options);
     await backupActionCmd(action, {
-      source: options.source as string | undefined,
-      instance: options.instance as string | undefined,
-      at: options.at as string | undefined,
-      asNew: options.asNew as string | undefined
+      source: cliOption(options, "source"),
+      before: cliOption(options,"before"),
+      after: cliOption(options,"after"),
+      level: cliOption(options,"level"),
+      check: cliOption(options,"check"),
+      maxAge: cliOption(options,"maxAge",["max-age"]),
+      instance: cliOption(options, "instance"),
+      recoveryId: plan?.recoveryId,
+      at: plan?.point ?? cliOption(options, "at"),
+      asNew: cliOption(options, "asNew", ["as-new"])
     });
   });
 
-cli.command("reconfigure", "Re-run the Ansible reconciliation with the installed binary").action(async () => {
-  await reconfigureCmd();
-});
+cli.command("reconfigure", "Re-run the Ansible reconciliation with the installed binary")
+  .option("--expect-plan <id>", "Require the reviewed configuration and storage identity")
+  .option("--skip-hardening", "Keep the current SSH and host hardening settings")
+  .action(async (options) => {
+    const plan = await approvedPlan("reconfigure", options);
+    await reconfigureCmd({
+      applyHardening: !options.skipHardening,
+      expectedRevision: plan?.revision ?? process.env.TERRARIUM_UPDATE_REVISION,
+      expectedStorage: plan?.storage
+    });
+  });
 
 cli
   .command("update", "Update installed Terrarium code/assets and re-run reconciliation")
+  .option("--expect-plan <id>", "Require the reviewed release and configuration")
   .option("--ref <ref>", "Release tag or source branch to update to", STRING_OPTION)
   .option("--skip-reconfigure", "Update code/assets without running Ansible reconciliation")
   .option("--non-interactive", "Accepted for install.sh --update compatibility")
   .action(async (options) => {
     const rawOptions = options as Record<string, unknown>;
+    const plan = await approvedPlan("update", rawOptions);
     await updateCmd({
+      expectedRevision: plan?.revision,
+      expectedStorage: plan?.storage,
       ref: cliOption(rawOptions, "ref"),
       reconfigure: !Boolean(rawOptions.skipReconfigure)
     });
@@ -124,7 +187,7 @@ cli
       if (action !== "install") {
         throw new Error(`unsupported completion action: ${action}`);
       }
-      const results = installCompletionScripts(shell as CompletionInstallShell);
+      const results = installCompletionScripts(shell as CompletionInstallShell, cli.commands);
       for (const result of results) {
         if (result.installed) {
           console.log(`installed ${result.shell} completion at ${result.path}`);
@@ -137,12 +200,17 @@ cli
     if (shell === "all") {
       throw new Error("completion all is only supported with the install action");
     }
-    process.stdout.write(completionScript(shell as CompletionShell));
+    process.stdout.write(completionScript(shell as CompletionShell, cli.commands));
   });
 
 /** Both entry points expose the same provisioning and instance options. */
 function withLaunchOptions(command: Command): Command {
   return command
+  .option("--owner <name>", "Workload owner, required with --ttl", STRING_OPTION)
+  .option("--purpose <text>", "Short workload description", STRING_OPTION)
+  .option("--ttl <duration>", "Stop after 30m, 4h or 2d and retain storage", STRING_OPTION)
+  .option("--egress <policy>", "Inherit the profile network or disconnect all NICs with none", STRING_OPTION)
+  .option("--resume <id>", "Resume an incomplete launch with the same inputs", STRING_OPTION)
   .option("--vm", "Create an LXD virtual machine")
   .option("--target <member>", "Cluster member for the new instance", STRING_OPTION)
   .option("--wait", "Wait for the guest agent and cloud-init to finish")
@@ -168,6 +236,34 @@ withLaunchOptions(cli.command("launch <image> <name>", "Launch an LXD container 
   .action(async (image, name, options) => {
     await launchCmd(image as string, name as string, launchOptionsFromCli(options as Record<string, unknown>));
   });
+
+cli.command("workload <action> [...args]", "Manage workload lifetimes and create private snapshot forks")
+  .option("--owner <name>", "Exact owner identifier", STRING_OPTION)
+  .option("--ttl <duration>", "Lifetime from now, for example 2h", STRING_OPTION)
+  .usage("workload renew NAME --owner OWNER --ttl 4h\n  terrariumctl workload fork SOURCE/SNAPSHOT NAME --owner OWNER --ttl 2h\n  terrariumctl workload expire")
+  .action(async (action, args: string[], options) => {
+    const lease = { owner: cliOption(options, "owner"), ttl: cliOption(options, "ttl") };
+    if (action === "expire" && !args.length) return expireWorkloads();
+    if (action === "renew" && args.length === 1) return renewWorkload(args[0], lease);
+    if (action === "fork" && args.length === 2) return forkWorkload(args[0], args[1], lease);
+    throw new Error("Use workload renew NAME, workload fork INSTANCE/SNAPSHOT NAME or workload expire.");
+  });
+
+cli.command("preview <action> <name>", "Plan, create or remove a pinned Compose preview")
+  .option("--file <path>", "Version 1 workload YAML file", STRING_OPTION)
+  .option("--owner <name>", "Exact preview owner", STRING_OPTION)
+  .option("--id <id>", "Exact preview ID for removal", STRING_OPTION)
+  .option("--revision <sha>", "Expected full Git commit ID, required for removal", STRING_OPTION)
+  .option("--vars <path>", "Trusted host dotenv file for this preview", STRING_OPTION)
+  .option("--timeout <seconds>", "Maximum readiness wait", STRING_OPTION)
+  .option("--resume <id>", "Resume an incomplete preview launch", STRING_OPTION)
+  .option("--yes", "Confirm deletion of the preview root disk")
+  .usage("preview plan|create NAME --owner OWNER --file workload.yml\n  terrariumctl preview remove NAME --owner OWNER --id ID --revision SHA --yes")
+  .action((action, name, options) => previewCmd(action, name, {
+    file: cliOption(options, "file"), owner: cliOption(options, "owner"), id: cliOption(options, "id"),
+    revision: cliOption(options, "revision"), yes: options.yes === true, resume: cliOption(options, "resume"),
+    vars: cliOption(options, "vars"), timeout: cliOption(options, "timeout")
+  }));
 
 withLaunchOptions(cli.command("image <action> [...args]", "Golden image operations: create, list, launch, delete"))
   .option("--snapshot <name>", "Publish an existing instance snapshot", STRING_OPTION)
@@ -252,6 +348,7 @@ cli
 
 cli
   .command("cluster <action> [...args]", "Cluster operations")
+  .option("--expect-plan <id>", "Require the reviewed cluster join and storage identity")
   .option("--member <name>", "Local cluster member name for cluster init; defaults to hostname", STRING_OPTION)
   .option("--address <ipOrHostPort>", "Reachable LXD cluster address for this node; auto-discovered when omitted", STRING_OPTION)
   .option("--token <token>", "Single-use LXD cluster join token", STRING_OPTION)
@@ -278,6 +375,7 @@ cli
     const commandArgs = (args as string[]) ?? [];
     const rawOptions = options as Record<string, unknown>;
     const normalizedAction = action.trim().toLowerCase();
+    if (options.expectPlan !== undefined && normalizedAction !== "join") throw new Error("--expect-plan requires cluster join");
 
     if (normalizedAction === "status") {
       await clusterStatusCmd();
@@ -319,7 +417,9 @@ cli
       return;
     }
     if (normalizedAction === "join") {
+      const plan = await approvedPlan("join", rawOptions);
       await clusterJoinCmd({
+        expectedStorage: plan?.storage,
         token: rawOptions.token as string | undefined,
         wireguard: rawOptions.wireguard as string | undefined,
         address: rawOptions.address as string | undefined,
@@ -369,12 +469,15 @@ cli
 
 cli
   .command("proxy <action>", "Proxy operations")
+  .option("--expect-plan <id>", "Require the reviewed routes and listeners")
   .usage("proxy sync")
-  .action(async (action) => {
+  .action(async (action, options) => {
     if (action !== "sync") {
       throw new Error(`unsupported proxy action: ${action}`);
     }
-    await syncProxyConfig();
+    await syncProxyConfig(undefined, options.expectPlan === undefined ? undefined : (plan, config) => {
+      assertApproval(options.expectPlan, proxyReview(plan, config).id);
+    });
   });
 
 function mountAlias(options: Record<string, unknown>, current: string, legacy: string, currentFlag = current, legacyFlag = legacy): string | undefined {
@@ -458,8 +561,8 @@ cli
 
 cli
   .command("idp <action>", "Identity provider operations")
-  .option("--source <source>", "Restore source: local or s3")
-  .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
+  .option("--source <source>", "Restore source: local, s3 or s3-legacy")
+  .option("--at <snapshotOrTimestamp>", "Exact snapshot, backup ID or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
   .option("--lines <count>", "Log lines to show", { ...STRING_OPTION, default: "120" })
   .usage("idp sync | idp status | idp logs [--lines N] | idp backup | idp restore [--source local|s3] [--at SNAPSHOT|TIMESTAMP] [--as-new NAME]")
@@ -579,12 +682,26 @@ async function main(): Promise<void> {
       cli.outputHelp();
       return;
     }
+    if (userArgs[0] === "help") {
+      if (userArgs.length !== 2) throw new Error("Usage: terrariumctl help COMMAND");
+      argv.splice(2, 2, userArgs[1]!, "--help");
+    }
+    const command = argv[2]!;
+    if (!["--help", "-h", "--version", "-v"].includes(command) && !cli.commands.some(item => item.isMatched(command))) {
+      const names = cli.commands.map(item => item.name);
+      const suggestion = names.find(name => name.startsWith(command.slice(0, 2)));
+      throw new Error(`Unknown command or option '${command.split("=")[0]}'. Try terrariumctl ${suggestion ?? ""} --help.`);
+    }
     cli.parse(argv, { run: false });
     await cli.runMatchedCommand();
   } catch (error) {
-    console.error(chalk.red(`${PREFIX}: ${String(error).replace(/^Error: /, "")}`));
-    process.exit(1);
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(chalk.red(message.startsWith(PREFIX + ":") ? message : `${PREFIX}: ${message}`));
+    process.exitCode = 1;
   }
 }
 
-void main();
+if (import.meta.main) {
+  process.on("exit", restoreStreamModes);
+  void main();
+}

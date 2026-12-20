@@ -1,37 +1,28 @@
 # Installation
 
-Ready to turn your plain Ubuntu VPS into a hardened, LXD-powered container and VM host? The Terrarium installer makes it quick and easy.
-
 ## Requirements
 
-- Ubuntu Server 24.04 or 26.04 LTS
-- root access on the host
-- SSH key-based access
-- Optional Docker Hardened Images registry access. Terrarium first uses the upstream DHI registry when `/root/.docker/config.json` is present, then uses Terrarium's public GHCR mirror of the same pinned DHI image indexes, and only uses pinned upstream public fallbacks when hardened image use or mirrors are disabled. Set `terrarium_docker_hardened_images: true` or explicit image variables when you want installation to fail closed unless the upstream DHI images are available.
-- either:
-  - a dedicated extra disk for the LXD ZFS pool, which is the recommended setup
-  - or enough root-disk space to use `--storage-mode file`
+Use a fresh Ubuntu Server 24.04 or 26.04 LTS host with root access and a working SSH key. Check that you can reach the provider console before changing SSH settings.
 
-On Ubuntu 26.04, installation builds the Cockpit ZFS Python binding from a pinned, checksum-verified source revision against the host’s Python 3.14 and ZFS libraries. This requires access to GitHub and PyPI and takes additional time on the first install. Reconciliation rebuilds it when the binding source, build recipe, Python ABI, or ZFS development package changes. Ubuntu 24.04 continues to use its distribution package and Python 3.12.
+::: warning Review the storage target first
+On a single disk, choose **file** and reserve enough space for snapshots and recovery. For a dedicated empty volume, compare its stable device ID and size with your provider console. Initialization writes to the selected device. Back up existing data before proceeding.
+:::
 
-If you still need to create the VPS itself, start with the provider setup guides:
+## Recommended install
 
-- [DigitalOcean](../providers/digitalocean.md)
-- [Vultr](../providers/vultr.md)
-- [Hetzner Cloud](../providers/hetzner.md)
-- [Hostinger](../providers/hostinger.md)
-
-Or browse the full [Provider Guides](../providers/README.md) section first.
-
-## Recommended Install
-
-Most users should use the interactive installer. Just run this single command:
+Run the interactive installer as root. Review the device plan before approving it.
 
 ```bash
 curl -fsSL https://github.com/terion-labs/terrarium/releases/latest/download/install.sh | bash
 ```
 
-The published `install.sh` is intentionally thin. It downloads the matching release bundle from GitHub Releases, unpacks the compiled `terrariumctl` binary plus the Ansible provisioning assets into `/opt/terrarium`, and runs the real installer there. Default and tag-like release installs fail closed if the release cannot be resolved or downloaded; source builds require an explicit branch-like `--ref`, for example `main`.
+The installer verifies the release and unpacks the CLI and Ansible files under `/opt/terrarium`. A missing release stops the install. Source builds require an explicit branch such as `--ref main`.
+
+::: details Provider setup, image registries and build requirements
+See the [provider guides](../providers/) for volume setup. Terrarium supports Docker Hardened Images, public GHCR mirrors and pinned fallback images. Review [container image sources](#container-image-sources) if your organization restricts registries.
+
+On Ubuntu 26.04 the installer builds the Cockpit ZFS binding for Python 3.14. Allow access to GitHub and PyPI. Ubuntu 24.04 uses the distribution package and Python 3.12.
+:::
 
 If you want to pin a specific release instead of `latest`, use the tagged asset directly:
 
@@ -41,19 +32,13 @@ curl -fsSL https://github.com/terion-labs/terrarium/releases/download/0.0.40/ins
 
 ## Install Modes
 
-Interactive mode is the default and is the best fit for most first installs. It guides you through the process, asking a few simple questions.
-
-```bash
-curl -fsSL https://github.com/terion-labs/terrarium/releases/latest/download/install.sh | bash
-```
-
-Non-interactive mode is for automation, templates, or repeated installs:
+For unattended installation, provide real contact addresses in your environment. This example creates a file-backed pool.
 
 ```bash
 curl -fsSL https://github.com/terion-labs/terrarium/releases/latest/download/install.sh | bash -s -- \
   --non-interactive \
-  --email admin@your-domain.tld \
-  --acme-email certs@your-domain.tld \
+  --email "${ADMIN_EMAIL:?Set your administrator email}" \
+  --acme-email "${ACME_EMAIL:?Set your certificate contact email}" \
   --idp local \
   --idp-provider zitadel \
   --generate-root-pwd \
@@ -108,12 +93,26 @@ Terrarium supports three storage modes:
 - `file`
   Create a file-backed ZFS pool on the root filesystem. This is the fallback when there is no extra disk.
 
-Important notes:
+### Reviewing an allocation
 
-- Terrarium does not shrink the mounted root filesystem.
-- In interactive mode, `partition` mode discovers allocatable targets, suggests the largest one, and asks for confirmation.
-- In non-interactive mode, `--storage-source` is required for `disk` and `partition`.
-- You can use `--storage-source auto` to let Terrarium pick the largest valid non-root target automatically.
+Run the bundled CLI as root with ZFS tools available. Planning reads inventory and prints JSON. The plan cannot be replayed.
+
+```bash
+trm storage plan --storage-mode file --storage-size 64G
+trm storage plan --storage-mode disk --storage-source "/dev/disk/by-id/${VOLUME_ID:?Check the provider volume ID}"
+```
+
+Use the same flags for installation. In unattended disk or partition mode, both `--storage-source` and `--yes` are required. Confirm the provider's volume ID before authorizing. A device with no recognized signatures can still contain raw data. The installer repeats its checks immediately before allocation.
+
+- Automatic selection requires exactly one eligible blank disk. Root devices, mounted devices, active storage members and devices with holders are excluded.
+- To use existing GPT free space, explicitly select a disk with one eligible extent. To use a blank partition, select the partition itself. `--storage-size` limits the size of a new partition. No existing filesystem is resized.
+- File mode creates a new sparse file and refuses an existing image. Leave enough capacity for the host as the pool grows.
+
+### Verifying existing storage
+
+Run `trm storage verify` to inspect the local pool GUID, vdev and partition UUID. Each member keeps its own record in `/var/lib/terrarium/storage/identity.json`. On the first upgrade from an older release, Terrarium checks the local LXD ZFS registration before recording the identity. To do that manually, review the output before using `trm storage verify --remember`.
+
+Reconfigure and update never allocate storage. If a pool is missing or its identity changes, inspect `zpool status -LP` and the read-only output of `zpool import`. For file-backed pools, also check `zpool import -d /var/lib/terrarium/storage`. Restore access to the original pool and verify it before retrying.
 
 ## First Decisions During Install
 

@@ -898,6 +898,14 @@ export class CleanupManifestStore {
     this.update(removeExternalOidcFixtureUser(this.manifest, idpProvider, slug, userId));
   }
 
+  recordExternalOidcFixtureRole(idpProvider: IntegrationIdpProvider, slug: string, roleId: string, roleName: string): void {
+    const fixture = externalOidcFixtureFor(this.manifest, idpProvider, slug);
+    if (fixture.roles.some(role => role.roleId === roleId)) return;
+    this.update(upsertExternalOidcFixture(this.manifest, {
+      ...fixture, roles: [...fixture.roles, { roleId, roleName, createdAt: new Date().toISOString() }]
+    }));
+  }
+
   removeExternalOidcFixtureRole(idpProvider: IntegrationIdpProvider, slug: string, roleId: string): void {
     this.update(removeExternalOidcFixtureRole(this.manifest, idpProvider, slug, roleId));
   }

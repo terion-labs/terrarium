@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync, statSync } from "node:fs";
 import {
   buildLocalIdpOutputs,
   buildLogtoApplicationBody,
@@ -21,12 +19,14 @@ import {
   localLogtoOidcAppSpecs,
   matchesTerrariumLogtoApp,
   parseLogtoHttpOutput,
+  patchLogtoLxdSecret,
   parsePsqlManagementAppCandidatesOutput,
   previousLogtoClientSecret,
   redactLogtoSecrets,
   requestLogtoManagementToken,
   resolveLocalLogtoIssuer,
   selectLogtoUserByEmail,
+  syncLogtoRouteCallbacks,
   writeLocalLogtoOutputs,
   writeLogtoHeaderFile,
   type LogtoApiCall,
@@ -117,12 +117,6 @@ describe("terrarium local Logto sync", () => {
     expect(isRetriableLogtoApiError("Logto API GET /api/applications returned HTTP 503: unavailable")).toBe(true);
     expect(isRetriableLogtoApiError("Logto API GET /api/applications returned HTTP 504: timeout")).toBe(true);
     expect(isRetriableLogtoApiError("Logto API GET /api/applications returned HTTP 401: unauthorized")).toBe(false);
-  });
-
-  test("probes Logto discovery under the OIDC issuer path", () => {
-    const source = Bun.file(join(import.meta.dir, "../scripts/terrarium-logto-sync.ts")).text();
-
-    return expect(source).resolves.toContain("https://${authDomain}/oidc/.well-known/openid-configuration");
   });
 
   test("writes local Logto outputs with the canonical OIDC issuer", () => {
@@ -526,7 +520,7 @@ describe("terrarium local Logto sync", () => {
             stdout: `{"error":"invalid_client","error_description":"invalid client ${secret} ${encodedSecret} ${String(options?.stdin ?? "")}"}\n__terrarium_logto_http_status__:400`,
             stderr: ""
           }),
-          writeHeaderFile: (content, label) => ({ dir: `/tmp/terrarium-logto-sync-test-${label}`, path: `/tmp/terrarium-logto-sync-test-${label}` })
+          writeHeaderFile: (_content, label) => ({ dir: `/tmp/terrarium-logto-sync-test-${label}`, path: `/tmp/terrarium-logto-sync-test-${label}` })
         })
       );
       throw new Error("expected requestLogtoManagementToken to reject");
@@ -986,27 +980,46 @@ describe("terrarium local Logto sync", () => {
     expect(calls[0].options).toEqual({ mode: 0o600 });
   });
 
-  test("builds deterministic LXD OIDC commands with optional client secret", () => {
+  test("keeps LXD OIDC client secrets out of process arguments", async () => {
     const commands = buildLxdOidcConfigCommands({}, "https://auth.example.test/oidc", {
       appId: "app-lxd",
       clientId: "lxd-client",
       clientSecret: "lxd-secret"
     });
-    const withoutSecret = buildLxdOidcConfigCommands({}, "https://auth.example.test/oidc", { appId: "app-lxd", clientId: "lxd-client" });
-
     expect(commands).toEqual([
       ["/snap/bin/lxc", "config", "set", "oidc.issuer", "https://auth.example.test/oidc"],
       ["/snap/bin/lxc", "config", "set", "oidc.client.id", "lxd-client"],
       ["/snap/bin/lxc", "config", "set", "oidc.groups.claim", "roles"],
-      ["/snap/bin/lxc", "config", "set", "oidc.scopes", "openid profile email roles"],
-      ["/snap/bin/lxc", "config", "set", "oidc.client.secret", "lxd-secret"]
+      ["/snap/bin/lxc", "config", "set", "oidc.scopes", "openid profile email roles"]
     ]);
-    expect(withoutSecret.some((cmd) => cmd.includes("oidc.client.secret"))).toBe(false);
+    await patchLogtoLxdSecret("lxd-secret", stubDeps({
+      runAllowFailure: async (cmd, options) => {
+        expect(cmd.join(" ")).not.toContain("lxd-secret");
+        expect(cmd).toContain("--unix-socket");
+        expect(JSON.parse(String(options?.stdin))).toEqual({ config: { "oidc.client.secret": "lxd-secret" } });
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+    }));
   });
+});
 
-  test("can allocate and clean a temporary directory in the test environment", () => {
-    const dir = mkdtempSync(join(tmpdir(), "terrarium-logto-sync-test-"));
-    rmSync(dir, { recursive: true, force: true });
-    expect(true).toBe(true);
-  });
+test("proxy sync updates only the saved managed Logto routes client and skips unchanged callbacks", async () => {
+  const config = { terrarium_auth_domain: "auth.example.test" };
+  const callbacks = { redirectUris: ["https://app.example.test/oauth2/callback"], postLogoutRedirectUris: ["https://app.example.test/"] };
+  const patches: unknown[] = [];
+  const managed = {
+    id: "routes-client", customData: { terrarium: { managed: true, provider: "logto", app: "routes" } },
+    oidcClientMetadata: { redirectUris: [] as string[], postLogoutRedirectUris: [] as string[] }
+  };
+  const api: LogtoApiCall = async <T>(method: string, path: string, body?: unknown) => {
+    if (method === "GET") return [{ id: "unmanaged", name: "terrarium-routes" }, managed] as T;
+    patches.push([method, path, body]);
+    return {} as T;
+  };
+  const connect = async () => ({ api, issuer: "https://auth.example.test/oidc" });
+  await expect(syncLogtoRouteCallbacks(config, "unmanaged", callbacks, connect)).rejects.toThrow("managed Logto route client");
+  await syncLogtoRouteCallbacks(config, "routes-client", callbacks, connect);
+  managed.oidcClientMetadata = callbacks;
+  await syncLogtoRouteCallbacks(config, "routes-client", callbacks, connect);
+  expect(patches).toEqual([["PATCH", "/api/applications/routes-client", { oidcClientMetadata: callbacks }]]);
 });

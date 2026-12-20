@@ -26,7 +26,6 @@ import { expectHttpBodyContains, waitForHttpStatusResolved } from "../assertions
 /** Runs the high-signal real-infra smoke suite on one primary and one replica host. */
 export async function runSmokeSuite(context: IntegrationContext): Promise<void> {
   await context.externalOidcProvider.verifyManagementAccess();
-  await context.cleanupStaleExternalOidcFixtures();
   const sshKeyId = await context.registerHetznerKey(`terrarium-${context.config.slug}`);
   const syncoidTargetDataset = `terrarium/replicated-${context.config.slug}`;
   const replica = await provisionHost(context, { label: "replica", withVolume: false }, sshKeyId);
@@ -59,7 +58,6 @@ export async function runSmokeSuite(context: IntegrationContext): Promise<void> 
     await installTerrarium(context, primary, {
       idpMode: "local",
       storageMode: "disk",
-      storageSource: primary.volume?.linuxDevice || "/dev/disk/by-id/scsi-0HC_Volume_unknown",
       enableS3: true,
       enableSyncoid: true,
       syncoidTarget: `root@${replica.server.ipv4}`,
@@ -96,13 +94,28 @@ export async function runSmokeSuite(context: IntegrationContext): Promise<void> 
       resolveIp: primary.server.ipv4
     });
 
-    await verifyLocalBackupRestore(primarySsh, `proxy-${context.config.slug}`);
-    await verifyS3BackupRestore(primarySsh, `proxy-${context.config.slug}`);
-    await verifySyncoid(primarySsh, replicaSsh, syncoidTargetDataset);
+    // Keep the selected point stable between writing v3 and restoring v1.
+    const timers = "terrarium-s3-backup.timer terrarium-syncoid.timer";
+    await primarySsh.exec("systemctl stop " + timers);
+    try {
+      await primarySsh.exec(`timeout 900 bash -ec '
+        while true; do
+          states=$(systemctl show -p ActiveState --value terrarium-s3-backup.service terrarium-syncoid.service)
+          if ! grep -Eq "^(activating|active|deactivating|reloading)$" <<< "$states"; then break; fi
+          sleep 5
+        done'`,
+        { timeoutMs: 930000 });
+      await verifyLocalBackupRestore(primarySsh, `proxy-${context.config.slug}`);
+      await verifyS3BackupRestore(primarySsh, `proxy-${context.config.slug}`);
+      await verifySyncoid(primarySsh, replicaSsh, syncoidTargetDataset, `proxy-${context.config.slug}`);
+    } finally {
+      await primarySsh.exec("systemctl start " + timers);
+    }
 
+    const prefix = context.fixtureRolePrefix(context.config.slug);
     const externalRouteLabels = [
       `https://auth-${context.config.slug}.${rootDomain}:8080@auth`,
-      `https://group-${context.config.slug}.${rootDomain}:8080@auth:agents,admins`
+      `https://group-${context.config.slug}.${rootDomain}:8080@auth:${prefix}agents,${prefix}admins`
     ];
     const routeCallbackUris = expectedRouteAuthRedirectUris(externalRouteLabels);
     const externalFixture: ExternalOidcFixture = await context.provisionExternalOidcFixture(

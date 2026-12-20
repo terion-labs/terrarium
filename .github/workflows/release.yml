@@ -2,172 +2,209 @@ name: release
 
 on:
   push:
-    tags:
-      - "*"
+    tags: ["*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing git tag to publish
+        description: Existing release tag reachable from the default branch
         required: true
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   release_tag:
     runs-on: ubuntu-24.04
     outputs:
       value: ${{ steps.tag.outputs.value }}
+      sha: ${{ steps.tag.outputs.sha }}
+      previous: ${{ steps.previous.outputs.value }}
     steps:
-      - name: Resolve release tag
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve a trusted release commit
         id: tag
         env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ -n "${INPUT_TAG}" ]; then
-            RELEASE_TAG="${INPUT_TAG}"
+          set -euo pipefail
+          [[ "$TAG" =~ ^v?[0-9]+(\.[0-9]+)*([.-][A-Za-z0-9]+)?$ ]] || { echo 'Invalid release tag' >&2; exit 1; }
+          sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$GITHUB_SHA" == "$sha" ]] || exit 1
           else
-            RELEASE_TAG="${GITHUB_REF_NAME}"
+            [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]] || exit 1
           fi
-
-          if ! [[ "${RELEASE_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
-            echo "Invalid release tag: ${RELEASE_TAG}" >&2
-            echo "Release tags may only contain letters, numbers, '.', '_', and '-'." >&2
-            exit 1
-          fi
-
-          printf 'value=%s\n' "${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
-
-  integration_preflight:
-    needs: release_tag
-    uses: ./.github/workflows/integration-full.yml
-    secrets: inherit
-    with:
-      release_preflight: true
+          git merge-base --is-ancestor "$sha" "refs/remotes/origin/$DEFAULT_BRANCH"
+          printf 'value=%s\nsha=%s\n' "$TAG" "$sha" >> "$GITHUB_OUTPUT"
+      - name: Select the previous published stable release
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > "$RUNNER_TEMP/stable"
+          previous=$(git tag --merged "$SHA^" --sort=-v:refname | grep -E '^v?[0-9]+(\.[0-9]+)+$' | grep -Fxf "$RUNNER_TEMP/stable" | sed -n '1p')
+          [[ -n "$previous" ]] || exit 1
+          printf 'value=%s\n' "$previous" >> "$GITHUB_OUTPUT"
 
   build:
     runs-on: ubuntu-24.04
-    needs:
-      - release_tag
-      - integration_preflight
-    strategy:
-      fail-fast: false
-      matrix:
-        arch:
-          - x64
-          - arm64
+    needs: release_tag
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      manifest: ${{ steps.digest.outputs.manifest }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Build Terrarium binary
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release_tag.outputs.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - name: Build both Linux bundles and the pinned installer
         env:
           TERRARIUM_VERSION: ${{ needs.release_tag.outputs.value }}
-        run: |
-          mkdir -p release/dist
-          bun scripts/build.ts
-          bun build --compile --target=bun-linux-${{ matrix.arch }} scripts/terrariumctl.ts --outfile release/dist/terrariumctl
-
-      - name: Build vendored Ansible runtime wheelhouse
-        run: |
-          case "${{ matrix.arch }}" in
-            x64) pip_platform="manylinux2014_x86_64" ;;
-            arm64) pip_platform="manylinux2014_aarch64" ;;
-            *) echo "unsupported release architecture: ${{ matrix.arch }}" >&2; exit 1 ;;
-          esac
-          mkdir -p release/ansible-wheelhouse
-          # Keep each host's system Python: Noble uses 3.12, Resolute uses 3.14.
-          for python_version in 312 314; do
-            python3 -m pip download \
-              --dest release/ansible-wheelhouse \
-              --only-binary=:all: \
-              --implementation cp \
-              --python-version "${python_version}" \
-              --abi "cp${python_version}" \
-              --platform "${pip_platform}" \
-              ansible==13.7.0 \
-              passlib==1.7.4
-          done
-
-      - name: Package release bundle
-        run: |
-          cp -a ansible release/ansible
-          rm -rf release/ansible/.ansible
-          cd release
-          zip -rq "../terrarium-linux-${{ matrix.arch }}.zip" dist ansible ansible-wheelhouse
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: terrarium-linux-${{ matrix.arch }}
-          path: terrarium-linux-${{ matrix.arch }}.zip
-          if-no-files-found: error
-
-  publish:
-    runs-on: ubuntu-24.04
-    needs:
-      - release_tag
-      - build
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Prepare release assets
-        env:
-          RELEASE_TAG: ${{ needs.release_tag.outputs.value }}
-        run: |
-          mkdir -p release-assets
-          cp artifacts/terrarium-linux-x64/terrarium-linux-x64.zip release-assets/
-          cp artifacts/terrarium-linux-arm64/terrarium-linux-arm64.zip release-assets/
-          python3 - <<'PY'
-          from pathlib import Path
-          import os
-          import shlex
-
-          release_tag = os.environ["RELEASE_TAG"]
-          source = Path("install.sh").read_text()
-          needle = 'EMBEDDED_BOOTSTRAP_REF="" # TERRARIUM_RELEASE_REF'
-          replacement = f"EMBEDDED_BOOTSTRAP_REF={shlex.quote(release_tag)} # TERRARIUM_RELEASE_REF"
-          if needle not in source:
-              raise SystemExit("install.sh release placeholder not found")
-          Path("release-assets/install.sh").write_text(source.replace(needle, replacement, 1))
-          PY
-          chmod 0644 release-assets/install.sh
-          (
-            cd release-assets
-            sha256sum terrarium-linux-x64.zip terrarium-linux-arm64.zip install.sh > SHA256SUMS
-          )
-
-      - name: Generate release bundle attestations
-        id: release_attestations
-        uses: actions/attest-build-provenance@v3
+          TERRARIUM_REVISION: ${{ needs.release_tag.outputs.sha }}
+        run: bun scripts/release.ts
+      - name: Attest the candidate before testing it
+        id: attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             release-assets/install.sh
             release-assets/SHA256SUMS
             release-assets/terrarium-linux-x64.zip
             release-assets/terrarium-linux-arm64.zip
-
-      - name: Stage release attestation bundle
-        run: cp "${{ steps.release_attestations.outputs.bundle-path }}" release-assets/terrarium-release-attestation.sigstore.json
-
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+      - id: digest
+        working-directory: release-assets
+        env:
+          BUNDLE: ${{ steps.attestation.outputs.bundle-path }}
+        run: |
+          cp "$BUNDLE" terrarium-release-attestation.sigstore.json
+          printf 'manifest=%s\n' "$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ needs.release_tag.outputs.value }}
-          files: |
-            release-assets/install.sh
-            release-assets/terrarium-linux-x64.zip
-            release-assets/terrarium-linux-arm64.zip
-            release-assets/SHA256SUMS
-            release-assets/terrarium-release-attestation.sigstore.json
-          generate_release_notes: true
-          prerelease: ${{ contains(needs.release_tag.outputs.value, '-') }}
+          name: release-candidate
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  verify_bundle:
+    permissions:
+      contents: read
+      attestations: read
+    needs: [release_tag, build]
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate
+      - name: Verify each native binary and its offline Python runtime
+        env:
+          MANIFEST: ${{ needs.build.outputs.manifest }}
+          ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release_tag.outputs.value }}
+        run: |
+          set -euo pipefail
+          printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          zip="terrarium-linux-$ARCH.zip"
+          for asset in "$zip" install.sh SHA256SUMS; do
+            gh attestation verify "$asset" --bundle terrarium-release-attestation.sigstore.json \
+              -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          done
+          unzip -q "$zip"
+          [[ "$(dist/terrariumctl --version)" == "terrariumctl/$TAG "* ]] || exit 1
+          for ubuntu in 24.04 26.04; do
+            docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "$PWD:/candidate:ro" -w /candidate "ubuntu:$ubuntu" bash -euc '
+              apt-get update -qq
+              apt-get install -y -qq python3-venv
+              python3 -m venv /tmp/check
+              python3 -c "import json; print(*json.load(open(\"runtime.json\"))[\"packages\"], sep=chr(10))" > /tmp/requirements
+              /tmp/check/bin/pip install --no-index --find-links=ansible-wheelhouse -r /tmp/requirements
+              /tmp/check/bin/pip check
+              /tmp/check/bin/ansible-playbook --version
+            '
+          done
+
+  integration_preflight:
+    needs: [release_tag, build, verify_bundle]
+    uses: ./.github/workflows/integration-full.yml
+    secrets:
+      HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+      HCLOUD_LOCATION: ${{ secrets.HCLOUD_LOCATION }}
+      HCLOUD_SERVER_TYPE: ${{ secrets.HCLOUD_SERVER_TYPE }}
+      LOGTO_TENANT_ENDPOINT: ${{ secrets.LOGTO_TENANT_ENDPOINT }}
+      LOGTO_M2M_CLIENT_ID: ${{ secrets.LOGTO_M2M_CLIENT_ID }}
+      LOGTO_M2M_CLIENT_SECRET: ${{ secrets.LOGTO_M2M_CLIENT_SECRET }}
+      LOGTO_MANAGEMENT_API_RESOURCE: ${{ secrets.LOGTO_MANAGEMENT_API_RESOURCE }}
+      S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
+      S3_REGION: ${{ secrets.S3_REGION }}
+      S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
+      S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
+      CIFS_ADDRESS: ${{ secrets.CIFS_ADDRESS }}
+      CIFS_USERNAME: ${{ secrets.CIFS_USERNAME }}
+      CIFS_PASSWORD: ${{ secrets.CIFS_PASSWORD }}
+      CIFS_HOST_PATH_BASE: ${{ secrets.CIFS_HOST_PATH_BASE }}
+    with:
+      release_preflight: true
+      release_tag: ${{ needs.release_tag.outputs.value }}
+      previous_tag: ${{ needs.release_tag.outputs.previous }}
+      revision: ${{ needs.release_tag.outputs.sha }}
+      manifest: ${{ needs.build.outputs.manifest }}
+
+  publish:
+    runs-on: ubuntu-24.04
+    needs: [release_tag, build, integration_preflight]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release_tag.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-candidate
+          path: release-assets
+      - name: Recheck the tag and publish the tested files
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release_tag.outputs.value }}
+          SHA: ${{ needs.release_tag.outputs.sha }}
+          MANIFEST: ${{ needs.build.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" == "$SHA" ]] || exit 1
+          printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          extra=()
+          if [[ "$TAG" == *-* ]]; then extra+=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --generate-notes "${extra[@]}" \
+            install.sh SHA256SUMS terrarium-linux-x64.zip terrarium-linux-arm64.zip terrarium-release-attestation.sigstore.json

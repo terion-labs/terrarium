@@ -1,68 +1,56 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { waitForDetachedCommand } from "./integration/scenarios/common";
 import type { SshHost } from "./integration/remote/ssh";
+import { classifyJoinError } from "../scripts/ctl/cluster";
+import { lastTaskLocation } from "./integration/remote/task-location";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 describe("integration scenario timeout guardrails", () => {
-  const commonSource = readFileSync(new URL("./integration/scenarios/common.ts", import.meta.url), "utf8");
-
-  test("logs and bounds LXD API verification after identity-provider switches", () => {
-    expect(commonSource).toContain("verify ${host.label} LXD API");
-    expect(commonSource).toContain("verified ${host.label} LXD API");
-    expect(commonSource).toContain("LXD API verification for ${host.label}");
-    expect(commonSource).toContain("Date.now() + (options.timeoutMs ?? LXD_API_POLL_TIMEOUT_MS)");
-    expect(commonSource).toContain("assertSafeLxdApiRootResponse(response, host.domains.lxd, host.domains.auth);");
-    expect(commonSource).toContain("external OIDC LXD API for ${host.label}");
-    expect(commonSource).toContain("local IDP LXD API for ${host.label}");
-    expect(commonSource.match(/verifyLxdApi\(host, context\)/g)?.length).toBe(2);
-  });
-
-  test("persists bounded detached command tail before cleanup on non-zero exit", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "terrarium-detached-tail-"));
-    const localTailPath = join(tempDir, "terrarium-install-replica.log.tail");
-    const remoteTail = [
-      "TASK [terrarium : run install] ****************************************",
-      "api_token=super-secret-token",
-      "fatal: [localhost]: FAILED! => ansible stderr"
-    ].join("\n");
-
+  test("reports the exit status without fetching sensitive installer logs", async () => {
+    const calls: string[] = [];
     const host = {
       execAllowFailure: async (command: string) => {
-        if (command.includes("cat '/root/terrarium-install-replica.exit'")) {
-          return { exitCode: 0, stdout: "2\n", stderr: "" };
-        }
-        if (command.includes("tail -n 200 '/root/terrarium-install-replica.log'")) {
-          return { exitCode: 0, stdout: remoteTail, stderr: "" };
-        }
-        throw new Error(`unexpected command: ${command}`);
-      },
-      waitForSsh: async () => undefined
+        calls.push(command);
+        return { exitCode: 0, stdout: "2\n", stderr: "sensitive" };
+      }
     } as unknown as SshHost;
 
-    try {
-      let errorMessage = "";
-      try {
-        await waitForDetachedCommand(host, "/root/terrarium-install-replica.exit", "/root/terrarium-install-replica.log", 60_000, {
-          localTailPath
-        });
-      } catch (error) {
-        errorMessage = error instanceof Error ? error.message : String(error);
-      }
-
-      expect(errorMessage).toMatch(/remote command failed with exit 2[\s\S]*ansible stderr/);
-      expect(errorMessage).toContain("api_token=<redacted>");
-      expect(errorMessage).not.toContain("super-secret-token");
-
-      const artifact = readFileSync(localTailPath, "utf8");
-      expect(artifact).toContain("remote log: /root/terrarium-install-replica.log");
-      expect(artifact).toContain("reason: remote command failed with exit 2");
-      expect(artifact).toContain("fatal: [localhost]: FAILED! => ansible stderr");
-      expect(artifact).toContain("api_token=<redacted>");
-      expect(artifact).not.toContain("super-secret-token");
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
+    await expect(waitForDetachedCommand(host, "/root/command.exit", 5000)).rejects.toThrow(/^remote command failed with exit 2$/);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("command.exit");
+    await expect(waitForDetachedCommand(host, "/root/command.exit", 0)).rejects.toThrow("timed out");
+    expect(calls).toHaveLength(1);
   });
+});
+
+test("provisioning failures report only a checked-in Ansible task coordinate", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "terrarium-status-"));
+  const path = "/root/terrarium-install-full-file.log";
+  const log = join(tmp, "install.log");
+  try {
+    const host = {
+      async execAllowFailure(command: string) {
+        const proc = Bun.spawnSync(["bash", "-c", command.replace(path, log)]);
+        return { exitCode: proc.exitCode ?? 1, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+      }
+    };
+    writeFileSync(log, "TASK [first]\nTASK [Run Traefik sync after all dependent services are configured] ***\nfatal: secret\n");
+    expect(await lastTaskLocation(host, path)).toMatch(/^ansible\/site.yml:\d+$/);
+    writeFileSync(log, "TASK [base : Install terrariumctl] ***\nfatal: secret\n");
+    expect(await lastTaskLocation(host, path)).toMatch(/^ansible\/roles\/base\/tasks\/main.yml:\d+$/);
+    const reason = classifyJoinError("Failed to initialize storage pool: key source is cluster member specific; private data");
+    writeFileSync(log, "Joining the LXD cluster\nLXD join failed during " + reason + " (exit 1). Private token");
+    expect(await lastTaskLocation(host, path)).toBe("LXD join failed during storage registration");
+    writeFileSync(log, "TASK [Report the configuration failure without exposing the document] ***\nfatal: Configuration store unavailable. secret\n");
+    expect(await lastTaskLocation(host, path)).toBe("Configuration store unavailable");
+    writeFileSync(log, "TASK [malformed private data] ***\nsecret\n");
+    expect(await lastTaskLocation(host, path)).toBeUndefined();
+    expect(await lastTaskLocation({ async execAllowFailure() {
+      return { exitCode: 0, stdout: "42\nsecret", stderr: "" };
+    } }, path)).toBeUndefined();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

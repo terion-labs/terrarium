@@ -21,13 +21,13 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
       ANSIBLE_ROLES_PATH: ${{ github.workspace }}/ansible/roles
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Ansible
         run: |
           apt-get update
           apt-get install -y python3-venv ca-certificates
           python3 -m venv /opt/test-ansible
-          /opt/test-ansible/bin/pip install ansible==13.7.0
+          /opt/test-ansible/bin/pip install ansible==13.8.0
       - name: Build and exercise the native binding
         run: /opt/test-ansible/bin/ansible-playbook -i localhost, tests/integration/libzfs-build.yml
       - name: Verify reconciliation does not rebuild an unchanged binding
@@ -39,21 +39,28 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-venv
+          sudo apt-get install -y python3-venv fish zsh
           python3 -m venv .ansible-venv
           .ansible-venv/bin/python -m pip install --upgrade pip
-          .ansible-venv/bin/python -m pip install --upgrade ansible==13.7.0 passlib==1.7.4
+          .ansible-venv/bin/python -m pip install --upgrade ansible==13.8.0 passlib==1.9.6
           echo "$PWD/.ansible-venv/bin" >> "$GITHUB_PATH"
           export PATH="$PWD/.ansible-venv/bin:$PATH"
-          bun install
+          bun install --frozen-lockfile
+          bun audit
           bunx playwright install --with-deps chromium
           bun run build
           bun run docs:build
+      - name: Exercise the published docs in Chromium
+        run: bun tests/docs-browser.ts
+      - name: Install Ansible collections
+        run: |
           cd ansible
           for attempt in 1 2 3 4; do
             if ansible-galaxy collection install -r requirements.yml; then
@@ -68,6 +75,7 @@ jobs:
         run: |
           bash -n install.sh
           test -x dist/terrariumctl
+          python3 tests/integration/check-cli-stdio.py dist/terrariumctl
           bun run tests/integration/index.ts --help
           bun run integration:vm --help
       - name: Typecheck and unit tests

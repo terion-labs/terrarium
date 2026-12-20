@@ -91,6 +91,7 @@ describe("terrariumctl idp runtime commands", () => {
         terrarium_lxd_pool_name: "tank",
         terrarium_zitadel_instance_name: "custom-zitadel"
       },
+      readDataset: async (name,pool) => `physical/${pool}/containers/${name}`,
       now: () => new Date("2026-07-07T01:02:03.000Z"),
       runText: async (cmd) => {
         runTextCommands.push(cmd);
@@ -109,7 +110,7 @@ describe("terrariumctl idp runtime commands", () => {
     );
 
     expect(runTextCommands).toEqual([
-      ["zfs", "snapshot", "-r", "tank/containers/custom-zitadel@idp-manual-20260707T010203Z"]
+      ["zfs", "snapshot", "-r", "physical/tank/containers/custom-zitadel@idp-manual-20260707T010203Z"]
     ]);
     expect(restoreCalls).toEqual([
       {
@@ -150,6 +151,7 @@ describe("terrariumctl idp runtime commands", () => {
     });
     await idpBackupCmd({
       config,
+      readDataset: async (name,pool) => `physical/${pool}/containers/${name}`,
       now: () => new Date("2026-07-07T01:02:03.000Z"),
       runText: async (cmd) => {
         backupCommands.push(cmd);
@@ -203,7 +205,7 @@ describe("terrariumctl idp runtime commands", () => {
       ]
     ]);
     expect(backupCommands).toEqual([
-      ["zfs", "snapshot", "-r", "tank/containers/custom-logto@idp-manual-20260707T010203Z"]
+      ["zfs", "snapshot", "-r", "physical/tank/containers/custom-logto@idp-manual-20260707T010203Z"]
     ]);
     expect(restoreCalls).toEqual([{ action: "restore", options: { source: "s3", instance: "custom-logto", at: "latest" } }]);
   });

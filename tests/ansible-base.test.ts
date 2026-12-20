@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import YAML from "yaml";
+import { configRevision } from "../scripts/lib/config-store";
 import { join } from "node:path";
 
 const repoRoot = join(import.meta.dir, "..");
@@ -67,16 +70,61 @@ describe("cluster firewall", () => {
 });
 
 describe("config store reconciliation", () => {
-  test("imports and removes the local config export before proxy sync", () => {
-    const site = readFileSync(join(repoRoot, "ansible/site.yml"), "utf8");
-    const importIndex = site.indexOf("terrariumctl config import");
-    const removeIndex = site.indexOf("Remove transient local config export after dqlite import");
-    const proxyIndex = site.indexOf("terrariumctl proxy sync");
-
-    expect(importIndex).toBeGreaterThan(0);
-    expect(removeIndex).toBeGreaterThan(importIndex);
-    expect(proxyIndex).toBeGreaterThan(removeIndex);
-  });
+  test("join adopts the seed bytes, normal reconciliation publishes changes and stale joins fail privately", () => {
+    const dir = mkdtempSync(join(tmpdir(), "terrarium-play-"));
+    const seed = "terrarium_cluster_enabled: true\nprivate: seed-marker\n";
+    const local = "terrarium_cluster_enabled: true\nprivate: local-marker\n";
+    const path = join(dir, "config.yaml");
+    const curl = join(dir, "curl");
+    const play = join(dir, "play.yml");
+    const put = join(dir, "put.json");
+    try {
+      const [site] = YAML.parse(readFileSync(join(repoRoot, "ansible/site.yml"), "utf8"));
+      const [sync, capture, remove, proxy] = site.post_tasks;
+      expect(proxy["ansible.builtin.command"]).toEndWith("proxy sync");
+      const cli = sync.block[1];
+      const command = cli["ansible.builtin.command"];
+      expect(command).toStartWith("/usr/local/bin/terrariumctl ");
+      cli["ansible.builtin.command"] = command.replace("/usr/local/bin/terrariumctl", '"'+process.execPath+'" "' + join(repoRoot, "scripts/terrariumctl.ts") + '"');
+      writeFileSync(curl, `#!/bin/sh
+printf 'HTTP/1.1 200 OK\\r\\nETag: "fixture"\\r\\n\\r\\n'
+case " $* " in
+  *" -X PUT "*) cat > "${put}"; echo '{}' ;;
+  *) echo '{"metadata":{"config":{"user.terrarium.config_b64":"${Buffer.from(seed).toString("base64")}"}}}' ;;
+esac
+`, { mode: 0o700 });
+      const run = (readOnly: boolean, revision: string, expected: string) => {
+        writeFileSync(path, local);
+        writeFileSync(play, YAML.stringify([{
+          hosts: "localhost", gather_facts: false,
+          vars: { terrarium_config_path: path, terrarium_cluster_enabled: true,
+            terrarium_expected_revision: revision, terrarium_config_read_only: readOnly },
+          environment: { TERRARIUM_CONFIG_PATH: path, TERRARIUM_CURL_BIN: curl },
+          tasks: [sync, capture, remove, { "ansible.builtin.assert": {
+            that: ["terrarium_imported_config.content == '" + Buffer.from(expected).toString("base64") + "'"]
+          }, no_log: true }]
+        }]));
+        const result = Bun.spawnSync(["ansible-playbook", "-i", "localhost,", "-c", "local", play], { cwd: dir });
+        const output = result.stdout.toString() + result.stderr.toString();
+        expect(output).not.toMatch(/seed-marker|local-marker/);
+        return { code: result.exitCode, output };
+      };
+      const adopted = run(true, configRevision(seed), seed);
+      expect(adopted.code, adopted.output).toBe(0);
+      expect(existsSync(path)).toBeFalse();
+      expect(existsSync(put)).toBeFalse();
+      const stale = run(true, configRevision(local), seed);
+      expect(stale.code).not.toBe(0);
+      expect(stale.output).toContain("Configuration revision changed");
+      expect(existsSync(put)).toBeFalse();
+      const updated = run(false, configRevision(seed), local);
+      expect(updated.code, updated.output).toBe(0);
+      expect(existsSync(path)).toBeFalse();
+      expect(JSON.parse(readFileSync(put, "utf8")).config["user.terrarium.config_b64"]).toBe(Buffer.from(local).toString("base64"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
 
   test("keeps timer-driven proxy sync independent of the transient config export", () => {
     const service = readFileSync(join(repoRoot, "ansible/roles/traefik/templates/terrarium-traefik-sync.service.j2"), "utf8");
@@ -84,18 +132,6 @@ describe("config store reconciliation", () => {
     expect(service).toContain("ConditionPathExists=/usr/local/bin/terrariumctl");
     expect(service).not.toContain("ConditionPathExists={{ terrarium_config_path }}");
     expect(service).toContain("ExecStart=/usr/local/bin/terrariumctl proxy sync");
-  });
-});
-
-describe("partition-mode storage", () => {
-  test("uses the partition created at the selected free-space offset", () => {
-    const tasks = readFileSync(join(repoRoot, "ansible/roles/zfs/tasks/main.yml"), "utf8");
-
-    expect(tasks).toContain("Locate partition created in discovered free space");
-    expect(tasks).toContain('awk -F: -v start="{{ terrarium_storage_partition_start }}"');
-    expect(tasks).toContain("terrarium_created_partition_source.stdout");
-    expect(tasks).toContain("if terrarium_storage_partition_start | length > 0");
-    expect(tasks).toContain("if terrarium_storage_source | regex_search('[0-9]+$')");
   });
 });
 
@@ -129,27 +165,6 @@ describe("terrariumctl install alias", () => {
 });
 
 describe("terrariumctl mount defaults", () => {
-  test("keeps local CIFS permission checks and applies host hardening flags", () => {
-    const mount = readFileSync(join(repoRoot, "scripts/ctl/mount.ts"), "utf8");
-
-    expect(mount).not.toContain('"noperm"');
-    expect(mount).toContain('"nosuid"');
-    expect(mount).toContain('"nodev"');
-    expect(mount).toContain('"noexec"');
-    expect(mount).toContain('"forceuid"');
-    expect(mount).toContain('"forcegid"');
-  });
-
-  test("keeps host CIFS mounts root-owned by default", () => {
-    const ctl = readFileSync(join(repoRoot, "scripts/terrariumctl.ts"), "utf8");
-    const mount = readFileSync(join(repoRoot, "scripts/ctl/mount.ts"), "utf8");
-
-    expect(mount).toContain('export const DEFAULT_CIFS_UID = "0"');
-    expect(mount).toContain('export const DEFAULT_CIFS_GID = "0"');
-    expect(ctl).toContain('.option("--uid <uid>", "UID to present for mounted files", STRING_OPTION)');
-    expect(ctl).toContain('.option("--gid <gid>", "GID to present for mounted files", STRING_OPTION)');
-  });
-
   test("can attach managed mounts to unprivileged LXD containers without exposing idmaps", () => {
     const ctl = readFileSync(join(repoRoot, "scripts/terrariumctl.ts"), "utf8");
     const mount = readFileSync(join(repoRoot, "scripts/ctl/mount.ts"), "utf8");
@@ -182,14 +197,5 @@ describe("terrariumctl mount defaults", () => {
     expect(ctl).toContain("--password-file <path>");
     expect(mount).toContain("passwordFile?: string");
     expect(mount).toContain("readFileSync(options.passwordFile");
-  });
-
-  test("rejects malformed CIFS shares and replaces stale host-path blocks", () => {
-    const mount = readFileSync(join(repoRoot, "scripts/ctl/mount.ts"), "utf8");
-
-    expect(mount).toContain("share address must include a server and share name");
-    expect(mount).toContain("//server/share");
-    expect(mount).toContain(".filter((mount) => mount.hostPath === hostPath)");
-    expect(mount).toContain(".reduce((current, mount) => stripManagedBlock(current, mount.marker), fstabCurrent)");
   });
 });

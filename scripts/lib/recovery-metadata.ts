@@ -45,6 +45,16 @@ function scrubGeneratedLxdIdentity(value: unknown): unknown {
   return next;
 }
 
+// A recovery copy must not renew or expire with its source or inherit CI teardown privileges.
+const sourceLabels = new Set([
+  "user.proxy",
+  "user.terrarium.lease_id",
+  "user.terrarium.expires_at",
+  "user.terrarium.preview",
+  "user.terrarium.backup-origin",
+  "user.terrarium.restore-id"
+]);
+
 function scrubRestoreAsNewHostState(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => scrubRestoreAsNewHostState(item));
@@ -57,7 +67,7 @@ function scrubRestoreAsNewHostState(value: unknown): unknown {
   const next: JsonRecord = {};
   for (const [key, item] of Object.entries(value)) {
     if ((key === "config" || key === "expanded_config") && isRecord(item)) {
-      next[key] = Object.fromEntries(Object.entries(item).filter(([configKey]) => configKey !== "user.proxy"));
+      next[key] = Object.fromEntries(Object.entries(item).filter(([configKey]) => !sourceLabels.has(configKey)));
       continue;
     }
 
@@ -76,7 +86,7 @@ function scrubRestoreAsNewHostState(value: unknown): unknown {
   return next;
 }
 
-export function rewriteRecoveredBackupMetadata(backup: JsonRecord, oldName: string, newName: string): JsonRecord {
+export function rewriteRecoveredBackupMetadata(backup: JsonRecord, oldName: string, newName: string, restoreId?: string): JsonRecord {
   if (backup.version !== undefined && backup.version !== 2) throw new Error(`Unsupported LXD recovery metadata version ${backup.version}`);
   const result = structuredClone(backup);
   const instanceKey = isRecord(result.instance) ? "instance" : "container";
@@ -89,7 +99,13 @@ export function rewriteRecoveredBackupMetadata(backup: JsonRecord, oldName: stri
     const identity = scrubGeneratedLxdIdentity(copy);
     return hostState ? scrubRestoreAsNewHostState(identity) : identity;
   };
-  result[instanceKey] = rename(instance, true);
+  const copy = rename(instance, true) as JsonRecord;
+  if (restoreId) {
+    const labels = { "user.terrarium.restore-id": restoreId, "boot.autostart": "false" };
+    copy.config = { ...(isRecord(copy.config) ? copy.config : {}), ...labels };
+    if (isRecord(copy.expanded_config)) Object.assign(copy.expanded_config, labels);
+  }
+  result[instanceKey] = copy;
   if (Array.isArray(result.snapshots)) result.snapshots = result.snapshots.map((item) => rename(item, true));
   if (Array.isArray(result.volumes)) result.volumes = result.volumes.map((item) => rename(item, false));
   if (isRecord(result.volume)) result.volume = rename(result.volume, false);

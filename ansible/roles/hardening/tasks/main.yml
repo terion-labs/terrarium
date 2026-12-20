@@ -66,8 +66,7 @@
     name: devsec.hardening.os_hardening
   vars:
     sysctl_overwrite: "{{ terrarium_hardening_sysctl_overwrite }}"
-    os_firewall: "{{ terrarium_hardening_os_firewall }}"
-    manage_ufw: "{{ terrarium_hardening_manage_ufw }}"
+    ufw_manage_defaults: "{{ terrarium_hardening_manage_ufw | bool }}"
 
 - name: Apply dev-sec SSH hardening
   ansible.builtin.include_role:

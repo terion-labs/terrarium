@@ -75,7 +75,7 @@ terrariumctl proxy sync
 
 Terrarium will automatically grab an SSL certificate, require SSO, and route `code.example.com` to your new web IDE.
 
-If your Terrarium install uses the local managed ZITADEL, `terrariumctl proxy sync` also updates the route-auth callback URL in ZITADEL automatically. With an external provider such as ZITADEL Cloud, add this callback URL to that provider manually:
+For local ZITADEL and Logto, `terrariumctl proxy sync` registers the route callback automatically. With an external provider, register the following callback URL in its application settings.
 
 ```text
 https://code.example.com/oauth2/callback

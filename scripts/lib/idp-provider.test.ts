@@ -30,7 +30,7 @@ describe("IDP provider helpers", () => {
     expect(resolveEffectiveIdpProvider("oidc", "zitadel")).toBe("zitadel");
     expect(resolveEffectiveIdpProvider("local", "logto")).toBe("logto");
     expect(resolveEffectiveIdpProvider("oidc", "logto")).toBe("logto");
-    expect(() => resolveEffectiveIdpProvider("oidc", "generic")).toThrow("invalid IDP provider");
+    expect(resolveEffectiveIdpProvider("oidc", "generic")).toBe("generic");
   });
 
   test("uses provider defaults for claims and scopes", () => {

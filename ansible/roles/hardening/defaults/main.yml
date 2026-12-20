@@ -3,7 +3,6 @@ terrarium_hardening_sysctl_overwrite:
   net.ipv6.conf.all.forwarding: "1"
   kernel.unprivileged_userns_clone: "1"
 
-terrarium_hardening_os_firewall: false
 terrarium_hardening_manage_ufw: false
 terrarium_hardening_ssh_permit_root_login: "prohibit-password"
 terrarium_hardening_ssh_server_password_login: false

@@ -38,21 +38,67 @@ Useful flags:
 ```bash
 bun run tests/integration/index.ts --suite full --only full
 bun run tests/integration/index.ts --suite smoke --keep-on-failure
-bun run tests/integration/index.ts --cleanup-only
+TERRARIUM_INTEGRATION_OUTPUT_DIR=tests/integration/output/my-run bun run tests/integration/index.ts --cleanup-only
 ```
+
+The GitHub Actions full workflow checks S3 conditional writes and manifest
+readback in its own temporary prefix before provisioning any hosts. Dispatch
+it with `only=s3` for that check alone. The runner removes its test objects
+after the probe. Full runs also check the installed CLI on both Ubuntu versions.
+
+All cloud workflows share three two-server allocations across branches. Each
+Ubuntu version has a smoke allocation, and the two post-smoke jobs take turns
+using the third. Let an active run finish cleanup. GitHub can replace a pending
+job if another run requests the same allocation. Local runs and resources
+retained for debugging also count against the provider quota.
 
 Flags:
 
 - `--suite smoke|full` selects the smoke or full suite.
 - `--only <scenario>` narrows execution to the named scenario. The full suite
   registers `smoke` first and `full` second, so `--suite full --only full`
-  runs only the slower after-smoke coverage.
+  runs only the slower after-smoke coverage. Invalid names fail before any cloud calls.
 - `--keep-on-failure` leaves infrastructure in place after a failure so you can
   inspect the host directly.
 - `--reuse-infra` enables reuse hooks where a provider supports them.
-- `--release-preflight` marks the run as a release-preflight invocation.
+- `--release-preflight` requires a signed release candidate. It never compiles
+  a replacement when the candidate is unavailable.
 - `--cleanup-only` reads the existing output manifest and tears down resources
-  without provisioning a new run.
+  without provisioning a new run. Failed deletes return a nonzero exit status
+  and remain in the manifest. Retry with the same output directory.
+
+Pinned IP addresses only change DNS resolution. The HTTP and browser checks
+still require a valid TLS certificate for each public name.
+
+The two cluster members share the seed's LXD hostname. IP-encoded DNS sends
+HTTP-01 challenges only to the seed, so public certificate issuance is checked
+on the seed before and after joining. The other member creates a temporary
+self-signed certificate for that same hostname. Only its public certificate
+reaches the runner, where the joiner's UI and API probes use curl's `--cacert`
+and `--resolve`. Both probes still verify the hostname. The harness removes
+the certificate, key and Traefik fixture after the probes. System trust stores
+are unchanged. Deployments with shared names need a certificate strategy that
+works on every ingress member.
+
+## Release preflight
+
+Tag pushes and manual dispatches from the default branch resolve a release tag
+to a commit reachable from that branch. A signed candidate contains the pinned
+installer, Linux x64 and arm64 ZIPs, `SHA256SUMS` and a Sigstore bundle.
+Each ZIP carries its tag, commit, architecture and runtime requirements.
+Native runners verify both binaries and install the vendored wheels offline
+on Ubuntu 24.04 and 26.04. The cloud matrix uses its configured architecture
+(x64 by default). The smoke replica installs the previous stable release,
+then tests the previously installed updater against the signed ZIP on Ubuntu
+24.04 and the candidate's `install.sh --update` on 26.04. The other hosts install the
+candidate directly. The publish job rechecks the tag and the original manifest
+digest and publishes these files without rebuilding.
+
+The release workflow sets `TERRARIUM_RELEASE_DIR`, `TERRARIUM_VERSION`,
+`TERRARIUM_REVISION` and `TERRARIUM_PREVIOUS_VERSION`. The directory must
+contain the original signed assets. For ordinary local cloud runs, install
+`zip`, Python 3 and pip alongside Bun. Both paths package only Git-tracked
+Ansible files and use the same runtime requirements.
 
 ## Smoke vs Full
 
@@ -77,7 +123,7 @@ moving a workload away.
 By default the harness loads `tests/integration/.env` before reading the process
 environment. Set `TERRARIUM_INTEGRATION_ENV_FILE` to point at another env file.
 
-Required:
+For local runs provide these variables. The cloud workflows generate a fresh SSH key pair per job and do not require stored SSH keys.
 
 - `HCLOUD_TOKEN`
 - `HCLOUD_LOCATION`
@@ -139,15 +185,20 @@ mount and reads it from an LXD container.
 
 ## Output
 
-Each run writes logs, screenshots, and collected host artifacts to:
+Each run stores its private manifest, operation logs and browser screenshots locally in
 
 ```text
 tests/integration/output/<run-slug>/
 ```
 
 The resource manifest in that directory is also what `--cleanup-only` uses.
-Successful runs clean resources automatically. Failed runs also try to collect
-host artifacts before teardown unless `--keep-on-failure` is set.
+Successful runs clean resources automatically. Treat the entire run directory
+as sensitive. CI uploads only `diagnostics/*.json` on failure for three days.
+These files contain fixed probe names, elapsed time and exit status. A null
+status indicates a transport exception. Host configuration, logs, databases,
+key material, command arguments and screenshots are excluded. To inspect raw
+installer logs, run locally with `--keep-on-failure` and connect directly to
+the retained host. Run `--cleanup-only` with the same output directory afterward.
 
 ## Linux VM integration
 

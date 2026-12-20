@@ -17,184 +17,47 @@ const DEFAULT_FISH_COMPLETION_DIR = "/usr/share/fish/vendor_completions.d";
 const DEFAULT_PROFILE_D_DIR = "/etc/profile.d";
 const DEFAULT_BIN_DIR = "/usr/local/bin";
 
-const commands = [
-  "install",
-  "status",
-  "backup",
-  "reconfigure",
-  "update",
-  "launch",
-  "image",
-  "exec",
-  "config",
-  "cluster",
-  "proxy",
-  "mount",
-  "idp",
-  "set",
-  "completion"
-];
+type Registry = ReadonlyArray<{ name: string; options: ReadonlyArray<{ rawName: string }> }>;
+
+function commandSpec(registry: Registry) {
+  const commands = registry.map(command => command.name);
+  const optionGroups = registry.map(({ name, options }) => ({
+    name, options: [...new Set(options.flatMap(option => option.rawName.match(/(?:^|\s|,)(--?[a-zA-Z][a-zA-Z0-9-]*)/g)?.map(flag => flag.replace(/^[ ,]+/, "")) ?? []))]
+  }));
+  return { commands, optionGroups };
+}
+type Spec = ReturnType<typeof commandSpec>;
 
 const actions: Record<string, string[]> = {
-  backup: ["list", "export", "replicate", "restore"],
+  backup: ["list", "coverage", "export", "replicate", "restore", "retained", "retire", "verify", "snapshot"],
   image: ["create", "list", "launch", "delete"],
   config: ["import", "export"],
   cluster: ["status", "init", "invite", "token", "join", "evacuate", "restore", "move", "remove", "ovn"],
   proxy: ["sync"],
+  storage: ["plan", "verify"],
+  workload: ["renew", "fork", "expire"],
+  preview: ["plan", "create", "remove"],
+  plan: ["install", "join", "reconfigure", "update", "proxy", "restore"],
   mount: ["add", "attach", "remove", "list"],
   idp: ["sync", "status", "logs", "backup", "restore"],
   set: ["domains", "emails", "idp", "dns", "s3", "syncoid"],
   completion: ["bash", "zsh", "fish", "all"]
 };
 
-const optionGroups: Record<string, string[]> = {
-  install: [
-    "--non-interactive",
-    "--yes",
-    "--ref",
-    "--email",
-    "--acme-email",
-    "--domain",
-    "--manage-domain",
-    "--proxy-domain",
-    "--lxd-domain",
-    "--idp",
-    "--idp-provider",
-    "--admin-group",
-    "--oidc",
-    "--oidc-client",
-    "--oidc-secret",
-    "--oidc-secret-file",
-    "--lxd-oidc-client",
-    "--lxd-oidc-secret",
-    "--lxd-oidc-secret-file",
-    "--auth-domain",
-    "--zitadel-admin-email",
-    "--logto-admin-email",
-    "--logto-admin-username",
-    "--generate-root-pwd",
-    "--root-pwd-file",
-    "--storage-mode",
-    "--storage-source",
-    "--storage-size",
-    "--enable-s3",
-    "--s3-endpoint",
-    "--s3-bucket",
-    "--s3-region",
-    "--s3-prefix",
-    "--s3-access-key",
-    "--s3-secret-key",
-    "--s3-secret-key-file",
-    "--enable-syncoid",
-    "--syncoid-target",
-    "--syncoid-target-dataset",
-    "--syncoid-ssh-key"
-  ],
-  backup: ["--source", "--instance", "--at", "--as-new"],
-  update: ["--ref", "--skip-reconfigure", "--non-interactive"],
-  launch: [
-    "--vm", "--target", "--wait", "--timeout", "--var", "--vars",
-    "--profile",
-    "--disk",
-    "--memory",
-    "--cpu",
-    "--requirements",
-    "--playbook",
-    "--role",
-    "--docker-compose",
-    "--cloud-init",
-    "--proxy"
-  ],
-  image: ["--snapshot", "--live", "--reuse", "--vm", "--target", "--wait", "--timeout", "--profile", "--disk", "--memory", "--cpu", "--proxy", "--requirements", "--playbook", "--role", "--docker-compose", "--cloud-init", "--var", "--vars"],
-  exec: ["--root", "--user"],
-  cluster: [
-    "--member",
-    "--address",
-    "--token",
-    "--storage-pool",
-    "--network",
-    "--parent",
-    "--central-addresses",
-    "--peer-cidr",
-    "--wireguard",
-    "--wireguard-cidr",
-    "--wireguard-port",
-    "--wireguard-endpoint",
-    "--expires-at",
-    "--target",
-    "--move",
-    "--force",
-    "--yes",
-    "--skip-export",
-    "--skip-reconfigure"
-  ],
-  mount: [
-    "-p",
-    "--password",
-    "--password-file",
-    "--uid",
-    "--gid",
-    "--file-mode",
-    "--dir-mode",
-    "--seal",
-    "--container",
-    "--instance",
-    "--container-path",
-    "--instance-path",
-    "--device"
-  ],
-  idp: ["--source", "--at", "--as-new", "--lines"],
-  set: [
-    "--manage-domain",
-    "--proxy-domain",
-    "--lxd-domain",
-    "--auth-domain",
-    "--email",
-    "--acme-email",
-    "--zitadel-admin-email",
-    "--logto-admin-email",
-    "--logto-admin-username",
-    "--provider",
-    "--idp-provider",
-    "--admin-group",
-    "--oidc",
-    "--oidc-client",
-    "--oidc-secret",
-    "--oidc-secret-file",
-    "--lxd-oidc-client",
-    "--lxd-oidc-secret",
-    "--lxd-oidc-secret-file",
-    "--s3-endpoint",
-    "--s3-bucket",
-    "--s3-region",
-    "--s3-prefix",
-    "--s3-access-key",
-    "--s3-secret-key",
-    "--s3-secret-key-file",
-    "--syncoid-target",
-    "--syncoid-target-dataset",
-    "--syncoid-ssh-key",
-    "--enable",
-    "--disable"
-  ]
-};
-
-export function commandCompletionCandidates(prefix: string): string[] {
-  return commands.filter((command) => command.startsWith(prefix));
-}
 
 function words(values: string[]): string {
   return values.join(" ");
 }
 
-export function completionScript(shell: CompletionShell): string {
+export function completionScript(shell: CompletionShell, registry: Registry): string {
+  const spec = commandSpec(registry);
   if (shell === "bash") {
-    return bashCompletion();
+    return bashCompletion(spec);
   }
   if (shell === "zsh") {
-    return zshCompletion();
+    return zshCompletion(spec);
   }
-  return fishCompletion();
+  return fishCompletion(spec);
 }
 
 function pathEnv(): string[] {
@@ -326,9 +189,9 @@ function replaceSymlink(path: string, target: string): void {
   symlinkSync(target, path);
 }
 
-function installCompletionScript(shell: CompletionShell): CompletionInstallResult {
+function installCompletionScript(shell: CompletionShell, registry: Registry): CompletionInstallResult {
   const primaryPath = completionPath(shell, "terrariumctl");
-  writeFile(primaryPath, completionScript(shell));
+  writeFile(primaryPath, completionScript(shell, registry));
 
   if (managedTrmAliasExists()) {
     replaceSymlink(completionPath(shell, "trm"), primaryPath);
@@ -341,17 +204,17 @@ function installCompletionScript(shell: CompletionShell): CompletionInstallResul
   return { shell, installed: true, path: primaryPath };
 }
 
-export function installCompletionScripts(shell: CompletionInstallShell): CompletionInstallResult[] {
+export function installCompletionScripts(shell: CompletionInstallShell, registry: Registry): CompletionInstallResult[] {
   const shells: CompletionShell[] = shell === "all" ? ["bash", "zsh", "fish"] : [shell];
   return shells.map((candidate) => {
     if (shell === "all" && !shellIsAvailable(candidate)) {
       return { shell: candidate, installed: false, reason: `${candidate} is not installed` };
     }
-    return installCompletionScript(candidate);
+    return installCompletionScript(candidate, registry);
   });
 }
 
-function bashCompletion(): string {
+function bashCompletion({ commands, optionGroups }: Spec): string {
   return `# terrariumctl bash completion
 _terrariumctl_complete() {
   local cur command
@@ -361,16 +224,7 @@ _terrariumctl_complete() {
 
   if [[ "\${cur}" == -* ]]; then
     case "\${command}" in
-      install) COMPREPLY=( $(compgen -W "${words(optionGroups.install)} --help" -- "\${cur}") ) ;;
-      backup) COMPREPLY=( $(compgen -W "${words(optionGroups.backup)} --help" -- "\${cur}") ) ;;
-      update) COMPREPLY=( $(compgen -W "${words(optionGroups.update)} --help" -- "\${cur}") ) ;;
-      launch) COMPREPLY=( $(compgen -W "${words(optionGroups.launch)} --help" -- "\${cur}") ) ;;
-      image) COMPREPLY=( $(compgen -W "${words(optionGroups.image)} --help" -- "\${cur}") ) ;;
-      exec) COMPREPLY=( $(compgen -W "${words(optionGroups.exec)} --help" -- "\${cur}") ) ;;
-      cluster) COMPREPLY=( $(compgen -W "${words(optionGroups.cluster)} --help" -- "\${cur}") ) ;;
-      mount) COMPREPLY=( $(compgen -W "${words(optionGroups.mount)} --help" -- "\${cur}") ) ;;
-      idp) COMPREPLY=( $(compgen -W "${words(optionGroups.idp)} --help" -- "\${cur}") ) ;;
-      set) COMPREPLY=( $(compgen -W "${words(optionGroups.set)} --help" -- "\${cur}") ) ;;
+${optionGroups.map(({name, options}) => `      ${name}) COMPREPLY=( $(compgen -W "${words(options)} --help" -- "\${cur}") ) ;;`).join("\n")}
       *) COMPREPLY=( $(compgen -W "--help --version" -- "\${cur}") ) ;;
     esac
     return 0
@@ -382,15 +236,7 @@ _terrariumctl_complete() {
       ;;
     2)
       case "\${command}" in
-        backup) COMPREPLY=( $(compgen -W "${words(actions.backup)}" -- "\${cur}") ) ;;
-        image) COMPREPLY=( $(compgen -W "${words(actions.image)}" -- "\${cur}") ) ;;
-        config) COMPREPLY=( $(compgen -W "${words(actions.config)}" -- "\${cur}") ) ;;
-        cluster) COMPREPLY=( $(compgen -W "${words(actions.cluster)}" -- "\${cur}") ) ;;
-        proxy) COMPREPLY=( $(compgen -W "${words(actions.proxy)}" -- "\${cur}") ) ;;
-        mount) COMPREPLY=( $(compgen -W "${words(actions.mount)}" -- "\${cur}") ) ;;
-        idp) COMPREPLY=( $(compgen -W "${words(actions.idp)}" -- "\${cur}") ) ;;
-        set) COMPREPLY=( $(compgen -W "${words(actions.set)}" -- "\${cur}") ) ;;
-        completion) COMPREPLY=( $(compgen -W "${words(actions.completion)}" -- "\${cur}") ) ;;
+${Object.entries(actions).map(([name, items]) => `        ${name}) COMPREPLY=( $(compgen -W "${words(items)}" -- "\${cur}") ) ;;`).join("\n")}
       esac
       ;;
     3)
@@ -414,7 +260,7 @@ complete -F _terrariumctl_complete trm
 `;
 }
 
-function zshCompletion(): string {
+function zshCompletion({ commands, optionGroups }: Spec): string {
   return `#compdef terrariumctl trm
 
 _terrariumctl() {
@@ -427,19 +273,7 @@ _terrariumctl() {
   fi
 
   case "$words[2]" in
-    backup) actions=(${words(actions.backup)}); opts=(${words(optionGroups.backup)}) ;;
-    image) actions=(${words(actions.image)}); opts=(${words(optionGroups.image)}) ;;
-    config) actions=(${words(actions.config)}) ;;
-    cluster) actions=(${words(actions.cluster)}); opts=(${words(optionGroups.cluster)}) ;;
-    proxy) actions=(${words(actions.proxy)}) ;;
-    mount) actions=(${words(actions.mount)}); opts=(${words(optionGroups.mount)}) ;;
-    idp) actions=(${words(actions.idp)}); opts=(${words(optionGroups.idp)}) ;;
-    set) actions=(${words(actions.set)}); opts=(${words(optionGroups.set)}) ;;
-    completion) actions=(${words(actions.completion)}) ;;
-    install) opts=(${words(optionGroups.install)}) ;;
-    update) opts=(${words(optionGroups.update)}) ;;
-    launch) opts=(${words(optionGroups.launch)}) ;;
-    exec) opts=(${words(optionGroups.exec)}) ;;
+${optionGroups.map(({name, options}) => `    ${name}) actions=(${words(actions[name] ?? [])}); opts=(${words(options)}) ;;`).join("\n")}
   esac
 
   if [[ "$PREFIX" == -* ]]; then
@@ -469,14 +303,14 @@ _terrariumctl "$@"
 `;
 }
 
-function fishCompletion(): string {
+function fishCompletion({ commands, optionGroups }: Spec): string {
   const lines = ["# terrariumctl fish completion"];
   for (const command of ["terrariumctl", "trm"]) {
     lines.push(`complete -c ${command} -f -n "__fish_use_subcommand" -a "${words(commands)}"`);
     for (const [rootCommand, rootActions] of Object.entries(actions)) {
       lines.push(`complete -c ${command} -f -n "__fish_seen_subcommand_from ${rootCommand}" -a "${words(rootActions)}"`);
     }
-    for (const [rootCommand, options] of Object.entries(optionGroups)) {
+    for (const { name: rootCommand, options } of optionGroups) {
       for (const option of options) {
         if (option.startsWith("--")) {
           lines.push(`complete -c ${command} -f -n "__fish_seen_subcommand_from ${rootCommand}" -l ${option.replace(/^--/, "")}`);

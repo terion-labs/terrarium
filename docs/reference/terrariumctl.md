@@ -2,18 +2,46 @@
 
 `terrariumctl` (or its shortcut alias `trm`) is the primary command-line tool for managing your Terrarium server. It handles installation, status checks, reconfiguration, proxy syncing, IDP syncing, backup exports, and restores.
 
+## Review a change
+
+Use `trm plan` on the host where you intend to apply a change. It reads the current inventory and prints the impact, recovery limits and a host-specific ID. Add `--json` for automation. Review the result, then pass its `id` to the matching command with the same options.
+
+```bash
+trm plan reconfigure --skip-hardening --json
+# Set PLAN_ID to the reviewed id.
+trm reconfigure --skip-hardening --expect-plan "${PLAN_ID:?set the reviewed plan ID}"
+```
+
+| Plan operation | Apply command | What to review |
+| --- | --- | --- |
+| `install` | `trm install` | Actual storage target, extent or file size and `--joiner`. Use the same storage options. This check covers allocation and member mode only. The installer can prepare packages before this check. |
+| `join` | `trm cluster join` | Empty storage, pool identity, address and membership replacement. Use the same token and WireGuard bundle in private. Keep them out of CI logs and shell history. |
+| `update` | `trm update` | Use a specific release with `--ref`. The plan binds the requested version. The updater verifies bundle provenance separately. |
+| `reconfigure` | `trm reconfigure` | Pool, management endpoints and whether to apply host hardening. |
+| `proxy` | `trm proxy sync` | Listener additions and removals, managed authentication and backend changes. The sync checks its plan while holding the proxy lock. |
+| `restore` | `trm backup restore` | Choose `--instance`, optional `--at` and `--as-new` for a private copy. Local and versioned S3 restores recheck the selected components under the backup lock. Legacy S3 restores need manual review. |
+
+Plan IDs detect changed inputs. They confer no access and leave normal confirmation prompts in place. Available space can change between review and execution. Leave room for staging, retain a tested backup before upgrades and keep a console session available for networking changes. A plan cannot predict every Ansible task or reserve resources.
+
 ## Top-Level Commands
 
 | Command | Arguments | Defaults | Meaning |
 | --- | --- | --- | --- |
 | `terrariumctl install` | optional flags, see below | interactive mode | Installs or bootstraps Terrarium on the current host, including preflight verification for external OIDC and S3 when enabled. |
-| `terrariumctl status` | none | n/a | Shows Terrarium service status, management endpoints, IDP mode, admin group, and the oauth2-proxy state. |
+| `trm plan` | operation and optional `--json` | read only | Reviews a proposed change. |
+| `trm doctor` | optional `--json` | local checks | Checks services, storage, TLS, configuration and backup coverage. Exit 2 indicates a failed or unknown check. |
+| `trm inspect` | name and optional `--json` | local member | Reports workload limits, usage, routes and recovery coverage. |
+| `terrariumctl status` | optional `--json` | n/a | Shows Terrarium service status, management endpoints, IDP mode, admin group, and the oauth2-proxy state. |
 | `terrariumctl launch` | required: image and instance name; optional provisioning flags | normal LXD launch with optional generated cloud-init | Launches an LXD container, optionally applying resource limits, generated Ansible/Docker Compose provisioning, and a Terrarium `user.proxy` label. |
 | `terrariumctl image create` | required: instance and image alias; optional: `--snapshot`, `--live`, `--reuse` | creates a temporary snapshot and sanitized image | Publishes a reusable golden LXD image from a container or snapshot without carrying published-route proxy config into the image. |
 | `terrariumctl image launch` | required: image alias and new instance name; optional launch flags | same as `terrariumctl launch` | Launches a new container from a Terrarium golden image. |
 | `terrariumctl image list/delete` | optional image alias for delete | n/a | Lists or removes local LXD images. |
 | `terrariumctl exec` | required: instance name; optional command after `--`, `--root`, `--user` | `terrarium` login shell | Opens a shell or runs a command inside a container as the non-root `terrarium` user by default. |
-| `terrariumctl backup list` | none | n/a | Lists local ZFS snapshots and, when enabled, S3 manifests. |
+| `terrariumctl backup list` | optional `--instance` | all | Lists local restore sets and S3 manifests. |
+| `terrariumctl backup snapshot` | `--instance`, optional paired `--before` and `--after` guest paths | no hooks | Takes a manual snapshot. |
+| `terrariumctl backup verify` | `--instance`, optional `--source`, `--at`, `--level`, `--max-age` and `--check` | local catalog | [Rehearses recovery](../operations/backups-and-restore.md#verify-recovery) up to catalog, stream, boot or application level. |
+| `terrariumctl backup retained` | none | n/a | Lists previous disks from successful replacements. |
+| `terrariumctl backup retire` | `--instance`, `--at` with exact retained dataset | asks for confirmation | Removes the previous disk set after checking ownership and boot status. |
 | `terrariumctl backup export` | none | n/a | Uploads the current incremental ZFS backup chain to configured S3 storage. |
 | `terrariumctl backup restore` | required: `--instance`; optional: `--source`, `--at`, `--as-new` | `--source local`, latest restore point, in-place restore | Restores an instance either in place by default or as a new instance when `--as-new` is provided. |
 | `terrariumctl reconfigure` | none | n/a | Re-runs the local Ansible reconciliation using the saved config. |
@@ -47,6 +75,8 @@
 | `terrariumctl completion` | `bash`, `zsh`, `fish`, or `all install` | print script unless `install` is used | Prints or installs shell completion. Install/update also refresh completion for detected shells automatically. |
 
 ## launch
+
+Use `--owner`, `--purpose` and `--ttl 2h` for leased guests. Use `--egress none` for an offline guest. Launch and image launch support `--resume ID` for incomplete provisioning. See [temporary workloads and previews](../operations/workloads.md) for `workload renew`, `workload expire`, `workload fork` and `preview plan|create|remove`.
 
 `trm launch` wraps `lxc launch` and adds Terrarium provisioning shortcuts. Basic LXD-style launches work as expected:
 
@@ -189,9 +219,10 @@ trm image delete golden-web
 | `--logto-admin-username` | username | no | `terrarium_admin` for local Logto | Sets the bootstrap admin username for self-hosted Logto. Whitespace and control characters are rejected. |
 | `--generate-root-pwd` | none | yes in non-interactive mode when root has no usable local password unless `--root-pwd-file` is passed; no otherwise | none | Generates a strong Cockpit root password and saves it to `/etc/terrarium/secrets/cockpit_root_password` with root-only permissions. |
 | `--root-pwd-file` | path | yes in non-interactive mode when root has no usable local password unless `--generate-root-pwd` is passed; no otherwise | none | Reads the Cockpit root password from a local file. |
-| `--storage-mode` | `disk`, `partition`, or `file` | yes in non-interactive mode; no in interactive mode | prompted or auto-selected in interactive mode | Selects how the LXD ZFS pool is created. |
-| `--storage-source` | path or `auto` | yes for `disk` and `partition` in non-interactive installs; no in interactive mode | prompted when needed in interactive mode | Sets the source disk or partition for `disk` or `partition` mode, or uses `auto` to pick the largest valid target. |
-| `--storage-size` | size string | only for `file` mode when overriding the default | `64G` in interactive prompts and non-interactive fallback | Sets the size of the file-backed ZFS pool for `file` mode. |
+| `--joiner` | none | optional | disabled | Prepare an empty member for cluster join. Identity, domain and backup settings come from the cluster. |
+| `--storage-mode` | `disk`, `partition`, or `file` | yes in non-interactive mode; no in interactive mode | prompted in interactive mode | Selects how the LXD ZFS pool is created. |
+| `--storage-source` | path or `auto` | yes for `disk` and `partition` in non-interactive installs; no in interactive mode | prompted when needed in interactive mode | Sets the source disk or partition for `disk` or `partition` mode, or uses `auto` only when exactly one eligible blank disk exists. Both modes require `--yes` in unattended installs. |
+| `--storage-size` | size string | optional | `64G` for files, all free space for new partitions | Sets the size of a new file or partition. Minimum 256 MiB. |
 | `--enable-s3` | none | no | disabled | Enables S3-backed archive exports. |
 | `--s3-endpoint` | URL | only when using a custom S3-compatible provider | `https://s3.amazonaws.com` when omitted | Sets a custom S3-compatible API endpoint. |
 | `--s3-bucket` | bucket name | yes if `--enable-s3` is set | none | Sets the destination bucket for S3 exports. |
@@ -272,7 +303,7 @@ https://<public-host>[:container-port][/path][@auth[:group[,group...]][~callback
 http://<public-host>[:container-port][/path][@auth[:group[,group...]][~callback-host]]
 ```
 
-Use `https://` for normal public routes. It creates a HTTPS router with Let's Encrypt and redirects plain HTTP to HTTPS. Use `http://` only when you intentionally want a plain HTTP public route. The port is the port inside the container; the public listener is still 80/443. If the port is omitted, Terrarium targets container port `80`. A path, when present, is matched as a prefix. Query strings and fragments are not supported.
+Use `https://` for normal public routes. It creates a HTTPS router with Let's Encrypt and redirects plain HTTP to HTTPS. Use `http://` only when you intentionally want a plain HTTP public route. The port is the port inside the container; the public listener is still 80/443. If the port is omitted, Terrarium targets container port `80`. An explicit `https://app.example.com:443` forwards HTTP to guest port `443`. The scheme controls public TLS termination. A path, when present, is matched as a prefix. Query strings and fragments are not supported.
 
 Wildcard HTTPS hosts such as `https://*.example.com:8080` require DNS-01 ACME. Configure the single Traefik DNS provider with lego environment variable names:
 
@@ -317,7 +348,12 @@ Operational rules:
 - The container must have an IPv4 address on the Terrarium network, or a managed host-loopback proxy backend.
 - The service inside the container must listen on `0.0.0.0`, not only `127.0.0.1`.
 - Run `terrariumctl proxy sync` after changing labels, or wait for the automatic sync timer.
-- Duplicate HTTP host/path claims and duplicate TCP/UDP public ports are rejected during sync.
+- Ports must be between 1 and 65535. TCP ports 80, 443, 4180, 18080 and active route-auth listeners are reserved.
+- A public HTTPS route also claims its HTTP redirect. A second HTTP route with the same host and path conflicts. Duplicate callback paths and duplicate public ports for the same transport are also rejected.
+
+Sync validates the inventory and routes before changing devices. A missing guest address withdraws its routes until the guest gets an address. A failed inventory query leaves the previous configuration in place. The sync waits for protected-route listeners, publishes the files, then checks a generation-specific [Traefik ping route](https://doc.traefik.io/traefik/v3.4/operations/ping/) on loopback before retiring old devices. A failed restart or readiness check restores the previous files and schedules another restart on the next sync. Failed firewall deletions stay recorded for retry.
+
+After a failure, inspect `journalctl -u terrarium-traefik-sync.service`, correct the cause, and rerun `terrariumctl proxy sync`. Prepared devices or authentication services may remain until the next successful sync.
 
 ## exec
 
@@ -573,7 +609,7 @@ they are no longer the only control protecting `6641/tcp` and `6642/tcp`.
 
 | Flag | Argument | Required | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `--source` | `local` or `s3` | no | `local` | Chooses whether restore data comes from local ZFS snapshots or from S3 manifests and streams. |
+| `--source` | `local`, `s3` or `s3-legacy` | no | `local` | Selects local ZFS, versioned S3 or older container-only S3 manifests. |
 | `--instance` | instance name | yes | none | Names the source instance to restore from. |
 | `--at` | snapshot fragment or timestamp | no | latest local snapshot or latest S3 manifest chain | Selects the restore point to match. |
 | `--as-new` | new instance name | no | in-place restore | Restores into a new dataset and then hands off into interactive `lxd recover`. |
@@ -771,3 +807,11 @@ S3 verification notes:
 Use `--instance` and `--instance-path` for mount commands. The historical `--container` and `--container-path` spellings remain aliases and cannot conflict. `backup replicate` runs the configured Syncoid complete-set export now. `backup list` includes both local dataset types and versioned S3 backup IDs; pass a full ID to `--at` when an old name has multiple backup identities.
 
 `status` reports local VM capability, workload counts, ingress helper state, and last backup service results. See the [VM guide](../getting-started/virtual-machines.md) for UI creation, readiness diagnostics, routing, sharing, and recovery.
+
+## Operational checks
+
+Run `trm status --json` for a version 1 document. It includes the local member, services, management endpoints, workload limits and backup freshness. A null workload list means the inventory could not be read. An empty list means no workloads were found. Unavailable service states are reported as unknown.
+
+Use `trm inspect NAME --json` for one local workload. The report omits user data and credentials. A published label shows intent. Check routing and application health separately.
+
+`trm doctor --json` returns version 1 and a list of checks with name, status and a suggested command when action is needed. It checks the pool, members, management TLS, services, backup records, route timer and the last applied configuration. Exit status 2 indicates a failed or unknown check. Exit status 1 indicates that the command could not run. These commands do not change the host.

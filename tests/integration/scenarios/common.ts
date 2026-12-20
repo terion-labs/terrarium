@@ -1,9 +1,11 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { createHash, randomUUID, randomBytes } from "node:crypto";
+import { attestationFile } from "../../../scripts/release";
 import { IntegrationContext } from "../context";
 import type { ExternalOidcFixture, IntegrationIdpProvider, ManagedHost, VolumeRecord } from "../types";
+import { lastTaskLocation } from "../remote/task-location";
 import { SshHost } from "../remote/ssh";
 import { expectHttpBodyContains, readHttpsResponse, waitForHttpStatusResolved, type HttpsResponse } from "../assertions/http";
 import { expectLxdUi, expectManagementSurfaces, expectManagementUi, expectProtectedRouteMatrix } from "../assertions/browser";
@@ -16,7 +18,7 @@ type HostProvisionOptions = {
 };
 
 type InstallOptions = {
-  idpMode: "local" | "oidc";
+  idpMode: "local" | "oidc" | "joiner";
   storageMode: "disk" | "partition" | "file";
   storageSource?: string;
   storageSize?: string;
@@ -43,32 +45,12 @@ type InstallOptions = {
 const LXD_API_POLL_TIMEOUT_MS = 90 * 1000;
 const LXD_API_VERIFY_TIMEOUT_MS = 2 * 60 * 1000;
 
-const DETACHED_COMMAND_LOG_TAIL_LINES = 200;
-const DETACHED_COMMAND_LOG_TAIL_MAX_CHARS = 64 * 1024;
-const DETACHED_COMMAND_LOG_TAIL_REFRESH_MS = 30 * 1000;
-
-type DetachedCommandWaitOptions = {
-  localTailPath?: string;
-};
-
 function baseEmail(ctx: IntegrationContext): string {
   return `terrarium+${ctx.config.slug}@${ctx.config.ipDnsDomain}`;
 }
 
-function localInstallRootPassword(ctx: IntegrationContext): string {
-  return `Terrarium!${ctx.config.slug}`;
-}
-
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function repoArchiveRemotePath(localArchivePath: string): string {
-  return `/root/${basename(localArchivePath)}`;
-}
-
-function binaryRemotePath(): string {
-  return "/root/terrarium-bundle/dist/terrariumctl";
 }
 
 function remoteCtl(command: string): string {
@@ -153,13 +135,55 @@ export async function provisionHost(context: IntegrationContext, options: HostPr
   return host;
 }
 
-/** Uploads the current working tree and the Linux test binary to a remote host. */
+const remoteBundle = "/root/terrarium-bundle";
+
+/** Preflight exercises install.sh. Development runs use the same ZIP layout unsigned. */
 export async function stageBundleOnHost(context: IntegrationContext, ssh: SshHost): Promise<void> {
-  await ssh.exec("mkdir -p /root/terrarium-bundle/dist /root/terrarium-src");
-  await ssh.copyTo(context.linuxBinaryPath, binaryRemotePath());
-  await ssh.copyTo(context.sourceArchivePath, repoArchiveRemotePath(context.sourceArchivePath));
-  await ssh.exec(`rm -rf /root/terrarium-src/* && tar -xzf ${repoArchiveRemotePath(context.sourceArchivePath)} -C /root/terrarium-src`);
-  await ssh.exec(`chmod 755 ${binaryRemotePath()}`);
+  await ssh.exec(`install -d -m 0700 ${remoteBundle}`);
+  const files = context.candidate ? [context.bundle, "install.sh", "SHA256SUMS", attestationFile] : [context.bundle];
+  for (const name of files) await ssh.copyTo(join(context.bundleDir, name), `${remoteBundle}/${name}`);
+  if (!context.candidate) {
+    await ssh.exec(`cd ${remoteBundle} && python3 -m zipfile -e ${context.bundle} . && chmod 755 dist/terrariumctl && rm ${context.bundle}`);
+    return;
+  }
+  const checks = await Promise.all(["install.sh", "SHA256SUMS"].map(async name => {
+    const digest = createHash("sha256").update(await Bun.file(join(context.bundleDir, name)).bytes()).digest("hex");
+    return `${digest}  ${name}`;
+  }));
+  await ssh.exec(`cd ${remoteBundle} && printf '%s\\n' ${checks.map(shellArg).join(" ")} | sha256sum -c -`);
+}
+
+export function installCommand(context: Pick<IntegrationContext, "candidate" | "config" | "bundle">, host: ManagedHost, args: string[]): string {
+  const release = context.candidate;
+  if (!release) {
+    return `TERRARIUM_BUNDLE_DIR=${remoteBundle} ${remoteBundle}/dist/terrariumctl install ${args.join(" ")}`;
+  }
+  const bootstrap = `bash ${remoteBundle}/install.sh`;
+  const candidate = `TERRARIUM_RELEASE_DIR=${remoteBundle} TERRARIUM_REVISION=${release.revision} ${bootstrap} --ref ${release.tag}`;
+  const checkVersion = (tag: string) => `[[ "$(/usr/local/bin/terrariumctl --version)" == "terrariumctl/${tag} "* ]]`;
+  const commands: string[] = [];
+  if (host.label !== "replica") {
+    commands.push(`${candidate} ${args.join(" ")}`);
+  } else {
+    commands.push(`${bootstrap} --ref ${release.previous} ${args.join(" ")}`, checkVersion(release.previous));
+    if (context.config.hcloudImage === "ubuntu-24.04") {
+      // Exercise the installed updater with its previous Python pins. The
+      // public bootstrap invokes the incoming binary, so it cannot test this.
+      const zip = shellArg(context.bundle);
+      const repository = "terion-labs/terrarium";
+      commands.push(
+        `cd ${remoteBundle}`,
+        `gh attestation verify ${zip} --bundle ${attestationFile} -R ${repository} --signer-workflow ${repository}/.github/workflows/release.yml`,
+        "sha256sum -c --ignore-missing SHA256SUMS",
+        `unzip -q ${zip} -d upgrade`,
+        `python3 -c 'import json,sys; r=json.load(open("upgrade/release.json")); sys.exit(r["tag"]!="${release.tag}" or r["revision"]!="${release.revision}")'`,
+        `TERRARIUM_BUNDLE_DIR=${remoteBundle}/upgrade /usr/local/bin/terrariumctl update --ref ${release.tag}`
+      );
+    } else {
+      commands.push(`${candidate} --update`);
+    }
+  }
+  return [...commands, checkVersion(release.tag)].join(" && ");
 }
 
 /** Runs the Terrarium installer non-interactively on a remote host. */
@@ -167,26 +191,22 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
   const ssh = context.ssh(host);
   await stageBundleOnHost(context, ssh);
   const secretFiles: string[] = [];
-  let storageSource = options.storageSource;
-  if (!storageSource && options.storageMode === "disk") {
-    storageSource = (
-      await ssh.exec(
-        "root_source=$(findmnt -n -o SOURCE /); root_disk=$(lsblk -no PKNAME \"$root_source\" 2>/dev/null | sed 's|^|/dev/|'); lsblk -dpno NAME,TYPE | awk '$2 == \"disk\" { print $1 }' | grep -v \"^${root_disk}$\" | head -n 1"
-      )
-    ).trim();
-  }
+  const storageSource = options.storageSource || host.volume?.linuxDevice;
+  if (options.storageMode !== "file" && !storageSource) throw new Error("Missing attached volume ID for block storage");
 
   const args = [
-    `${binaryRemotePath()} install --non-interactive --yes`,
+    "--non-interactive --yes",
     `--domain ${shellArg(context.publicDns.rootDomain(host.server.ipv4))}`,
     `--email ${shellArg(options.email || baseEmail(context))}`,
     `--acme-email ${shellArg(options.acmeEmail || baseEmail(context))}`,
-    `--idp ${options.idpMode}`,
-    `--idp-provider ${shellArg(context.config.idpProvider)}`,
+    ...(options.idpMode === "joiner" ? ["--joiner"] : [
+      `--idp ${options.idpMode}`,
+      `--idp-provider ${shellArg(context.config.idpProvider)}`
+    ]),
     `--storage-mode ${options.storageMode}`
   ];
   const rootPasswordPath = `/root/terrarium-install-${host.label}-root-password`;
-  await uploadSecretFile(ssh, rootPasswordPath, localInstallRootPassword(context));
+  await uploadSecretFile(ssh, rootPasswordPath, "Trm!" + randomBytes(30).toString("base64url"));
   secretFiles.push(rootPasswordPath);
   args.push(`--root-pwd-file ${shellArg(rootPasswordPath)}`);
 
@@ -204,7 +224,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     args.push(`--auth-domain ${shellArg(options.authDomain || host.domains.auth)}`);
     args.push(`--zitadel-admin-email ${shellArg(options.zitadelAdminEmail || baseEmail(context))}`);
     args.push(`--admin-group ${shellArg(options.adminGroup || "terrarium-admins")}`);
-  } else {
+  } else if (options.idpMode === "oidc") {
     args.push(`--admin-group ${shellArg(options.adminGroup || "terrarium-admins")}`);
     args.push(`--oidc ${shellArg(options.oidcIssuer || "")}`);
     args.push(`--oidc-client ${shellArg(options.oidcClientId || "")}`);
@@ -223,6 +243,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     }
   }
   if (options.enableS3) {
+    context.trackS3Writes();
     args.push("--enable-s3");
     args.push(`--s3-endpoint ${shellArg(context.config.s3Endpoint)}`);
     args.push(`--s3-bucket ${shellArg(context.config.s3Bucket)}`);
@@ -245,17 +266,14 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
   const remoteStatusPath = `/root/terrarium-install-${host.label}.exit`;
   const remoteLogPath = `/root/terrarium-install-${host.label}.log`;
   await ssh.exec(`rm -f ${shellArg(remoteScriptPath)} ${shellArg(remoteStatusPath)} ${shellArg(remoteLogPath)}`);
-  const installCommand = [
+  const command = [
     ...(secretFiles.length > 0 ? [`trap "rm -f ${secretFiles.map(shellArg).join(" ")}" EXIT`] : []),
-    `export TERRARIUM_REPO_URL=${shellArg("file:///root/terrarium-src")}`,
-    `export TERRARIUM_BUNDLE_DIR=${shellArg("/root/terrarium-bundle")}`,
-    args.join(" ")
+    installCommand(context, host, args)
   ].join(" && ");
-  await ssh.execDetached(installCommand, remoteScriptPath, remoteStatusPath, remoteLogPath);
-  await waitForDetachedCommand(ssh, remoteStatusPath, remoteLogPath, 45 * 60 * 1000, {
-    localTailPath: join(context.localArtifactsDir, `${basename(remoteLogPath)}.tail`)
-  });
-  await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm status >/dev/null");
+  await ssh.execDetached(command, remoteScriptPath, remoteStatusPath, remoteLogPath);
+  await waitForProvisioning(ssh, remoteStatusPath, remoteLogPath, 45 * 60 * 1000);
+  await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm storage verify >/dev/null");
+  if (options.idpMode !== "joiner") await ssh.exec("/usr/local/bin/trm status >/dev/null");
 }
 
 function terrariumConfigValue(config: string, key: string): string | undefined {
@@ -335,18 +353,19 @@ export function localAuthDiscoveryUrl(authDomain: string, provider: IntegrationI
 export async function waitForTerrariumPublicEndpoints(
   host: ManagedHost,
   includeAuth: boolean,
-  localIdpProvider: IntegrationIdpProvider
+  localIdpProvider: IntegrationIdpProvider,
+  probe = waitForHttpStatusResolved
 ): Promise<void> {
   if (includeAuth) {
     // Surface local IdP discovery/TLS readiness before oauth2-proxy turns those failures into 500s.
-    await waitForHttpStatusResolved(localAuthDiscoveryUrl(host.domains.auth, localIdpProvider), [200], {
+    await probe(localAuthDiscoveryUrl(host.domains.auth, localIdpProvider), [200], {
       timeoutMs: 300000,
       resolveIp: host.server.ipv4
     });
   }
-  await waitForHttpStatusResolved(`https://${host.domains.manage}`, [302, 303], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
-  await waitForHttpStatusResolved(`https://${host.domains.proxy}`, [302, 303], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
-  await waitForHttpStatusResolved(`https://${host.domains.lxd}`, [200, 302], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
+  await probe(`https://${host.domains.manage}`, [302, 303], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
+  await probe(`https://${host.domains.proxy}`, [302, 303], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
+  await probe(`https://${host.domains.lxd}`, [200, 302], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
 }
 
 /** Verifies the UI endpoints and auth gates for a Terrarium management surface. */
@@ -357,7 +376,7 @@ export async function verifyManagementUi(
 ): Promise<void> {
   const outputDir = join(context.localArtifactsDir, host.label, "browser");
   mkdirSync(outputDir, { recursive: true });
-  context.logger.info(`verify ${host.label} management UI as ${user.email}`);
+  context.logger.info(`verify ${host.label} management UI`);
   await expectManagementUi(`https://${host.domains.manage}`, `https://${host.domains.proxy}`, user as never, outputDir, {
     resolveIp: host.server.ipv4,
     resolveHosts: {
@@ -375,7 +394,7 @@ export async function verifyManagementSurfaces(
 ): Promise<void> {
   const outputDir = join(context.localArtifactsDir, host.label, "browser");
   mkdirSync(outputDir, { recursive: true });
-  context.logger.info(`verify ${host.label} management surfaces as ${user.email}`);
+  context.logger.info(`verify ${host.label} management surfaces`);
   await expectManagementSurfaces(
     `https://${host.domains.manage}`,
     `https://${host.domains.proxy}`,
@@ -393,16 +412,17 @@ export async function verifyManagementSurfaces(
 }
 
 /** Verifies the public LXD endpoint serves the real API over trusted TLS and does not expose trusted anonymous access. */
-export async function verifyLxdApi(host: ManagedHost, context?: IntegrationContext): Promise<void> {
+export async function verifyLxdApi(host: ManagedHost, context?: IntegrationContext, caCert?: string): Promise<void> {
   await withStepTimeout(`LXD API verification for ${host.label}`, LXD_API_VERIFY_TIMEOUT_MS, async () => {
     context?.logger.info(`verify ${host.label} LXD API`);
-    const response = await waitForLxdApiRootResponse(host);
+    const response = await waitForLxdApiRootResponse(host, { caCert });
     assertSafeLxdApiRootResponse(response, host.domains.lxd, host.domains.auth);
     context?.logger.info(`verified ${host.label} LXD API`);
   });
 }
 
 type LxdApiRootWaitOptions = {
+  caCert?: string;
   readResponse?: typeof readHttpsResponse;
   sleep?: typeof Bun.sleep;
   timeoutMs?: number;
@@ -418,6 +438,7 @@ export async function waitForLxdApiRootResponse(host: ManagedHost, options: LxdA
     try {
       response = await readResponse(`https://${host.domains.lxd}/1.0`, {
         resolveIp: host.server.ipv4,
+        caCert: options.caCert,
         headers: ["Accept: application/json"]
       });
     } catch (error) {
@@ -516,7 +537,7 @@ export async function verifyLxdUi(
 ): Promise<void> {
   const outputDir = join(context.localArtifactsDir, host.label, "lxd-browser");
   mkdirSync(outputDir, { recursive: true });
-  context.logger.info(`verify ${host.label} LXD UI as ${user.email}`);
+  context.logger.info(`verify ${host.label} LXD UI`);
   await expectLxdUi(`https://${host.domains.lxd}`, user as never, outputDir, {
     resolveIp: host.server.ipv4,
     resolveHosts: {
@@ -585,7 +606,7 @@ ${setupCommand}
     "700"
   );
   await host.execDetached(shellArg(setupScriptPath), setupRunnerPath, setupStatusPath, setupLogPath);
-  await waitForDetachedCommand(host, setupStatusPath, setupLogPath, 20 * 60 * 1000);
+  await waitForDetachedCommand(host, setupStatusPath, 20 * 60 * 1000);
 }
 
 /** Launches a small HTTP fixture through `trm launch` to verify generated cloud-init and launch-time proxy labels. */
@@ -667,7 +688,7 @@ echo '[launch-fixture] done ${containerName}'
     "700"
   );
   await host.execDetached(shellArg(setupScriptPath), setupRunnerPath, setupStatusPath, setupLogPath);
-  await waitForDetachedCommand(host, setupStatusPath, setupLogPath, 25 * 60 * 1000);
+  await waitForDetachedCommand(host, setupStatusPath, 25 * 60 * 1000);
 }
 
 /** Forces local snapshots, mutates container state, and verifies in-place restore. */
@@ -700,10 +721,18 @@ function readContainerFileCommand(containerName: string, path: string): string {
   ].join(" && ");
 }
 
-/** Verifies syncoid pushed the Terrarium dataset to the replica host. */
-export async function verifySyncoid(primary: SshHost, replica: SshHost, dataset: string): Promise<void> {
-  await primary.exec("systemctl start terrarium-syncoid.service");
-  await expectRemoteContains(replica, `zfs list -H -o name | grep -F ${shellArg(dataset)}`, dataset);
+/** Prove that the replica received this guest's new point, including its ZFS identity. */
+export async function verifySyncoid(primary: SshHost, replica: SshHost, dataset: string, instance: string): Promise<void> {
+  const point = `syncoid-check-${Date.now()}`;
+  const source = shellArg(`terrarium/containers/${instance}@${point}`);
+  const target = shellArg(`${dataset}/${instance}@${point}`);
+  await primary.exec(`zfs snapshot -r ${source}`);
+  const guid = (await primary.exec(`zfs get -Hp -o value guid ${source}`)).trim();
+  if (!/^\d+$/.test(guid)) throw new Error("Missing Syncoid source snapshot identity");
+  await primary.exec("systemctl start terrarium-syncoid.service", { timeoutMs: 1800000 });
+  if ((await replica.exec(`zfs get -Hp -o value guid ${target}`)).trim() !== guid) {
+    throw new Error("Syncoid replica snapshot identity mismatch");
+  }
 }
 
 /** Reconfigures the primary host to external OIDC and validates the management UIs. */
@@ -736,7 +765,9 @@ ${remoteCtl("set idp oidc")} \\
 /** Reconfigures the primary host back to the configured local IDP and validates its management UIs. */
 export async function switchBackToLocalIdp(context: IntegrationContext, host: ManagedHost): Promise<void> {
   const ssh = context.ssh(host);
-  await runDetachedRemoteCommand(ssh, "switch-local-idp", remoteCtl("set idp local"));
+  await runDetachedRemoteCommand(ssh, "switch-local-idp", remoteCtl(
+    `set idp local --provider ${shellArg(context.config.idpProvider)} --admin-group terrarium-admins`
+  ));
   const admin = await readLocalAdmin(context, ssh);
   await withStepTimeout(`local IDP management surfaces for ${host.label}`, 15 * 60 * 1000, () => verifyManagementSurfaces(context, host, admin));
   await withStepTimeout(`local IDP LXD API for ${host.label}`, 6 * 60 * 1000, () => verifyLxdApi(host, context));
@@ -764,9 +795,9 @@ export async function verifyProtectedRoutes(
   mkdirSync(outputDir, { recursive: true });
   context.logger.info(`verify ${host.label} plain route body`);
   await withStepTimeout(`plain route body for ${plainHost}`, 6 * 60 * 1000, () => expectHttpBodyContains(`https://${plainHost}`, bodyText, readiness));
-  context.logger.info(`verify ${host.label} auth route allows ${fixture.routeUser.email}`);
-  context.logger.info(`verify ${host.label} grouped route allows ${fixture.routeUser.email}`);
-  context.logger.info(`verify ${host.label} grouped route denies ${fixture.deniedUser.email}`);
+  context.logger.info(`verify ${host.label} auth route`);
+  context.logger.info(`verify ${host.label} grouped route`);
+  context.logger.info(`verify ${host.label} grouped route`);
   await expectProtectedRouteMatrix(
     [
       { url: `https://${authHost}`, user: fixture.routeUser, expected: "allow", bodyNeedle: bodyText },
@@ -825,8 +856,8 @@ export async function captureFailureArtifacts(context: IntegrationContext, hosts
   for (const host of hosts) {
     try {
       await collectHostArtifacts(context, host);
-    } catch (error) {
-      context.logger.warn(`artifact collection failed for ${host.label}: ${String(error)}`);
+    } catch {
+      context.logger.warn(`artifact collection failed for ${host.label}`);
     }
   }
 }
@@ -871,92 +902,52 @@ function shellArg(value: string): string {
   return `'${value.replace(/'/g, `'\"'\"'`)}'`;
 }
 
-function redactDetachedLogTail(log: string): string {
-  return log
-    .replace(/((?:password|passwd|secret|token|client_secret|access_key|secret_key)\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi, "$1<redacted>")
-    .replace(/(--(?:root-pwd|oidc-secret|lxd-oidc-secret|s3-secret-key)(?:-file)?\s+)("[^"]*"|'[^']*'|\S+)/gi, "$1<redacted>");
-}
-
-function boundDetachedLogTail(log: string): string {
-  if (log.length <= DETACHED_COMMAND_LOG_TAIL_MAX_CHARS) {
-    return log;
-  }
-  return `...[truncated to last ${DETACHED_COMMAND_LOG_TAIL_MAX_CHARS} chars]\n${log.slice(-DETACHED_COMMAND_LOG_TAIL_MAX_CHARS)}`;
-}
-
-function normalizeDetachedLogTail(log: string): string {
-  return boundDetachedLogTail(redactDetachedLogTail(log));
-}
-
-async function readDetachedLogTail(host: SshHost, logPath: string): Promise<string> {
-  const log = await host.execAllowFailure(`tail -n ${DETACHED_COMMAND_LOG_TAIL_LINES} ${shellArg(logPath)} 2>&1 || true`, { timeoutMs: 20000 });
-  return normalizeDetachedLogTail(log.stdout || log.stderr);
-}
-
-async function persistDetachedLogTail(localTailPath: string | undefined, logPath: string, reason: string, tail: string): Promise<void> {
-  if (!localTailPath) {
-    return;
-  }
-
-  mkdirSync(dirname(localTailPath), { recursive: true });
-  const body = [
-    `remote log: ${logPath}`,
-    `reason: ${reason}`,
-    `capturedAt: ${new Date().toISOString()}`,
-    "",
-    tail.trim() || "<empty>",
-    ""
-  ].join("\n");
-  await Bun.write(localTailPath, body);
-}
-
-export async function waitForDetachedCommand(
-  host: SshHost,
-  statusPath: string,
-  logPath: string,
-  timeoutMs: number,
-  options: DetachedCommandWaitOptions = {}
-): Promise<void> {
+export async function waitForDetachedCommand(host: SshHost, statusPath: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  let cachedTail = "";
-  let nextTailRefreshAt = 0;
   while (Date.now() < deadline) {
     const result = await host.execAllowFailure(`test -f ${shellArg(statusPath)} && cat ${shellArg(statusPath)}`, { timeoutMs: 20000 });
     if (result.exitCode === 0) {
-      const exitCode = Number(result.stdout.trim() || "1");
-      if (exitCode !== 0) {
-        const tail = await readDetachedLogTail(host, logPath).catch(() => cachedTail);
-        await persistDetachedLogTail(options.localTailPath, logPath, `remote command failed with exit ${exitCode}`, tail);
-        throw new Error(`remote command failed with exit ${exitCode}\n${tail}`);
-      }
+      const status = result.stdout.trim();
+      if (!/^\d{1,3}$/.test(status)) throw new Error("invalid remote command status");
+      if (status !== "0") throw new Error(`remote command failed with exit ${status}`);
       return;
     }
 
     try {
       await host.waitForSsh(15000);
-      if (Date.now() >= nextTailRefreshAt) {
-        cachedTail = await readDetachedLogTail(host, logPath).catch(() => cachedTail);
-        nextTailRefreshAt = Date.now() + DETACHED_COMMAND_LOG_TAIL_REFRESH_MS;
-      }
     } catch {
       // Host may be briefly unavailable while Terrarium hardens SSH or restarts services.
     }
     await Bun.sleep(5000);
   }
 
-  const tail = await readDetachedLogTail(host, logPath).catch(() => cachedTail);
-  await persistDetachedLogTail(options.localTailPath, logPath, "timed out waiting for remote command to finish", tail);
-  throw new Error(`timed out waiting for remote command to finish\n${tail}`);
+  throw new Error("timed out waiting for remote command to finish");
 }
 
-async function runDetachedRemoteCommand(host: SshHost, label: string, command: string, timeoutMs = 20 * 60 * 1000): Promise<void> {
+async function waitForProvisioning(host: SshHost, statusPath: string, logPath: string, timeoutMs: number) {
+  try {
+    await waitForDetachedCommand(host, statusPath, timeoutMs);
+  } catch (error) {
+    const location = await lastTaskLocation(host, logPath).catch(() => undefined);
+    if (location) console.error("Last recognized provisioning step: " + location);
+    throw error;
+  }
+}
+
+export async function runDetachedRemoteCommand(host: SshHost, label: string, command: string, timeoutMs = 20 * 60 * 1000): Promise<void> {
   const id = randomUUID();
   const remoteBase = `/root/terrarium-${label}-${id}`;
   const scriptPath = `${remoteBase}.sh`;
   const statusPath = `${remoteBase}.exit`;
   const logPath = `${remoteBase}.log`;
-  await host.execDetached(command, scriptPath, statusPath, logPath);
-  await waitForDetachedCommand(host, statusPath, logPath, timeoutMs);
+  // The script can contain a single-use join token. Unlink it immediately
+  // after bash opens it, with fallback cleanup if the launch itself fails.
+  try {
+    await host.execDetached(`rm -f -- "$0" || exit 1\n${command}`, scriptPath, statusPath, logPath);
+    await waitForProvisioning(host, statusPath, logPath, timeoutMs);
+  } finally {
+    await host.execAllowFailure(`rm -f -- ${shellArg(scriptPath)}`, { timeoutMs: 20000 });
+  }
 }
 
 async function withStepTimeout<T>(label: string, timeoutMs: number, task: () => Promise<T>): Promise<T> {

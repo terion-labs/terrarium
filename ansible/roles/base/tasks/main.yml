@@ -204,6 +204,12 @@
     - terrarium_cluster_enabled | bool
     - terrarium_cluster_wireguard_enabled | bool
 
+- name: Resolve the member-local LXD client endpoint
+  ansible.builtin.set_fact:
+    terrarium_lxd_api_endpoint: >-
+      {{ (terrarium_ovn_local_address if terrarium_cluster_enabled | bool
+          and terrarium_cluster_wireguard_enabled | bool else '127.0.0.1') ~ ':8443' }}
+
 - name: Render WireGuard mesh config
   ansible.builtin.template:
     src: wireguard.conf.j2
@@ -294,3 +300,19 @@
 - name: Enable UFW
   community.general.ufw:
     state: enabled
+
+- name: Install persistent cluster invitation cleanup
+  ansible.builtin.copy:
+    src: "terrarium-invite-cleanup.{{ item }}"
+    dest: "/etc/systemd/system/terrarium-invite-cleanup.{{ item }}"
+    mode: "0644"
+  loop: [service, timer]
+  when: terrarium_cluster_enabled | bool
+
+- name: Enable periodic invitation cleanup after restart
+  ansible.builtin.systemd:
+    name: terrarium-invite-cleanup.timer
+    state: started
+    enabled: true
+    daemon_reload: true
+  when: terrarium_cluster_enabled | bool

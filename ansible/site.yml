@@ -32,8 +32,6 @@
     terrarium_storage_mode: file
     terrarium_storage_source: ""
     terrarium_storage_size: ""
-    terrarium_storage_partition_start: ""
-    terrarium_storage_partition_end: ""
     terrarium_public_ip: "{{ ansible_default_ipv4.address }}"
     terrarium_root_domain: ""
     terrarium_manage_domain: "{{ ('manage.' ~ terrarium_root_domain) if terrarium_root_domain else ('manage.' ~ (terrarium_public_ip | replace('.', '-')) ~ '.traefik.me') }}"
@@ -76,20 +74,20 @@
     terrarium_oauth2_proxy_image: ""
     terrarium_oauth2_proxy_image_hardened: "dhi.io/oauth2-proxy:7.15.2-debian13@sha256:8f4e89762735e7ec7c3f1bbdd5da4dcd55358db8c3278bfbc2e46a7f86ab7d9e"
     terrarium_oauth2_proxy_image_mirror: "ghcr.io/terion-labs/terrarium-dhi-oauth2-proxy:7.15.2-debian13@sha256:e9e04c1aec93e395897ad62625f088bbb8230c440244a4561c76df1305f9b461"
-    terrarium_oauth2_proxy_image_fallback: "quay.io/oauth2-proxy/oauth2-proxy:v7.15.2@sha256:aa0bd8dd5ab0c78e4c91c92755ad573a5f92241f88138b4141b8ec803463b4fd"
+    terrarium_oauth2_proxy_image_fallback: "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048"
     terrarium_oauth2_proxy_uid: "65532"
     terrarium_oauth2_proxy_group: terrarium-oauth2-proxy
     terrarium_oauth2_proxy_gid: ""
     terrarium_zitadel_postgres_image: ""
     terrarium_zitadel_postgres_image_hardened: "dhi.io/postgres:17.10-alpine3.22@sha256:a8da88e1ff62d2764fc63b0f1b0f912ff06fc629d964a260d876be615bd0857b"
     terrarium_zitadel_postgres_image_mirror: "ghcr.io/terion-labs/terrarium-dhi-postgres:17.10-alpine3.22@sha256:9de93f210670e25bad3dd650ac435067c7628700cc7485fa0d4fe72b8e9d765d"
-    terrarium_zitadel_postgres_image_fallback: "postgres:17.9-alpine3.22@sha256:034839bd88128360cda25496ebdb1471e24a4aa09b937160c73df2bb51126308"
+    terrarium_zitadel_postgres_image_fallback: "postgres:17.10-alpine3.22@sha256:b02d9b5bcf608c2719da32cdabee274a33841202487fd5dc9b065b63f886753f"
     terrarium_logto_app_image: ""
-    terrarium_logto_app_image_fallback: "ghcr.io/logto-io/logto:1.42.0@sha256:aac94e24ab7bef59be5d1809b1481b179495aaa75bb9dc2895ceae46e4117854"
+    terrarium_logto_app_image_fallback: "ghcr.io/logto-io/logto:1.47.0@sha256:178f43826ac7fca253e1bb730ad6b18a969bec17894fd462ad655f8de4cd8bbf"
     terrarium_logto_postgres_image: ""
     terrarium_logto_postgres_image_hardened: "dhi.io/postgres:17.10-alpine3.22@sha256:a8da88e1ff62d2764fc63b0f1b0f912ff06fc629d964a260d876be615bd0857b"
     terrarium_logto_postgres_image_mirror: "ghcr.io/terion-labs/terrarium-dhi-postgres:17.10-alpine3.22@sha256:9de93f210670e25bad3dd650ac435067c7628700cc7485fa0d4fe72b8e9d765d"
-    terrarium_logto_postgres_image_fallback: "postgres:17.9-alpine3.22@sha256:034839bd88128360cda25496ebdb1471e24a4aa09b937160c73df2bb51126308"
+    terrarium_logto_postgres_image_fallback: "postgres:17.10-alpine3.22@sha256:b02d9b5bcf608c2719da32cdabee274a33841202487fd5dc9b065b63f886753f"
     terrarium_email: ""
     terrarium_acme_email: "{{ terrarium_email }}"
     terrarium_acme_dns_provider: ""
@@ -107,6 +105,8 @@
     terrarium_syncoid_ssh_key: /root/.ssh/id_ed25519
     terrarium_apply_hardening: true
     terrarium_config_bundle:
+      terrarium_config_version: 1
+      terrarium_idp_overrides: "{{ terrarium_idp_overrides | default(none) }}"
       terrarium_repo_dir: "{{ terrarium_repo_dir }}"
       terrarium_config_path: "{{ terrarium_config_path }}"
       terrarium_state_dir: "{{ terrarium_state_dir }}"
@@ -132,6 +132,7 @@
       terrarium_admin_group: "{{ terrarium_admin_group }}"
       terrarium_zitadel_admin_email: "{{ terrarium_zitadel_admin_email }}"
       terrarium_zitadel_instance_name: "{{ terrarium_zitadel_instance_name }}"
+      terrarium_zitadel_version: "{{ terrarium_zitadel_version | default('') }}"
       terrarium_zitadel_dir: "{{ terrarium_zitadel_dir }}"
       terrarium_zitadel_bootstrap_dir: "{{ terrarium_zitadel_bootstrap_dir }}"
       terrarium_logto_instance_name: "{{ terrarium_logto_instance_name }}"
@@ -150,7 +151,8 @@
       terrarium_oauth2_proxy_image: "{{ terrarium_oauth2_proxy_image_effective | default(terrarium_oauth2_proxy_image_fallback) }}"
       terrarium_oauth2_proxy_uid: "{{ terrarium_oauth2_proxy_uid }}"
       terrarium_oauth2_proxy_group: "{{ terrarium_oauth2_proxy_group }}"
-      terrarium_oauth2_proxy_gid: "{{ terrarium_oauth2_proxy_gid_effective | default(terrarium_oauth2_proxy_gid) }}"
+      # Cluster members share the group name, never a member's local numeric GID.
+      terrarium_oauth2_proxy_gid: "{{ '' if terrarium_cluster_enabled | bool else terrarium_oauth2_proxy_gid }}"
       terrarium_zitadel_postgres_image: "{{ terrarium_zitadel_postgres_image_effective | default(terrarium_zitadel_postgres_image_fallback) }}"
       terrarium_logto_app_image: "{{ terrarium_logto_app_image_effective | default(terrarium_logto_app_image_fallback) }}"
       terrarium_logto_postgres_image: "{{ terrarium_logto_postgres_image_effective | default(terrarium_logto_postgres_image_fallback) }}"
@@ -179,8 +181,6 @@
       terrarium_storage_mode: "{{ terrarium_storage_mode }}"
       terrarium_storage_source: "{{ terrarium_storage_source }}"
       terrarium_storage_size: "{{ terrarium_storage_size }}"
-      terrarium_storage_partition_start: "{{ terrarium_storage_partition_start }}"
-      terrarium_storage_partition_end: "{{ terrarium_storage_partition_end }}"
       terrarium_enable_s3: "{{ terrarium_enable_s3 }}"
       terrarium_s3_endpoint: "{{ terrarium_s3_endpoint }}"
       terrarium_s3_bucket: "{{ terrarium_s3_bucket }}"
@@ -200,9 +200,10 @@
           - ansible_distribution_version in ['24.04', '26.04']
         fail_msg: Terrarium supports Ubuntu 24.04 and 26.04 LTS.
     - name: Check Docker registry credentials for hardened images
-      ansible.builtin.stat:
-        path: "{{ terrarium_docker_registry_config_path }}"
+      ansible.builtin.slurp:
+        src: "{{ terrarium_docker_registry_config_path }}"
       register: terrarium_docker_registry_config
+      failed_when: false
       no_log: true
     - name: Resolve hardened image preference
       ansible.builtin.set_fact:
@@ -211,7 +212,7 @@
             (terrarium_docker_hardened_images | string | lower) in ['true', 'yes', '1']
             or (
               (terrarium_docker_hardened_images | string | lower) == 'auto'
-              and terrarium_docker_registry_config.stat.exists
+              and (terrarium_docker_registry_config.content | default('') | b64decode | terrarium_has_dhi_credentials)
             )
           }}
       no_log: true
@@ -228,9 +229,14 @@
         terrarium_idp_provider_effective: >-
           {{
             (terrarium_idp_provider | default('', true) | string | trim | lower)
-            if (terrarium_idp_provider | default('', true) | string | trim | length > 0)
+            if (terrarium_idp_provider | default('', true) | string | trim | lower) not in ['', 'generic']
             else ('zitadel' if terrarium_idp_mode == 'local' else 'generic')
           }}
+    - name: Reject unsupported identity modes and providers before provisioning
+      ansible.builtin.assert:
+        that:
+          - terrarium_idp_mode in ['local', 'oidc']
+          - terrarium_idp_provider_effective in ['generic', 'zitadel', 'logto']
     - name: Resolve OIDC claim and scope defaults
       ansible.builtin.set_fact:
         terrarium_oidc_groups_claim_effective: >-
@@ -274,7 +280,7 @@
         terrarium_zitadel_outputs_path_effective: >-
           {{
             (terrarium_local_idp_outputs_path | default('', true) | string | trim)
-            if (terrarium_local_idp_outputs_path | default('', true) | string | trim | length > 0)
+            if terrarium_idp_provider_effective == 'zitadel' and (terrarium_local_idp_outputs_path | default('', true) | string | trim | length > 0)
             else (terrarium_zitadel_outputs_path | default('/etc/terrarium/zitadel-apps.json', true))
           }}
     - name: Resolve container image defaults
@@ -348,22 +354,6 @@
             )
           }}
       no_log: true
-    - name: Ensure oauth2-proxy host group
-      ansible.builtin.group:
-        name: "{{ terrarium_oauth2_proxy_group }}"
-        gid: "{{ (terrarium_oauth2_proxy_gid | default('', true) | string | length > 0) | ternary(terrarium_oauth2_proxy_gid, omit) }}"
-        system: true
-        state: present
-      when: terrarium_idp_mode in ['local', 'oidc']
-    - name: Resolve oauth2-proxy host group
-      ansible.builtin.getent:
-        database: group
-        key: "{{ terrarium_oauth2_proxy_group }}"
-      when: terrarium_idp_mode in ['local', 'oidc']
-    - name: Set oauth2-proxy host GID
-      ansible.builtin.set_fact:
-        terrarium_oauth2_proxy_gid_effective: "{{ ansible_facts.getent_group[terrarium_oauth2_proxy_group][1] }}"
-      when: terrarium_idp_mode in ['local', 'oidc']
     - name: Default local management admin group
       ansible.builtin.set_fact:
         terrarium_admin_group: terrarium-admins
@@ -387,7 +377,6 @@
               'terrarium_oauth2_proxy_image': terrarium_oauth2_proxy_image_effective,
               'terrarium_oauth2_proxy_uid': terrarium_oauth2_proxy_uid,
               'terrarium_oauth2_proxy_group': terrarium_oauth2_proxy_group,
-              'terrarium_oauth2_proxy_gid': terrarium_oauth2_proxy_gid_effective | default(terrarium_oauth2_proxy_gid),
               'terrarium_zitadel_postgres_image': terrarium_zitadel_postgres_image_effective,
               'terrarium_logto_instance_name': terrarium_logto_instance_name,
               'terrarium_logto_instance_image': terrarium_logto_instance_image,
@@ -408,27 +397,66 @@
       no_log: true
   roles:
     - role: base
+      tags: [joiner]
     - role: zfs
+      tags: [joiner]
     - role: cockpit
     - role: cockpit_plugins
     - role: traefik
     - role: lxd
     - role: idp_zitadel
+      when: terrarium_idp_mode == 'local' and terrarium_idp_provider_effective == 'zitadel'
     - role: idp_logto
       when:
         - terrarium_idp_mode == 'local'
         - terrarium_idp_provider_effective == 'logto'
     - role: oauth2_proxy
     - role: backups
+      tags: [terrarium_backups]
     - role: hardening
       when: terrarium_apply_hardening | bool
   post_tasks:
-    - name: Import config export into the LXD dqlite store
-      ansible.builtin.command: /usr/local/bin/terrariumctl config import
-      changed_when: false
+    - name: Reconcile the configuration with the LXD dqlite store
+      vars:
+        read_only: "{{ terrarium_config_read_only | default(false) | bool }}"
+      block:
+        - name: Require the original cluster revision on joining members
+          ansible.builtin.assert:
+            that:
+              - terrarium_cluster_enabled | bool
+              - terrarium_expected_revision | default('') is match('^[0-9a-f]{64}$')
+          when: read_only
+
+        # Joining members consume the seed's document. Their local render
+        # must never replace the cluster configuration or its pending invites.
+        - name: Synchronize the reviewed configuration
+          ansible.builtin.command: "/usr/local/bin/terrariumctl config {{ 'export' if read_only else 'import' }}"
+          environment:
+            TERRARIUM_EXPECTED_REVISION: "{{ terrarium_expected_revision | default('') }}"
+          changed_when: false
+          no_log: true
+      rescue:
+        - name: Report the configuration failure without exposing the document
+          ansible.builtin.fail:
+            msg: >-
+              {% set detail = ansible_failed_result.stderr | default('') %}
+              {% if 'changed concurrently' in detail %}
+              Configuration revision changed during reconciliation. Review the new configuration before retrying.
+              {% elif 'LXD configuration' in detail or 'dqlite store' in detail %}
+              Configuration store unavailable. Check LXD cluster status and the local socket.
+              {% elif 'Invalid Terrarium YAML' in detail or 'configuration version' in detail %}
+              Configuration document rejected. Check the configuration format and version.
+              {% else %}
+              Configuration synchronization failed. Check the CLI installation, revision and local configuration path.
+              {% endif %}
+
+    - name: Capture the exact configuration used for this reconciliation
+      ansible.builtin.slurp:
+        src: "{{ terrarium_config_path }}"
+      register: terrarium_imported_config
       no_log: true
 
-    - name: Remove transient local config export after dqlite import
+    - name: Remove transient local config export after synchronization
       ansible.builtin.file:
         path: "{{ terrarium_config_path }}"
         state: absent
@@ -452,9 +480,6 @@
         - "{{ terrarium_traefik_config_dir }}/bootstrap-certs"
         - /usr/local/share/ca-certificates/terrarium-bootstrap.crt
       register: terrarium_bootstrap_tls_retired
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
 
     - name: Refresh system CA certificates after retiring bootstrap TLS
       ansible.builtin.command: update-ca-certificates
@@ -467,112 +492,57 @@
         state: restarted
       when: terrarium_bootstrap_tls_retired is changed
 
-    - name: Wait for local auth domain to serve public TLS
-      ansible.builtin.command:
-        argv:
-          - curl
-          - -fsS
-          - --noproxy
-          - "*"
-          - --resolve
-          - "{{ terrarium_auth_domain }}:443:127.0.0.1"
-          - --connect-timeout
-          - "10"
-          - --max-time
-          - "20"
-          - "{{ terrarium_local_idp_discovery_url_effective }}"
-      register: terrarium_auth_public_tls
-      retries: 36
-      delay: 10
-      until: terrarium_auth_public_tls.rc == 0
-      changed_when: false
-      failed_when: false
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
+    - name: Require local discovery with public TLS after removing temporary trust
+      when: terrarium_idp_mode == 'local'
+      block:
+        - name: Wait for local auth domain to serve public TLS
+          ansible.builtin.command: &local_discovery
+            argv:
+              - curl
+              - --disable
+              - -fsS
+              - --noproxy
+              - "*"
+              - --resolve
+              - "{{ terrarium_auth_domain }}:443:127.0.0.1"
+              - --connect-timeout
+              - "5"
+              - --max-time
+              - "10"
+              - "{{ terrarium_local_idp_discovery_url_effective }}"
+          register: terrarium_auth_public_tls
+          retries: 36
+          delay: 10
+          until: &issuer_ready >-
+            terrarium_auth_public_tls.rc == 0 and
+            (terrarium_auth_public_tls.stdout | terrarium_discovery_matches(terrarium_oidc_issuer_effective))
+          changed_when: false
+          no_log: true
+      rescue:
+        - name: Restart Traefik to retry local auth ACME after public TLS wait failure
+          ansible.builtin.systemd:
+            name: traefik
+            state: restarted
 
-    - name: Restart Traefik to retry local auth ACME after public TLS wait failure
+        - name: Wait again for local auth domain to serve public TLS after ACME retry
+          ansible.builtin.command: *local_discovery
+          register: terrarium_auth_public_tls
+          retries: 36
+          delay: 10
+          until: *issuer_ready
+          changed_when: false
+          no_log: true
+
+    - name: Reload management proxy with the public CA bundle
       ansible.builtin.systemd:
-        name: traefik
+        name: terrarium-oauth2-proxy.service
         state: restarted
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls is defined
-        - terrarium_auth_public_tls.rc | default(0) != 0
+      when: terrarium_idp_mode == 'local' and terrarium_bootstrap_tls_retired is changed
 
-    - name: Wait again for local auth domain to serve public TLS after ACME retry
-      ansible.builtin.command:
-        argv:
-          - curl
-          - -fsS
-          - --noproxy
-          - "*"
-          - --resolve
-          - "{{ terrarium_auth_domain }}:443:127.0.0.1"
-          - --connect-timeout
-          - "10"
-          - --max-time
-          - "20"
-          - "{{ terrarium_local_idp_discovery_url_effective }}"
-      register: terrarium_auth_public_tls_retry
-      retries: 36
-      delay: 10
-      until: terrarium_auth_public_tls_retry.rc == 0
+    - name: Refresh route proxies with the public CA bundle
+      ansible.builtin.command: /usr/local/bin/terrariumctl proxy sync
       changed_when: false
-      failed_when: false
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls is defined
-        - terrarium_auth_public_tls.rc | default(0) != 0
-
-    - name: Select local auth public TLS wait result
-      ansible.builtin.set_fact:
-        terrarium_auth_public_tls_effective: >-
-          {{
-            terrarium_auth_public_tls_retry
-            if (
-              (terrarium_auth_public_tls.rc | default(1)) != 0
-              and terrarium_auth_public_tls_retry is defined
-            )
-            else terrarium_auth_public_tls
-          }}
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls is defined
-
-    - name: Show local auth TLS diagnostics after public TLS failure
-      ansible.builtin.shell: |
-        set +e
-        echo "== presented certificate =="
-        timeout 10s openssl s_client -connect 127.0.0.1:443 -servername "$TERRARIUM_AUTH_DOMAIN" -showcerts </dev/null 2>/dev/null \
-          | openssl x509 -noout -subject -issuer -ext subjectAltName 2>&1 || true
-        echo
-        echo "== Traefik static TLS resolver config =="
-        sed -n '/certificatesResolvers:/,$p' "$TERRARIUM_TRAEFIK_CONFIG_DIR/traefik.yml" 2>&1 || true
-        echo
-        echo "== recent Traefik ACME logs =="
-        journalctl -u traefik --no-pager -n 300 2>&1 | grep -Ei 'acme|certificate|challenge|letsencrypt|unable|error|self-signed' || true
-      environment:
-        TERRARIUM_AUTH_DOMAIN: "{{ terrarium_auth_domain }}"
-        TERRARIUM_TRAEFIK_CONFIG_DIR: "{{ terrarium_traefik_config_dir }}"
-      changed_when: false
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls_effective is defined
-        - terrarium_auth_public_tls_effective.rc | default(0) != 0
-
-    - name: Warn when local auth domain still does not serve public TLS
-      ansible.builtin.debug:
-        msg: "Local auth domain {{ terrarium_auth_domain }} does not serve public TLS yet after retiring bootstrap TLS; Traefik ACME will keep retrying, and diagnostics are shown above."
-      when:
-        - terrarium_idp_mode == 'local'
-        - terrarium_auth_domain | default('') | length > 0
-        - terrarium_auth_public_tls_effective is defined
-        - terrarium_auth_public_tls_effective.rc | default(0) != 0
+      when: terrarium_idp_mode == 'local' and terrarium_bootstrap_tls_retired is changed
 
     - name: Enable Traefik sync timer after dependent services are configured
       ansible.builtin.systemd:
@@ -580,3 +550,56 @@
         state: started
         enabled: true
         daemon_reload: true
+
+    # Leave the old runtime available for recovery if the replacement is not ready.
+    - name: Verify external identity discovery before retiring local providers
+      ansible.builtin.uri:
+        url: "{{ terrarium_oidc_issuer_effective | regex_replace('/+$', '') }}/.well-known/openid-configuration"
+        return_content: true
+        validate_certs: true
+        timeout: 10
+      register: terrarium_identity_ready
+      retries: 3
+      delay: 5
+      until: terrarium_identity_ready.status | default(0) == 200 and terrarium_identity_ready.json.issuer | default('') | regex_replace('/+$', '') == terrarium_oidc_issuer_effective | regex_replace('/+$', '')
+      when: terrarium_idp_mode == 'oidc'
+      no_log: true
+
+    - name: Confirm management proxy readiness before retiring other providers
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ terrarium_oauth2_proxy_port | default(4180) }}/ping"
+        use_proxy: false
+        follow_redirects: none
+        return_content: true
+        timeout: 3
+      register: terrarium_management_proxy
+      retries: 12
+      delay: 5
+      until: terrarium_management_proxy.status | default(0) == 200 and terrarium_management_proxy.content | default('') | trim == 'OK'
+      no_log: true
+
+    - name: Retire inactive identity services after successful reconciliation
+      ansible.builtin.include_role:
+        name: "{{ inactive.role }}"
+        allow_duplicates: true
+      loop:
+        - {role: idp_logto, provider: logto}
+        - {role: idp_zitadel, provider: zitadel}
+      loop_control:
+        loop_var: inactive
+      when:
+        - terrarium_management_proxy is succeeded
+        - terrarium_management_proxy is not skipped
+        - >-
+          (terrarium_idp_mode == 'local' and terrarium_auth_public_tls is succeeded and terrarium_auth_public_tls is not skipped)
+          or (terrarium_idp_mode == 'oidc' and terrarium_identity_ready is succeeded and terrarium_identity_ready is not skipped)
+        - terrarium_idp_mode != 'local' or terrarium_idp_provider_effective != inactive.provider
+
+    - name: Record the last successful reconciliation privately
+      ansible.builtin.copy:
+        content: "{{ terrarium_imported_config.content | b64decode }}"
+        dest: "{{ terrarium_state_dir }}/last-applied.yaml"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true

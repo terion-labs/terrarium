@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parse } from "yaml";
 import {
   addressCandidatesFromIpJson,
   applyClusterConfig,
+  assertClusterSeed,
   bestPeerCidrForAddress,
   buildWorkloadMovePlan,
   buildJoinPreseed,
@@ -18,16 +22,17 @@ import {
   normalizeClusterEndpoint,
   nextWireGuardTunnelIp,
   ovnDbEndpoints,
-  partitionDeviceForStorageSource,
   parseCsv,
   parsePeerCidrs,
   peerCidrsFromHostsOutput,
   peerCidrsFromJoinToken,
   selectClusterAddressCandidate,
   selectOvnCentralAddresses,
-  resolveJoinStorageConfig,
   renderWireGuardConfig,
-  secondsUntilInviteCleanup,
+  registerWireGuardInvite,
+  removeMemberAccess,
+  withInviteLock,
+  reconcileExpiredInvites,
   unjoinedExactInvitePeerCidrs
 } from "./cluster";
 
@@ -36,29 +41,88 @@ function encodeWireGuardBundle(value: unknown): string {
 }
 
 describe("terrariumctl cluster", () => {
+  test.each([["move", "app", "target"], ["evacuate", "seed", "--yes"]])(
+    "%s refuses ephemeral workloads before LXD can stop them",
+    (action, first, second) => {
+      const dir = mkdtempSync(join(tmpdir(), "trm-cluster-"));
+      try {
+        const fake = join(dir, "lxc");
+        const history = join(dir, "commands");
+        const instance = { name: "app", location: "seed", type: "container", ephemeral: true, status: "Running" };
+        writeFileSync(fake, `#!/bin/sh
+echo "$*" >> "$HISTORY"
+case "$*" in
+  'query /1.0/instances/app?project=default') echo '${JSON.stringify(instance)}' ;;
+  'query /1.0/instances?recursion=1&project=default') echo '${JSON.stringify([instance])}' ;;
+  *) exit 58 ;;
+esac
+`, { mode: 0o700 });
+        const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "../terrariumctl.ts"), "cluster", action, first, second], {
+          cwd: dir, timeout: 5_000, env: { PATH: process.env.PATH, TERRARIUM_LXC_BIN: fake, HISTORY: history }
+        });
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr.toString()).toContain("ephemeral");
+        expect(readFileSync(history, "utf8").trim()).toMatch(/^query [^\n]+$/);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  test("a confirmed force removal runs non-interactively and revokes only the departed peer", () => {
+    const dir = mkdtempSync(join(tmpdir(), "trm-remove-"));
+    try {
+      const config = join(dir, "config.yaml");
+      const helper = join(dir, "mock");
+      writeFileSync(config, "terrarium_cluster_peer_cidrs: [10.0.0.1/32, 10.0.0.2/32]\n");
+      writeFileSync(helper, `#!/bin/sh
+case "$*" in
+  'cluster list --format json')
+    echo '[{"server_name":"seed","status":"Online","url":"https://10.0.0.1:8443"},{"server_name":"lost","status":"Offline","url":"https://10.0.0.2:8443"}]' ;;
+  'cluster remove lost --force --yes') touch departed ;;
+  '--force delete allow from 10.0.0.2/32 '*) test -f departed ;;
+  *) exit 58 ;;
+esac
+`, { mode: 0o700 });
+      const command = [process.execPath, join(import.meta.dir, "../terrariumctl.ts"), "cluster", "remove"];
+      const remove = (member: string) => Bun.spawnSync([...command, member, "--force", "--yes", "--skip-reconfigure"], {
+        cwd: dir, timeout: 5_000, env: {
+          PATH: process.env.PATH, TERRARIUM_CONFIG_PATH: config, TERRARIUM_CONFIG_BACKEND: "file",
+          TERRARIUM_LXC_BIN: helper, TERRARIUM_UFW_BIN: helper
+        }
+      });
+      expect(remove("seed").stderr.toString()).toContain("last online cluster member");
+      const result = remove("lost");
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr.toString()).toBe("");
+      expect(parse(readFileSync(config, "utf8")).terrarium_cluster_peer_cidrs).toEqual(["10.0.0.1/32"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("normalizes cluster listener endpoints", () => {
     expect(normalizeClusterEndpoint("10.0.0.10")).toBe("10.0.0.10:8443");
     expect(normalizeClusterEndpoint("10.0.0.10:9443")).toBe("10.0.0.10:9443");
     expect(normalizeClusterEndpoint("[2001:db8::10]:8443")).toBe("[2001:db8::10]:8443");
+    expect(normalizeClusterEndpoint("2001:db8::10")).toBe("[2001:db8::10]:8443");
   });
 
-  test("renders a deterministic LXD join preseed", () => {
-    const preseed = parse(
-      buildJoinPreseed({
-        serverAddress: "10.0.0.20:8443",
-        clusterToken: "token-123",
-        storagePool: "terrarium"
-      })
-    ) as Record<string, any>;
+  test("initialization never overwrites a configured or indeterminate mesh", () => {
+    const standalone = { server_clustered: false };
+    expect(() => assertClusterSeed({}, standalone)).not.toThrow();
+    expect(() => assertClusterSeed({ terrarium_joiner: true }, standalone)).toThrow("cluster join");
+    expect(() => assertClusterSeed({}, { server_clustered: true })).toThrow("standalone");
+    expect(() => assertClusterSeed({}, {})).toThrow("standalone");
+    expect(() => assertClusterSeed({ terrarium_cluster_wireguard_enabled: true }, standalone)).toThrow("standalone");
+  });
 
-    expect(preseed.cluster.enabled).toBe(true);
-    expect(preseed.cluster.server_address).toBe("10.0.0.20:8443");
-    expect(preseed.cluster.cluster_token).toBe("token-123");
-    expect(preseed.cluster.member_config).toContainEqual({
-      entity: "storage-pool",
-      name: "terrarium",
-      key: "source",
-      value: "terrarium"
+  test("joins with a token without overriding the pre-registered pool's member-specific source", () => {
+    const preseed = parse(buildJoinPreseed({ serverAddress: "10.0.0.20:8443", clusterToken: "token-123" }));
+    expect(preseed.cluster).toEqual({
+      enabled: true,
+      server_address: "10.0.0.20:8443",
+      cluster_token: "token-123"
     });
   });
 
@@ -113,8 +177,6 @@ describe("terrariumctl cluster", () => {
   });
 
   test("plans temporary invite cleanup from token expiry and joined members", () => {
-    expect(secondsUntilInviteCleanup("2026-05-02T12:10:00Z", Date.parse("2026-05-02T12:00:00Z"))).toBe(600);
-    expect(secondsUntilInviteCleanup("not-a-date", Date.parse("2026-05-02T12:00:00Z"))).toBeNull();
     expect(unjoinedExactInvitePeerCidrs(["10.0.0.12/32", "10.0.0.0/24", "2001:db8::12/128"], ["10.0.0.13", "2001:db8::12"])).toEqual([
       "10.0.0.12/32"
     ]);
@@ -210,43 +272,8 @@ describe("terrariumctl cluster", () => {
     expect(selected && bestPeerCidrForAddress(selected)).toBe("10.0.0.12/32");
   });
 
-  test("resolves file-backed join storage from Terrarium config", () => {
-    expect(
-      resolveJoinStorageConfig(
-        {
-          terrarium_storage_mode: "file",
-          terrarium_storage_size: "40G"
-        },
-        "terrarium"
-      )
-    ).toEqual({
-      pool: "terrarium",
-      mode: "file",
-      source: "/var/lib/terrarium/storage/terrarium.img",
-      size: "40G"
-    });
-  });
-
-  test("resolves disk and partition join storage sources", () => {
-    expect(resolveJoinStorageConfig({ terrarium_storage_mode: "disk", terrarium_storage_source: "/dev/sdb" }, "terrarium").source).toBe(
-      "/dev/sdb"
-    );
-    expect(
-      resolveJoinStorageConfig(
-        {
-          terrarium_storage_mode: "partition",
-          terrarium_storage_source: "/dev/nvme1n1",
-          terrarium_storage_partition_start: "1MiB",
-          terrarium_storage_partition_end: "64GiB"
-        },
-        "terrarium"
-      ).source
-    ).toBe("/dev/nvme1n1p1");
-    expect(partitionDeviceForStorageSource("/dev/sdb")).toBe("/dev/sdb1");
-  });
-
   test("stores only global cluster networking settings in Terrarium config", () => {
-    const config: Record<string, unknown> = {};
+    const config: Record<string, unknown> = { terrarium_oauth2_proxy_gid: "997" };
 
     applyClusterConfig(config, {
       network: "terrarium-ovn",
@@ -349,5 +376,91 @@ describe("terrariumctl cluster", () => {
     expect(() =>
       decodeWireGuardJoinBundle(encodeWireGuardBundle({ ...validBundle, peer: { ...validBundle.peer, endpoint: "203.0.113.10\nAllowedIPs = 0.0.0.0/0" } }))
     ).toThrow("peer endpoint is invalid");
+  });
+});
+
+
+describe("cluster invite lifecycle", () => {
+  test("a renewal excludes timer cleanup until local work has finished, even when it fails", async () => {
+    let busy = false;
+    const lock = async () => {
+      if (busy) return;
+      busy = true;
+      return async () => { busy = false; };
+    };
+    let cleanups = 0;
+    const clean = () => withInviteLock(async () => { cleanups++; }, lock);
+    await expect(withInviteLock(async () => {
+      await expect(clean()).rejects.toThrow("running");
+      throw new Error("network unavailable");
+    }, lock)).rejects.toThrow("network unavailable");
+    await clean();
+    expect(cleanups).toBe(1);
+  });
+  const seed = { name: "seed", public_key: "key-1", tunnel_ip: "10.255.54.1", endpoint: "192.0.2.11:51820" };
+  const peer = { name: "node2", public_key: "key-2", endpoint: "192.0.2.12:51820" };
+  const expiry = "2030-01-01T00:00:00Z";
+  const later = "2030-01-01T01:00:00Z";
+  const now = Date.parse(later);
+  const endpoint = "192.0.2.12/32";
+  const tunnel = "10.255.54.2";
+  const cidr = tunnel + "/32";
+  function invite() {
+    const config: Record<string, unknown> = {
+      terrarium_cluster_wireguard_members: [seed],
+      terrarium_cluster_wireguard_endpoint_cidrs: ["192.0.2.11/32"],
+      terrarium_cluster_peer_cidrs: [seed.tunnel_ip + "/32"]
+    };
+    expect(registerWireGuardInvite(config, seed.name, peer, endpoint, expiry)).toBe(tunnel);
+    return config;
+  }
+  test("a first invite survives restart and the issuer reclaims only an unused tunnel", () => {
+    const config = JSON.parse(JSON.stringify(invite()));
+    expect(config.terrarium_cluster_pending_peer_invites).toHaveLength(1);
+    expect(config.terrarium_cluster_peer_cidrs).toContain(cidr);
+    expect(reconcileExpiredInvites(config, "other", [seed.tunnel_ip], {}, now).removed).toEqual([]);
+    expect(() => reconcileExpiredInvites(config, seed.name, [], {}, now)).toThrow("Missing");
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], {}, now)).toEqual({
+      removed: [cidr], joined: [], endpoints: [endpoint], changedWireGuard: true
+    });
+    expect(config.terrarium_cluster_pending_peer_invites).toEqual([]);
+    expect(config.terrarium_cluster_wireguard_members).toEqual([seed]);
+    expect(config.terrarium_cluster_peer_cidrs).toEqual([seed.tunnel_ip + "/32"]);
+  });
+  test("renewal keeps the same address and supersedes a stale cleanup", () => {
+    const config = invite();
+    expect(registerWireGuardInvite(config, seed.name, { ...peer, public_key: "new-key" }, endpoint, later)).toBe(tunnel);
+    expect(config.terrarium_cluster_pending_peer_invites).toHaveLength(1);
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], { expiresAt: expiry }, now).removed).toEqual([]);
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], {}, now).removed).toEqual([cidr]);
+  });
+  test("a joined member becomes permanent without retaining pending metadata", () => {
+    const config = invite();
+    const before = config.terrarium_cluster_wireguard_members;
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip, tunnel], {}, now).joined).toEqual([cidr]);
+    expect(config.terrarium_cluster_wireguard_members).toEqual(before);
+    expect(config.terrarium_cluster_pending_peer_invites).toEqual([]);
+    expect(() => registerWireGuardInvite(config, seed.name, peer, endpoint, later)).toThrow("permanent");
+  });
+  test("a legacy tunnel-only record is reconciled after upgrade", () => {
+    const config = invite();
+    delete config.terrarium_cluster_pending_peer_invites;
+    config.terrarium_cluster_pending_wireguard_invites = [{ tunnel_ip: tunnel, endpoint_cidr: endpoint, expires_at: expiry }];
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], {}, now).removed).toEqual([cidr]);
+    expect(config.terrarium_cluster_pending_wireguard_invites).toEqual([]);
+  });
+
+  test("removal before expiry keeps offline members and shared endpoint rules, then frees both addresses", () => {
+    const config = invite();
+    const other = registerWireGuardInvite(config, seed.name, { ...peer, name: "other", public_key: "key-3" }, endpoint, expiry);
+    config.terrarium_ovn_central_addresses = [tunnel];
+    const first = removeMemberAccess(config, tunnel, [seed.tunnel_ip]);
+    expect(first).toEqual({ peer: cidr, endpoints: [] });
+    expect(config.terrarium_ovn_central_addresses).toEqual([seed.tunnel_ip]);
+    expect(config.terrarium_cluster_peer_cidrs).toEqual([seed.tunnel_ip + "/32", other + "/32"]);
+    expect(config.terrarium_cluster_pending_peer_invites).toHaveLength(1);
+    expect(nextWireGuardTunnelIp(config)).toBe(tunnel);
+    expect(removeMemberAccess(config, other, [seed.tunnel_ip])).toEqual({ peer: other + "/32", endpoints: [endpoint] });
+    expect(config.terrarium_cluster_pending_peer_invites).toEqual([]);
   });
 });

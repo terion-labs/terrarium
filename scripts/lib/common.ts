@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parse, stringify } from "yaml";
@@ -7,10 +7,9 @@ import { readConfigYaml } from "./config-store";
 
 export type JsonRecord = Record<string, unknown>;
 
-/** Prints a prefixed fatal error and exits the current process immediately. */
+/** Only the CLI boundary decides the process status. Callers can unwind and clean up. */
 export function fail(prefix: string, message: string): never {
-  console.error(`${prefix}: ${message}`);
-  process.exit(1);
+  throw new Error(`${prefix}: ${message}`);
 }
 
 /** Verifies that a required external command is available on the current PATH. */
@@ -25,7 +24,12 @@ export function readYamlFile<T>(path: string, prefix: string): T {
   if (!existsSync(path)) {
     fail(prefix, `missing file: ${path}`);
   }
-  return (parse(readFileSync(path, "utf8")) ?? {}) as T;
+  const content = readFileSync(path, "utf8");
+  try {
+    return (parse(content, { logLevel: "error" }) ?? {}) as T;
+  } catch {
+    fail(prefix, "Invalid YAML in " + path);
+  }
 }
 
 /**
@@ -52,24 +56,33 @@ export function writeIfChanged(path: string, content: string, options: WriteIfCh
     applyMode(targetDir, options.directoryMode);
   }
 
-  const current = existsSync(path) ? readFileSync(path, "utf8") : null;
-  if (current === content) {
+  const previous = statSync(path, { throwIfNoEntry: false });
+  if (previous && readFileSync(path, "utf8") === content) {
     applyMode(path, options.mode);
     return false;
   }
   mkdirSync(targetDir, { recursive: true, mode: options.directoryMode });
-  applyMode(targetDir, options.directoryMode);
 
-  // Write into a sibling temp directory outside the watched target directory so
-  // file watchers such as Traefik do not try to parse half-written temp files.
-  const parentDir = dirname(targetDir);
-  const tempRoot = join(parentDir === targetDir ? targetDir : parentDir, ".terrarium-tmp");
-  mkdirSync(tempRoot, { recursive: true, mode: options.directoryMode });
-  applyMode(tempRoot, options.directoryMode);
-  const tempPath = join(tempRoot, `.${basename(path)}.${process.pid}.tmp`);
-  writeFileSync(tempPath, content, options.mode === undefined ? "utf8" : { encoding: "utf8", mode: options.mode });
-  renameSync(tempPath, path);
-  applyMode(path, options.mode);
+  // Prefer staging outside watched directories. A separate mount or a read-only
+  // parent needs a same-filesystem fallback. No temp file has a watched extension.
+  const replace = (directory: string) => {
+    const temp = mkdtempSync(join(directory, ".terrarium-write-"));
+    try {
+      const pending = join(temp, "pending");
+      const mode = options.mode ?? (previous ? previous.mode & 0o777 : undefined);
+      writeFileSync(pending, content, { flag: "wx", mode });
+      applyMode(pending, mode);
+      renameSync(pending, path);
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  };
+  try {
+    replace(dirname(targetDir));
+  } catch (error) {
+    if (!["EXDEV", "EROFS", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    replace(targetDir);
+  }
   return true;
 }
 
@@ -91,7 +104,13 @@ export function yamlStringify(value: unknown): string {
   return stringify(value);
 }
 
-export type CommandOptions = { cwd?: string; stdin?: string | Uint8Array; env?: Record<string, string>; timeoutMs?: number };
+export type CommandOptions = {
+  cwd?: string;
+  stdin?: string | Uint8Array;
+  env?: Record<string, string>;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+};
 type CommandResult = { exitCode: number; stdout: string; stderr: string };
 
 function commandEnv(extra: Record<string, string> | undefined): Record<string, string> | undefined {
@@ -108,56 +127,27 @@ function commandEnv(extra: Record<string, string> | undefined): Record<string, s
   return { ...env, ...extra };
 }
 
-async function readStream(stream: ReadableStream<Uint8Array> | null): Promise<string> {
-  if (!stream) {
-    return "";
-  }
-  return await new Response(stream).text();
-}
-
-/**
- * Runs a command with consistent quiet/no-throw semantics.
- *
- * Higher-level helpers build on this so the rest of the codebase can choose
- * between fail-fast behavior and explicit exit-code handling.
- */
-async function shellCommand(cmd: string[], options: CommandOptions = {}): Promise<CommandResult> {
-  if (options.timeoutMs !== undefined) return boundedCommand(cmd, options);
-  const proc = Bun.spawn({
-    cmd,
-    cwd: options.cwd,
-    env: commandEnv(options.env),
-    stdin: options.stdin === undefined ? "ignore" : "pipe",
-    stdout: "pipe",
-    stderr: "pipe"
-  });
-  const stdout = readStream(proc.stdout);
-  const stderr = readStream(proc.stderr);
-  try {
-    if (options.stdin !== undefined) {
-      const stdin = proc.stdin as { write(input: string | Uint8Array): unknown; end(): unknown } | undefined;
-      if (!stdin) throw new Error(`failed to open stdin pipe for command: ${cmd[0]}`);
-      await stdin.write(options.stdin);
-      await stdin.end();
-    }
-
-    const [exitCode, stdoutText, stderrText] = await Promise.all([proc.exited, stdout, stderr]);
-    return { exitCode, stdout: stdoutText, stderr: stderrText };
-  } catch (error) {
-    proc.kill("SIGKILL");
-    await Promise.allSettled([proc.exited, stdout, stderr]);
-    throw error;
+export class CommandError extends Error {
+  constructor(
+    readonly operation: string,
+    readonly exitCode: number,
+    prefix = ""
+  ) {
+    // argv, stdin and output may all contain credentials. Keep them out of errors.
+    super(`${prefix ? prefix + ": " : ""}${operation} failed (exit ${exitCode})`);
   }
 }
 
 /** Kill the whole probe process group so a child holding stdout cannot defeat the deadline. */
-function boundedCommand(cmd: string[], options: CommandOptions): Promise<CommandResult> {
+function shellCommand(cmd: string[], options: CommandOptions): Promise<CommandResult> {
   return new Promise((resolve) => {
     const output: Buffer[] = [];
     const errors: Buffer[] = [];
     const grouped = process.platform !== "win32";
     const proc = spawn(cmd[0]!, cmd.slice(1), {
-      cwd: options.cwd, env: commandEnv(options.env), detached: grouped,
+      cwd: options.cwd,
+      env: commandEnv(options.env),
+      detached: grouped,
       stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"]
     });
     let settled = false;
@@ -165,19 +155,47 @@ function boundedCommand(cmd: string[], options: CommandOptions): Promise<Command
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ exitCode, stdout: Buffer.concat(output).toString(), stderr: [Buffer.concat(errors).toString(), detail].filter(Boolean).join("\n") });
+      process.off("SIGINT", interrupt);
+      process.off("SIGTERM", terminate);
+      resolve({
+        exitCode,
+        stdout: Buffer.concat(output).toString(),
+        stderr: [Buffer.concat(errors).toString(), detail].filter(Boolean).join("\n")
+      });
     };
-    const timer = setTimeout(() => {
+    const stop = (code: number, detail: string) => {
       if (grouped && proc.pid) {
-        try { process.kill(-proc.pid, "SIGKILL"); } catch { proc.kill("SIGKILL"); }
+        try {
+          process.kill(-proc.pid, "SIGKILL");
+        } catch {
+          proc.kill("SIGKILL");
+        }
       } else proc.kill("SIGKILL");
       proc.stdin?.destroy();
       proc.stdout?.destroy();
       proc.stderr?.destroy();
-      finish(124, `command timed out after ${options.timeoutMs}ms`);
-    }, options.timeoutMs);
-    proc.stdout?.on("data", (chunk: Buffer) => output.push(chunk));
-    proc.stderr?.on("data", (chunk: Buffer) => errors.push(chunk));
+      finish(code, detail);
+    };
+    const interrupt = () => stop(130, "command interrupted");
+    const terminate = () => stop(143, "command terminated");
+    process.on("SIGINT", interrupt);
+    process.on("SIGTERM", terminate);
+    const timer =
+      options.timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => stop(124, `command timed out after ${options.timeoutMs}ms`), options.timeoutMs);
+    let size = 0;
+    const collect = (target: Buffer[], chunk: Buffer) => {
+      if (settled) return;
+      size += chunk.byteLength;
+      if (size > (options.maxOutputBytes ?? 64 * 1024 * 1024)) {
+        stop(125, "command exceeded output limit");
+        return;
+      }
+      target.push(chunk);
+    };
+    proc.stdout?.on("data", (chunk: Buffer) => collect(output, chunk));
+    proc.stderr?.on("data", (chunk: Buffer) => collect(errors, chunk));
     proc.on("error", (error) => finish(127, error.message));
     proc.on("close", (code) => finish(code ?? 1));
     // A command may exit without reading its input. Its exit status is authoritative.
@@ -190,21 +208,17 @@ function boundedCommand(cmd: string[], options: CommandOptions): Promise<Command
 export async function runText(cmd: string[], prefix: string, options: CommandOptions = {}): Promise<string> {
   const proc = await shellCommand(cmd, options);
   if (proc.exitCode !== 0) {
-    const stdout = proc.stdout.trim();
-    const stderr = proc.stderr.trim();
-    const details = [
-      `command failed (${proc.exitCode}): ${cmd.join(" ")}`,
-      stdout ? `stdout:\n${stdout}` : "",
-      stderr ? `stderr:\n${stderr}` : ""
-    ].filter(Boolean);
-    const rendered = details.join("\n\n");
-    fail(prefix, rendered);
+    throw new CommandError(basename(cmd[0]!), proc.exitCode, prefix);
   }
   return proc.stdout;
 }
 
 /** Runs a command and parses its stdout as JSON. */
-export async function runJson<T>(cmd: string[], prefix: string, options: { cwd?: string; env?: Record<string, string> } = {}): Promise<T> {
+export async function runJson<T>(
+  cmd: string[],
+  prefix: string,
+  options: { cwd?: string; env?: Record<string, string> } = {}
+): Promise<T> {
   const stdout = await runText(cmd, prefix, options);
   return JSON.parse(stdout || "null") as T;
 }
@@ -223,12 +237,16 @@ export async function runAllowFailure(
 }
 
 /** Executes a full shell command string through `bash -lc`. */
-export async function runShell(command: string, prefix: string, options: { cwd?: string; env?: Record<string, string> } = {}): Promise<void> {
+export async function runShell(
+  command: string,
+  prefix: string,
+  options: { cwd?: string; env?: Record<string, string> } = {}
+): Promise<void> {
   await runText(["bash", "-lc", command], prefix, options);
 }
 
 /** Runs a subprocess with inherited stdio for fully interactive flows. */
-export async function runInteractive(cmd: string[], prefix: string, options: { cwd?: string } = {}): Promise<void> {
+export async function runInteractive(cmd: string[], prefix: string, options: { cwd?: string; env?: Record<string, string> } = {}): Promise<void> {
   try {
     await runInteractiveChecked(cmd, options);
   } catch (error) {
@@ -237,18 +255,32 @@ export async function runInteractive(cmd: string[], prefix: string, options: { c
 }
 
 /** Interactive execution that preserves a caller's cleanup and recovery error handling. */
-export async function runInteractiveChecked(cmd: string[], options: { cwd?: string } = {}): Promise<void> {
-  const proc = Bun.spawn({
-    cmd,
-    cwd: options.cwd,
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit"
-  });
-  const exitCode = await proc.exited;
-  if (exitCode !== 0) {
-    throw new Error(`command failed: ${cmd.join(" ")}`);
+export async function runInteractiveChecked(cmd: string[], options: { cwd?: string; env?: Record<string, string> } = {}): Promise<void> {
+  let child;
+  try {
+    child = Bun.spawn({ cmd, cwd: options.cwd, env: { ...process.env, ...options.env }, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+  } catch {
+    throw new CommandError(basename(cmd[0]!), 127);
   }
+  let cancelled = 0;
+  let escalation: ReturnType<typeof setTimeout> | undefined;
+  const stop = (signal: "SIGINT" | "SIGTERM") => {
+    if (cancelled) return;
+    cancelled = signal === "SIGINT" ? 130 : 143;
+    child.kill(signal);
+    escalation = setTimeout(() => child.kill("SIGKILL"), 5000);
+  };
+  const interrupt = () => stop("SIGINT");
+  const terminate = () => stop("SIGTERM");
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  const exitCode = await child.exited.finally(() => {
+    if (escalation) clearTimeout(escalation);
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+  });
+  // A child may trap cancellation, finish cleanup and return zero.
+  if (cancelled || exitCode !== 0) throw new CommandError(basename(cmd[0]!), cancelled || exitCode);
 }
 
 /** Escapes a shell argument for safe interpolation into ad-hoc shell strings. */

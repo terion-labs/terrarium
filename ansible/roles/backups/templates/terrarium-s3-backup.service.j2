@@ -1,9 +1,11 @@
 [Unit]
+OnFailure=terrarium-backup-alert@%n.service
 Description=Export Terrarium ZFS snapshots to S3
 After=network-online.target snap.lxd.daemon.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment=TERRARIUM_BACKUP_SCHEDULED=1
 EnvironmentFile=/etc/terrarium/s3.env
 ExecStart=/usr/local/bin/terrariumctl backup export

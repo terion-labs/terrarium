@@ -247,7 +247,7 @@ describe("Logto Cloud provider", () => {
       { roleIds: ["role-bystanders"] }
     ]);
 
-    expect(progress.map((event) => event.type)).toEqual(["project", "app", "app", "user", "user", "user"]);
+    expect(progress.map((event) => event.type)).toEqual(["project", "role", "role", "role", "role", "app", "app", "user", "user", "user"]);
     expect(fixture).toMatchObject({
       projectId: "logto:run-d",
       projectName: "terrarium-run-d",
@@ -265,6 +265,39 @@ describe("Logto Cloud provider", () => {
       routeUser: { userId: "route-user", email: "agent+run-d@example.net", password: "RoutePass1!", roles: ["agents"] },
       deniedUser: { userId: "denied-user", email: "denied+run-d@example.net", password: "DeniedPass1!", roles: ["bystanders"] }
     });
+  });
+
+  test.each(["committed", "absent", "unrelated"])("reconciles an uncertain Logto role write when %s", async outcome => {
+    let first: Record<string, unknown> | undefined;
+    let writes = 0;
+    const progress: LogtoFixtureProgress[] = [];
+    const calls = installFetchMock(call => {
+      if (callPath(call) === "/api/roles") {
+        if (call.init?.method === "POST" && jsonBody(call).name === "test-admin") {
+          writes++;
+          if (!first) {
+            first = jsonBody(call);
+            return new Response("", { status: 520 });
+          }
+        } else if (first && call.init?.method === "GET" && outcome !== "absent") {
+          return Response.json([{ ...first, id: "existing", description: outcome === "committed" ? first.description : "unrelated" }]);
+        }
+      }
+      return successfulLogtoResponse(call);
+    });
+    const provision = createProvider().provisionFixture("retry", {
+      manage: "manage.test", proxy: "proxy.test", lxd: "lxd.test", auth: "auth.test"
+    }, "test-admin", [], {}, event => { progress.push(event); });
+    if (outcome === "unrelated") {
+      await expect(provision).rejects.toThrow("HTTP 520");
+      expect(calls.some(call => call.init?.method === "DELETE")).toBeFalse();
+    } else {
+      await provision;
+      expect(progress.find(event => event.type === "role")).toMatchObject({
+        roleId: outcome === "committed" ? "existing" : "role-test-admin"
+      });
+    }
+    expect(writes).toBe(outcome === "absent" ? 2 : 1);
   });
 
   test("creates a dedicated secret when the application response omits the legacy secret", async () => {

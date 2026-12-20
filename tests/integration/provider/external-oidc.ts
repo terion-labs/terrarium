@@ -12,6 +12,7 @@ export type IntegrationOidcFixtureProgress =
       adminGroup: string;
       routeGroups: string[];
     }
+  | { type: "role"; fixtureSlug: string; roleId: string; roleName: string }
   | {
       type: "app";
       fixtureSlug: string;
@@ -32,6 +33,7 @@ export type IntegrationOidcFixtureProgressHandler = (progress: IntegrationOidcFi
 
 export type IntegrationOidcFixtureOptions = {
   extraDomains?: DomainBundle[];
+  rolePrefix?: string;
 };
 
 export type ExternalOidcCleanupStep = Extract<CleanupStep, { provider: "external-oidc" }>;

@@ -40,9 +40,6 @@ describe("Ansible Logto runtime role", () => {
     expect(defaults).toContain('terrarium_logto_seed_dir: "{{ terrarium_logto_dir }}/seed"');
     expect(defaults).toContain('terrarium_logto_stage_dir: "{{ terrarium_state_dir }}/logto-container"');
     expect(defaults).toContain('terrarium_logto_app_image: ""');
-    expect(defaults).toContain(
-      'terrarium_logto_app_image_fallback: "ghcr.io/logto-io/logto:1.42.0@sha256:aac94e24ab7bef59be5d1809b1481b179495aaa75bb9dc2895ceae46e4117854"'
-    );
     expect(defaults).not.toContain("logto:latest");
     expect(defaults).toContain('terrarium_logto_postgres_image: ""');
     expect(defaults).toContain("terrarium_logto_postgres_image_hardened");
@@ -98,7 +95,7 @@ describe("Ansible Logto runtime role", () => {
     expect(tasks).toContain("ensure_proxy terrarium-logto-admin {{ terrarium_logto_admin_port }}");
     expect(tasks).toContain("Run Logto reconciliation");
     expect(tasks).toContain("/usr/local/bin/terrariumctl idp sync");
-    expect(tasks).toContain("environment:\n        TERRARIUM_LOGTO_ADMIN_PASSWORD: \"{{ terrarium_logto_admin_password_raw.stdout }}\"");
+    expect(tasks).toContain("TERRARIUM_LOGTO_ADMIN_PASSWORD: \"{{ terrarium_logto_admin_password_raw.stdout }}\"");
     expect(tasks).not.toContain("TERRARIUM_LOGTO_ADMIN_PASSWORD: \"{{ terrarium_root_password_plaintext");
     expect(tasks.slice(adminPasswordReadIndex, syncIndex)).toContain("no_log: true");
     expect(tasks.slice(syncIndex, disabledIndex)).toContain("no_log: true");
