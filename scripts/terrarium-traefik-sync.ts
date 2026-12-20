@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { URL } from "node:url";
 import { dirname, join } from "node:path";
 import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { configString, loadConfig, readJsonFile, runAllowFailure, writeIfChanged, writeJsonFile, yamlStringify } from "./lib/common";
+import { configBoolean, configString, loadConfig, readJsonFile, runAllowFailure, writeIfChanged, writeJsonFile, yamlStringify } from "./lib/common";
 
 import { lxcArgs, lxcCommand, parseInstance, vmCapability, type LxdRunner, type VmCapability } from "./lib/lxd-instance";
 import { ensureIngressInstance, ingressInstanceName, managedInstanceAddress } from "./lib/lxd-ingress";
@@ -1383,15 +1383,18 @@ function parseNumericId(value: string, label: string): number {
   return parsed;
 }
 
-async function resolveRouteAuthOauth2ProxyGid(config: Record<string, unknown>): Promise<string | null> {
+export async function resolveRouteAuthOauth2ProxyGid(
+  config: Record<string, unknown>,
+  run: typeof runAllowFailure = runAllowFailure
+): Promise<string | null> {
   const configured = configString(config, "terrarium_oauth2_proxy_gid");
-  if (configured) {
+  if (configured && !configBoolean(config, "terrarium_cluster_enabled")) {
     parseNumericId(configured, "terrarium_oauth2_proxy_gid");
     return configured;
   }
 
   const groupName = configString(config, "terrarium_oauth2_proxy_group", DEFAULT_OAUTH2_PROXY_GROUP);
-  const result = await runAllowFailure(["getent", "group", groupName]);
+  const result = await run(["getent", "group", groupName], { timeoutMs: 10_000 });
   if (result.exitCode !== 0) {
     return null;
   }

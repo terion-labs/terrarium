@@ -82,7 +82,8 @@
     - name: Ensure oauth2-proxy host group
       ansible.builtin.group:
         name: "{{ terrarium_oauth2_proxy_group }}"
-        gid: "{{ (terrarium_oauth2_proxy_gid | default('', true) | string | length > 0) | ternary(terrarium_oauth2_proxy_gid, omit) }}"
+        # Older shared configs persisted the seed's numeric GID.
+        gid: "{{ omit if terrarium_cluster_enabled | default(false) | bool else terrarium_oauth2_proxy_gid | default(omit, true) }}"
         system: true
         state: present
 
@@ -90,12 +91,10 @@
       ansible.builtin.getent:
         database: group
         key: "{{ terrarium_oauth2_proxy_group }}"
-      when: terrarium_oauth2_proxy_gid_effective is not defined
 
     - name: Set oauth2-proxy host GID
       ansible.builtin.set_fact:
         terrarium_oauth2_proxy_gid_effective: "{{ ansible_facts.getent_group[terrarium_oauth2_proxy_group][1] }}"
-      when: terrarium_oauth2_proxy_gid_effective is not defined
 
     - name: Create oauth2-proxy directories
       ansible.builtin.file:

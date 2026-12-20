@@ -15,6 +15,7 @@ import {
   formatRouteAuthReadinessError,
   parseProxyListenPort,
   planProxyBackendEntries,
+  resolveRouteAuthOauth2ProxyGid,
   validateProxyLabel
 } from "../scripts/terrarium-traefik-sync";
 import { buildZitadelCloudRedirectUris } from "./integration/provider/zitadel-cloud";
@@ -205,6 +206,20 @@ describe("terrarium route auth generation", () => {
     expect(render("private-secret", "bootstrap")).toBe(first);
     expect(render("rotated-secret", "bootstrap")).not.toBe(first);
     expect(render("private-secret", "public")).not.toBe(first);
+  });
+
+  test("cluster route auth uses each member's group, ignoring a saved seed GID even if lookup fails", async () => {
+    const config = { ...routeAuthConfig, terrarium_cluster_enabled: "yes", terrarium_oauth2_proxy_group: "auth-fixture" };
+    for (const gid of ["401", "957"]) {
+      const local = await resolveRouteAuthOauth2ProxyGid(config, async cmd => {
+        expect(cmd).toEqual(["getent", "group", "auth-fixture"]);
+        return { exitCode: 0, stdout: `auth-fixture:x:${gid}:\n`, stderr: "" };
+      });
+      expect(local).toBe(gid);
+    }
+    const unavailable = async () => ({ exitCode: 2, stdout: "", stderr: "" });
+    expect(await resolveRouteAuthOauth2ProxyGid(config, unavailable)).toBeNull();
+    expect(await resolveRouteAuthOauth2ProxyGid({ ...config, terrarium_cluster_enabled: false }, unavailable)).toBe("47201");
   });
 
   test("uses a provisioned host group gid for route-auth oauth2-proxy config access", () => {
