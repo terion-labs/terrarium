@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { applyStorage, planStorage, type StorageHost } from "./storage-plan";
-import { localPool, verifyStorage, type PoolIdentity } from "./local-pool";
-import { preflightJoinStorage } from "../ctl/join-storage";
+import { localPool, verifyLxdPool, verifyStorage, type PoolIdentity } from "./local-pool";
+import { preflightJoinStorage, prepareJoinStorage } from "../ctl/join-storage";
 
 const disk = { mode: "disk", source: "auto", size: "" };
 const identity = { pool: "terrarium", guid: "12125210977523224727", source: "/dev/sdb3", partuuid: "caab-3" };
@@ -171,21 +171,47 @@ describe("member-local storage ownership", () => {
     installed();
     state.vdev = "/dev/sdc3";
     expect((await verifyStorage(identity.pool, false, host.run, identity)).source).toBe("/dev/sdc3");
+    await expect(prepareJoinStorage(identity, false, host.run)).rejects.toThrow("path changed after review");
     await expect(verifyStorage(identity.pool, true, host.run, { ...identity, guid: "42" })).rejects.toThrow("identity changed");
     state.fail = "zpool list";
     await expect(localPool(identity.pool, host.run)).rejects.toThrow("timed out");
     expect(state.writes).toEqual([]);
   });
 
-  test("prepared joiner accepts a pristine pool without standalone LXD registration only", async () => {
+  test("a prepared member registers the verified pool outside LXD join rollback and tolerates retry", async () => {
     const { host, state, installed } = fixture();
     installed();
-    const run = (args: string[]) => args.at(-1) === "/1.0/storage-pools" ? Promise.resolve("[]") : host.run(args);
-    await expect(preflightJoinStorage(identity.pool, host.run, identity, true)).rejects.toThrow("no registered");
+    const run = async (args: string[]) => {
+      if (args.at(-1) === "/1.0/storage-pools" && !state.writes.length) return "[]";
+      if (args.includes("create")) {
+        state.writes.push(args.slice(1).join(" "));
+        state.datasets += "\nterrarium/custom\tfilesystem";
+        return "";
+      }
+      return host.run(args);
+    };
     await expect(preflightJoinStorage(identity.pool, run, identity, true)).rejects.toThrow("only its empty root");
     state.datasets = "terrarium\tfilesystem";
     expect(await preflightJoinStorage(identity.pool, run, identity, true)).toEqual(identity);
     expect(state.writes).toEqual([]);
+    await prepareJoinStorage(identity, true, run);
+    await prepareJoinStorage(identity, true, run);
+    expect(state.writes).toEqual(["--project default storage create terrarium zfs source=terrarium"]);
+    state.volumes.push({ name: "db" });
+    await expect(prepareJoinStorage(identity, true, run)).rejects.toThrow("volumes");
+  });
+
+  test("clustered storage must use the local member's live registration", async () => {
+    const { host, state } = fixture();
+    const env = { server_clustered: true, server_name: "member-2" };
+    const run = (args: string[]) => {
+      expect(args.at(-1)).toBe("/1.0/storage-pools/terrarium?target=member-2");
+      return host.run([...args.slice(0, -1), "/1.0/storage-pools/terrarium"]);
+    };
+    await expect(verifyLxdPool(identity.pool, run, { server_clustered: true })).rejects.toThrow("identify");
+    expect(await verifyLxdPool(identity.pool, run, env)).toEqual(env);
+    state.lxdSource = "wrong";
+    await expect(verifyLxdPool(identity.pool, run, env)).rejects.toThrow("does not own");
   });
 
   test.each(["IdP", "volume", "snapshot", "dataset", "ownership", "PARTUUID", "missing"])("blocks join before mutations for %s", async risk => {

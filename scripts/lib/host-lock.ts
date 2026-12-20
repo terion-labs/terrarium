@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 /** The child owns the kernel lock until its stdin closes, including abrupt parent exits. */
-export async function acquireHostLock(name: "mount" | "backup", waitSeconds: number): Promise<(() => Promise<void>) | undefined> {
+export async function acquireHostLock(name: "mount" | "backup" | "cluster-invite", waitSeconds: number): Promise<(() => Promise<void>) | undefined> {
   const root = process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium";
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const args = [

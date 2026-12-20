@@ -23,7 +23,7 @@ import { updateCmd } from "./ctl/update";
 import { verifyOidcConfig, verifyS3Config } from "./ctl/verify";
 import { normalizeS3Endpoint } from "./lib/common";
 import { applyStorage, blockTargets, describeTarget, planStorage, type Allocation, type StoragePlan } from "./lib/storage-plan";
-import { DEFAULT_POOL, verifyStorage } from "./lib/local-pool";
+import { DEFAULT_POOL, storageCommand, verifyLxdPool, verifyStorage } from "./lib/local-pool";
 import { hasConfigDocument } from "./lib/config-store";
 import {
   PUBLIC_IDP_PROVIDERS,
@@ -1339,12 +1339,15 @@ export function registerInstallCommand(cli: CAC): void {
     .option("--storage-size <size>", "File or new partition size")
     .option("--pool <name>", "Local pool to verify")
     .option("--remember", "Record the identity of a verified legacy LXD pool")
+    .option("--lxd", "Also check this member's LXD storage registration")
     .usage("storage plan --storage-mode file [--storage-size 64G] | storage verify [--pool NAME]")
     .action(async (action, raw) => {
       const options = raw as Record<string, unknown>;
       if (action === "verify") {
         const pool = readCliOption(options, "pool") || DEFAULT_POOL;
-        console.log(JSON.stringify(await verifyStorage(pool, Boolean(options.remember)), null, 2));
+        const identity = await verifyStorage(pool, Boolean(options.remember));
+        if (options.lxd) await verifyLxdPool(pool, storageCommand);
+        console.log(JSON.stringify(identity, null, 2));
       } else if (action === "plan") {
         const plan = await planStorage({
           mode: readCliOption(options, "storageMode"),
