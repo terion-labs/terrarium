@@ -1,0 +1,9 @@
+[Unit]
+Description=Check local Terrarium backup freshness
+After=snap.lxd.daemon.service
+OnFailure=terrarium-backup-alert@%n.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90
+ExecStart=/usr/local/bin/terrariumctl backup coverage

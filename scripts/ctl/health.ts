@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { configRevision, decodeConfig, readConfigSnapshot } from "../lib/config-store";
 import { isInfrastructureInstance, lxcArgs, parseInstance, parseVmCapability, type LxdInstance } from "../lib/lxd-instance";
 import { configBoolean, configString, runAllowFailure } from "../lib/common";
+import { parseProxyLabel } from "../terrarium-traefik-sync";
 import { readBackupCoverage } from "../lib/backup-coverage";
 import { CONFIG_PATH, defaultServiceDomain, idpEnabled } from "./context";
 import { localIdpRuntimeDescriptor, localIdpServiceStatusCommand } from "./idp-runtime";
@@ -35,6 +36,14 @@ export function endpoints(config: Config) {
   const root = configString(config, "terrarium_root_domain");
   const domain = (name: string) => configString(config, "terrarium_" + name + "_domain", defaultServiceDomain(root, ip, name));
   return { manage: domain("manage"), proxy: domain("proxy"), lxd: domain("lxd") };
+}
+
+function publicRoutes(label: string) {
+  try {
+    return parseProxyLabel(label).map(item => item.kind === "http"
+      ? item.scheme + "://" + item.host + item.path
+      : item.kind + "/" + item.hostPort);
+  } catch { return null; }
 }
 
 export async function collectHealth(config: Config, run: Runner, store: string) {
@@ -77,7 +86,9 @@ export async function collectHealth(config: Config, run: Runner, store: string) 
       name: i.name, type: i.type, status: i.status, location: i.location, owner: i.config["user.terrarium.owner"],
       expiresAt: i.config["user.terrarium.expires_at"], cpu: i.expanded_config["limits.cpu"], memory: i.expanded_config["limits.memory"],
       disk: Object.values(i.expanded_devices).find(d => d.type === "disk" && d.path === "/")?.size,
-      published: Boolean(i.config["user.proxy"]?.trim()), backups: coverage.filter(row => row.instance === i.name)
+      published: Boolean(i.config["user.proxy"]?.trim()),
+      routes: i.config["user.proxy"] ? publicRoutes(i.config["user.proxy"]) : [],
+      backups: coverage.filter(row => row.instance === i.name)
     })) ?? null
   };
 }
@@ -129,6 +140,53 @@ export async function diagnose(config: Config, health: Awaited<ReturnType<typeof
   return checks;
 }
 
+type Health = Awaited<ReturnType<typeof collectHealth>>;
+type Guest = NonNullable<Health["workloads"]>[number];
+
+export async function inspectWorkload(guest: Guest, health: Health, run: Runner) {
+  const next: string[] = [];
+  let usage;
+  const running = guest.status.toLowerCase() === "running";
+  if (running) {
+    try {
+      const response = await run(lxcArgs("query", "/1.0/instances/" + encodeURIComponent(guest.name) + "/state?project=default"), { timeoutMs: 10000 });
+      if (response.exitCode === 0) {
+        const state = JSON.parse(response.stdout);
+        const metric = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : null;
+        usage = {
+          memoryBytes: metric(state?.memory?.usage), peakMemoryBytes: metric(state?.memory?.usage_peak),
+          diskBytes: metric(state?.disk?.root?.usage), cpuNanoseconds: metric(state?.cpu?.usage)
+        };
+      }
+    } catch { /* Degrade gracefully when a guest stops during inspection. */ }
+    if (!usage) next.push("lxc info " + guest.name);
+  }
+  let routing;
+  if (guest.published) {
+    routing = !guest.routes ? "invalid label" : !running ? "stopped"
+      : health.services["traefik.service"] !== "active" ? "proxy unavailable"
+      : health.sync.result !== "success" || !Number(health.sync.start) ? "sync unconfirmed" : "last sync succeeded";
+    if (running && routing !== "last sync succeeded") next.push("trm proxy sync");
+  }
+  if (guest.backups.some(row => row.status !== "ok")) next.push("trm backup list --instance " + guest.name);
+  return { version: 1, ...guest, usage: usage ?? null, routing, sync: guest.published ? health.sync : undefined, next };
+}
+
+export function formatInspection(result: Awaited<ReturnType<typeof inspectWorkload>>) {
+  const bytes = (value?: number | null) => value == null ? "unknown" : (value / 1048576).toFixed(1) + " MiB";
+  return [
+    [result.name, result.type, result.status, result.location || "local"].join("  "),
+    "Owner  " + (result.owner || "unassigned") + "    Expires  " + (result.expiresAt || "never"),
+    "CPU limit  " + (result.cpu || "inherited") + "    CPU time  " + (result.usage?.cpuNanoseconds == null ? "unknown" : (result.usage.cpuNanoseconds / 1e9).toFixed(2) + " s"),
+    "Memory  " + bytes(result.usage?.memoryBytes) + "    Limit  " + (result.memory || "inherited"),
+    "Root disk  " + bytes(result.usage?.diskBytes) + "    Limit  " + (result.disk || "inherited"),
+    "Routes  " + (result.routing ?? "private"),
+    ...(result.routes ?? []).map(item => "  " + item),
+    ...result.backups.map(row => [row.destination, row.status, "last verified", row.lastVerified || "never"].join("  ")),
+    ...result.next.map(command => "Check  " + command)
+  ].join("\n");
+}
+
 export async function diagnosticsCmd(mode: "inspect" | "doctor", json: boolean, name?: string) {
   const { config, store, revision } = activeConfiguration();
   const health = await collectHealth(config, runAllowFailure, store);
@@ -136,8 +194,8 @@ export async function diagnosticsCmd(mode: "inspect" | "doctor", json: boolean, 
     if (!health.workloads) throw new Error("LXD inventory unavailable");
     const guest = health.workloads.find(i => i.name === name);
     if (!guest) throw new Error("Workload not found on this member");
-    const result = { version: 1, ...guest, sync: guest.published ? health.sync : undefined };
-    console.log(json ? JSON.stringify(result) : JSON.stringify(result, null, 2));
+    const result = await inspectWorkload(guest, health, runAllowFailure);
+    console.log(json ? JSON.stringify(result) : formatInspection(result));
     return;
   }
   const checks = await diagnose(config, health, revision, runAllowFailure);

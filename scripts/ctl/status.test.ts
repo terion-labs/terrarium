@@ -157,3 +157,25 @@ test("doctor surfaces low space, untrusted TLS and service timeouts", async () =
   expect(checks.some(c => c.status === "unknown" && c.name === "traefik.service")).toBe(true);
   expect(checks.every(c => c.next)).toBe(true);
 });
+
+test("inspect reports resource use and only the public route, with remediation when sync failed", async () => {
+  const { collectHealth, inspectWorkload, formatInspection } = await import("./health");
+  const health = await collectHealth({ terrarium_idp_mode: "oidc" }, async args => {
+    if (args[0] === "systemctl") return active("Id=traefik.service\nActiveState=active\n\nId=terrarium-traefik-sync.service\nResult=exit-code");
+    if (args.includes("/1.0")) return active('{"environment":{"server_clustered":false}}');
+    return active(JSON.stringify([{ name: "app", status: "Running", type: "container", config: {
+      "user.proxy": "https://app.example.test:8080", "user.terrarium.owner": "dev",
+      "user.password": "sensitive", "limits.memory": "2GiB"
+    } }]));
+  }, "test");
+  const guest = health.workloads![0]!;
+  const details = await inspectWorkload(guest, health, async args => {
+    expect(args).toContain("/1.0/instances/app/state?project=default");
+    return active('{"memory":{"usage":1048576},"cpu":{"usage":0},"disk":{"root":{"usage":32768}},"network":{"value":"sensitive"}}');
+  });
+  expect(details.next).toContain("trm proxy sync");
+  expect(formatInspection(details)).toContain("1.0 MiB");
+  expect(formatInspection(details)).toContain("app.example.test");
+  expect(JSON.stringify(details)).not.toContain("sensitive");
+  expect((await inspectWorkload(guest, health, async () => { throw new Error("stopped"); })).next).toContain("lxc info app");
+});

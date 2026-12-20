@@ -275,7 +275,7 @@
   failed_when: false
   when: not terrarium_enable_syncoid
 
-- name: Install opt-in weekly recovery verification units
+- name: Install backup alert, coverage and recovery verification units
   ansible.builtin.copy:
     src: "{{ item }}"
     dest: "/etc/systemd/system/{{ item }}"
@@ -283,4 +283,14 @@
   loop:
     - terrarium-backup-verify@.service
     - terrarium-backup-verify@.timer
+    - terrarium-backup-alert@.service
+    - terrarium-backup-coverage.service
+    - terrarium-backup-coverage.timer
   notify: reload systemd
+
+- name: Check freshness when any remote destination is configured
+  ansible.builtin.systemd:
+    name: terrarium-backup-coverage.timer
+    daemon_reload: true
+    enabled: "{{ terrarium_enable_s3 | bool or terrarium_enable_syncoid | bool }}"
+    state: "{{ 'started' if terrarium_enable_s3 | bool or terrarium_enable_syncoid | bool else 'stopped' }}"

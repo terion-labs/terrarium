@@ -1,4 +1,5 @@
 [Unit]
+OnFailure=terrarium-backup-alert@%n.service
 Description=Replicate Terrarium datasets with syncoid
 After=network-online.target
 Wants=network-online.target

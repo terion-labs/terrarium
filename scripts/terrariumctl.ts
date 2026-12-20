@@ -117,10 +117,10 @@ cli.command("inspect <name>", "Show local workload placement, resources, routing
   .action(async (name, options) => diagnosticsCmd("inspect", options.json, name));
 
 cli
-  .command("backup <action>", "Backup operations: list, snapshot, export, replicate, verify, restore, retained, retire")
+  .command("backup <action>", "Backup operations: list, coverage, snapshot, export, replicate, verify, restore, retained, retire")
   .option("--source <source>", "Restore source: local, s3 or s3-legacy")
   .option("--instance <name>", "Instance name")
-  .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
+  .option("--at <snapshotOrTimestamp>", "Exact snapshot, backup ID or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
   .option("--expect-plan <id>", "Require the reviewed restore point and target")
   .option("--level <level>", "Verification level: catalog, stream, boot, application")
@@ -128,7 +128,7 @@ cli
   .option("--max-age <hours>", "Reject verification points older than this many hours")
   .option("--before <path>", "Guest executable before a manual snapshot")
   .option("--after <path>", "Guest cleanup executable paired with --before")
-  .usage("backup list | backup snapshot --instance NAME [--before PATH --after PATH] | backup verify --instance NAME [--source local|s3] [--level LEVEL] | backup export | backup replicate | backup retained | backup retire --instance NAME --at DATASET | backup restore [--source local|s3|s3-legacy] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
+  .usage("backup list | backup coverage | backup snapshot --instance NAME [--before PATH --after PATH] | backup verify --instance NAME [--source local|s3] [--level LEVEL] | backup export | backup replicate | backup retained | backup retire --instance NAME --at DATASET | backup restore [--source local|s3|s3-legacy] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
   .action(async (action, options) => {
     if (options.expectPlan !== undefined && action !== "restore") throw new Error("--expect-plan requires backup restore");
     const plan = await approvedPlan("restore", options);
@@ -557,7 +557,7 @@ cli
 cli
   .command("idp <action>", "Identity provider operations")
   .option("--source <source>", "Restore source: local, s3 or s3-legacy")
-  .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
+  .option("--at <snapshotOrTimestamp>", "Exact snapshot, backup ID or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
   .option("--lines <count>", "Log lines to show", { ...STRING_OPTION, default: "120" })
   .usage("idp sync | idp status | idp logs [--lines N] | idp backup | idp restore [--source local|s3] [--at SNAPSHOT|TIMESTAMP] [--as-new NAME]")

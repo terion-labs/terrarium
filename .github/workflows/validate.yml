@@ -41,6 +41,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -55,7 +57,10 @@ jobs:
           bunx playwright install --with-deps chromium
           bun run build
           bun run docs:build
-          bun tests/docs-browser.ts
+      - name: Exercise the published docs in Chromium
+        run: bun tests/docs-browser.ts
+      - name: Install Ansible collections
+        run: |
           cd ansible
           for attempt in 1 2 3 4; do
             if ansible-galaxy collection install -r requirements.yml; then

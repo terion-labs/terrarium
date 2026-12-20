@@ -29,7 +29,7 @@ function commandSpec(registry: Registry) {
 type Spec = ReturnType<typeof commandSpec>;
 
 const actions: Record<string, string[]> = {
-  backup: ["list", "export", "replicate", "restore", "retained", "retire", "verify", "snapshot"],
+  backup: ["list", "coverage", "export", "replicate", "restore", "retained", "retire", "verify", "snapshot"],
   image: ["create", "list", "launch", "delete"],
   config: ["import", "export"],
   cluster: ["status", "init", "invite", "token", "join", "evacuate", "restore", "move", "remove", "ovn"],

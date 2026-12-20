@@ -1,0 +1,10 @@
+[Unit]
+Description=Check local Terrarium backup freshness twice an hour
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=30min
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target

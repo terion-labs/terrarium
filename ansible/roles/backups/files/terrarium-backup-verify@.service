@@ -1,4 +1,5 @@
 [Unit]
+OnFailure=terrarium-backup-alert@%n.service
 Description=Reconstruct and verify the latest S3 restore point for %i
 After=network-online.target snap.lxd.daemon.service
 Wants=network-online.target

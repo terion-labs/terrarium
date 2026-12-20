@@ -1,6 +1,7 @@
 export { prepareRootfsDirectoryForLxdRecover, mountRootfsDatasetForLxdRecover } from "../lib/recovery-rootfs";
 export { rewriteRecoveredBackupMetadata, rewriteBackupYaml } from "../lib/recovery-metadata";
 export { assertNewRestoreTargetIsUnused } from "../lib/restore-target";
+import { checkBackupCoverage } from "../lib/backup-job";
 import { verifyRecovery } from "./backup-verify";
 import { snapshotGuest } from "./snapshot";
 import { replicateBackupSets } from "./replicate";
@@ -88,6 +89,11 @@ export async function backupActionCmd(
   for (const name of [instance, asNew].filter(Boolean))
     if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(name!)) throw new Error(`Invalid LXD instance name: ${name}`);
   if (action === "list") return backupListCmd(instance);
+  if (action === "coverage") {
+    const rows = await checkBackupCoverage(requireConfig());
+    console.log("Checked " + rows.length + " local backup destinations");
+    return;
+  }
   if (action === "export") return backupExportCmd();
   if (action === "replicate") return replicateBackupSets(requireConfig());
   if (action === "retained") return listRetained(configString(requireConfig(), "terrarium_lxd_pool_name", "terrarium"));

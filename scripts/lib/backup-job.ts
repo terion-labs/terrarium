@@ -1,5 +1,5 @@
 import { acquireHostLock } from "./host-lock";
-import { isBackupGuest, recordBackup, type BackupDestination } from "./backup-coverage";
+import { isBackupGuest, readBackupCoverage, recordBackup, type BackupDestination } from "./backup-coverage";
 import { listInstances, vmCapability, type LxdInstance } from "./lxd-instance";
 import { instanceStorage, snapshotInventory, snapshotSets, type InstanceStorage, type SnapshotComponent } from "./lxd-storage";
 
@@ -21,15 +21,27 @@ export async function withBackupLock<T>(
   throw new Error("Another Terrarium backup or restore is running");
 }
 
+export async function localBackupGuests(host = vmCapability, list = listInstances) {
+  const [server, guests] = await Promise.all([host(), list()]);
+  if (server.clustered && (!server.member || guests.some(guest => !guest.location))) {
+    throw new Error("Cannot determine local backup ownership. Check LXD cluster membership.");
+  }
+  return guests.filter(guest => isBackupGuest(guest) && (!server.clustered || guest.location === server.member));
+}
+
+export async function checkBackupCoverage(config: Record<string, unknown>, guests = localBackupGuests) {
+  const rows = readBackupCoverage(config, await guests());
+  const overdue = rows.filter(row => row.status !== "ok" && row.status !== "pending");
+  if (overdue.length) throw new Error(overdue.map(row => [row.instance, row.destination, row.status].join(" ")).join("\n"));
+  return rows;
+}
+
 export async function runBackupJobs(
   config: Record<string, unknown>,
   destination: BackupDestination,
   transfer: (instance: LxdInstance, storage: InstanceStorage, sets: SnapshotComponent[][]) => Promise<string>
 ) {
-  const host = await vmCapability();
-  const instances = (await listInstances()).filter(
-    (guest) => isBackupGuest(guest) && (!host.clustered || guest.location === host.member)
-  );
+  const instances = await localBackupGuests();
   const inventory = await snapshotInventory();
   const pools = new Map<string, string>();
   const errors: string[] = [];

@@ -123,3 +123,17 @@ test("45 VM pairs need one unchanged inspection or three remote calls including 
   ).rejects.toThrow("identity mismatch");
   expect(calls).toHaveLength(5);
 });
+
+test("coverage alerts for missing local destinations and refuses an ambiguous cluster inventory", async () => {
+  const { checkBackupCoverage, localBackupGuests } = await import("./backup-job");
+  const guests = ["one", "two"].map(location => parseInstance({
+    name: "guest-" + location, type: "container", location, config: { "volatile.uuid": "fixture-" + location }
+  }));
+  const host = async () => ({ clustered: true, member: "one", architectures: [], available: true, reason: "" });
+  const local = () => localBackupGuests(host, async () => guests);
+  expect((await local()).map(i => i.name)).toEqual(["guest-one"]);
+  await expect(checkBackupCoverage({ terrarium_enable_s3: true }, local)).rejects.toThrow(/^guest-one s3 missing$/);
+  expect(await checkBackupCoverage({}, local)).toEqual([]);
+  guests[1]!.location = "";
+  await expect(local()).rejects.toThrow("ownership");
+});

@@ -137,3 +137,9 @@ trm idp restore
 ```
 
 This applies to the configured local provider, including ZITADEL and Logto. An external provider's data is backed up by its operator.
+
+## Backup alerts
+
+Run `trm backup coverage` on each member to check enabled S3 and Syncoid destinations. A missing, failed or stale point returns a nonzero exit code. The age limit is two hours from snapshot creation. A running transfer has a grace period. Use `trm inspect NAME` to see the last verified point.
+
+When either destination is enabled, `terrarium-backup-coverage.timer` checks local coverage about every 30 minutes. Inspect failures with `journalctl -u terrarium-backup-coverage.service`. Export, replication, weekly verification and coverage failures also activate a local systemd notification unit. To send alerts to your existing monitoring system, install a trusted root-owned executable at `/etc/terrarium/backup-alert` with mode `0700`. It receives the failed unit name as its sole argument. Keep credentials in a root-only file under `/etc/terrarium`. The hook runs with a read-only system filesystem, a private temporary directory and a 60-second timeout. Configure deduplication in the handler for persistent failures. No external notification service is enabled by default.
