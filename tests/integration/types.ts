@@ -13,7 +13,6 @@ export type IntegrationCliOptions = {
 
 export type IntegrationConfig = {
   suite: SuiteName;
-  only: Set<string>;
   keepOnFailure: boolean;
   reuseInfra: boolean;
   releasePreflight: boolean;

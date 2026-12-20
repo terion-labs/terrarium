@@ -125,14 +125,15 @@ describe("ZITADEL Cloud provider", () => {
     }
   });
 
-  test("stale cleanup removes only integration-shaped ZITADEL users and projects", async () => {
+  test("stale cleanup preserves overlapping jobs and undated ZITADEL fixtures", async () => {
+    const details = { creationDate: "2020-01-01T00:00:00Z" };
     const calls = installFetchMock((call) => {
       const method = call.init?.method ?? "GET";
       const path = callPath(call);
       if (method === "POST" && path === "/management/v1/users/_search") {
         return Response.json({
           result: [
-            { id: "user-1", preferredLoginName: "admin+gha-123abc@example.net" },
+            { details, id: "user-1", preferredLoginName: "admin+gha-123abc@example.net" },
             { id: "user-2", preferredLoginName: "person@example.net" },
             { human: { userId: "user-3", email: { email: "agent+local-abc123-dev@example.net" } } }
           ]
@@ -141,9 +142,9 @@ describe("ZITADEL Cloud provider", () => {
       if (method === "POST" && path === "/management/v1/projects/_search") {
         return Response.json({
           result: [
-            { id: "project-1", name: "terrarium-gha-123abc" },
+            { details, id: "project-1", name: "terrarium-gha-123abc" },
             { id: "project-2", name: "production-terrarium" },
-            { id: "project-3", name: "terrarium-local-abc123-dev" }
+            { details: { creationDate: new Date().toISOString() }, id: "project-3", name: "terrarium-local-abc123-dev" }
           ]
         });
       }
@@ -156,10 +157,8 @@ describe("ZITADEL Cloud provider", () => {
     expect(calls.map(callPath)).toEqual([
       "/management/v1/users/_search",
       "/management/v1/users/user-1",
-      "/management/v1/users/user-3",
       "/management/v1/projects/_search",
-      "/management/v1/projects/project-1",
-      "/management/v1/projects/project-3"
+      "/management/v1/projects/project-1"
     ]);
   });
 

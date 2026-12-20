@@ -164,14 +164,32 @@ download_release_bundle() {
   local attestation_url="https://github.com/${GITHUB_REPO}/releases/download/${resolved_ref}/${attestation_name}"
   local checksum_line
 
-  log "downloading Terrarium release bundle ${resolved_ref} (${arch})"
-  curl -fsSL "${asset_url}" -o "${bundle_dir}/${bundle_name}" || return 1
-  curl -fsSL "${checksums_url}" -o "${bundle_dir}/SHA256SUMS" || return 1
-  curl -fsSL "${attestation_url}" -o "${bundle_dir}/${attestation_name}" || return 1
+  if [[ -n "${TERRARIUM_RELEASE_DIR:-}" ]]; then
+    # Preflight runs before the release exists. Verify the same signed files
+    # as a network install, in a fresh directory, without a download fallback.
+    [[ "${resolved_ref}" == "${EMBEDDED_BOOTSTRAP_REF}" && "${TERRARIUM_REVISION:-}" =~ ^[a-f0-9]{40}$ ]] || return 1
+    cp -- "${TERRARIUM_RELEASE_DIR}/${bundle_name}" "${TERRARIUM_RELEASE_DIR}/SHA256SUMS" \
+      "${TERRARIUM_RELEASE_DIR}/${attestation_name}" "${bundle_dir}/" || return 1
+  else
+    log "downloading Terrarium release bundle ${resolved_ref} (${arch})"
+    curl -fsSL "${asset_url}" -o "${bundle_dir}/${bundle_name}" || return 1
+    curl -fsSL "${checksums_url}" -o "${bundle_dir}/SHA256SUMS" || return 1
+    curl -fsSL "${attestation_url}" -o "${bundle_dir}/${attestation_name}" || return 1
+  fi
   checksum_line="$(awk -v asset="${bundle_name}" '$2 == asset || $2 == "*" asset { print $1 "  " asset; found = 1 } END { if (!found) exit 1 }' "${bundle_dir}/SHA256SUMS")" || return 1
   (cd "${bundle_dir}" && printf '%s\n' "${checksum_line}" | sha256sum -c -) || return 1
   gh attestation verify "${bundle_dir}/${bundle_name}" --bundle "${bundle_dir}/${attestation_name}" -R "${GITHUB_REPO}" --signer-workflow "${GITHUB_REPO}/.github/workflows/release.yml" || return 1
-  unzip -q "${bundle_dir}/${bundle_name}" -d "${bundle_dir}"
+  unzip -q "${bundle_dir}/${bundle_name}" -d "${bundle_dir}" || return 1
+  if [[ -n "${TERRARIUM_RELEASE_DIR:-}" || -f "${bundle_dir}/release.json" ]]; then
+    python3 - "${bundle_dir}" "${resolved_ref}" "${arch}" "${TERRARIUM_REVISION:-}" <<'PYTHON' || return 1
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+release = json.loads((root / "release.json").read_text())
+runtime = json.loads((root / "runtime.json").read_text())
+if release["tag"] != sys.argv[2] or runtime["arch"] != sys.argv[3] or (sys.argv[4] and release["revision"] != sys.argv[4]):
+    raise SystemExit("release metadata mismatch")
+PYTHON
+  fi
   [[ -x "${bundle_dir}/dist/terrariumctl" ]] || return 1
 }
 
@@ -254,6 +272,11 @@ run_terrariumctl_install() {
 main() {
   local tmpdir arch resolved_ref bootstrap_parent
   parse_args "$@"
+  if [[ -n "${TERRARIUM_RELEASE_DIR:-}" ]]; then
+    if [[ -z "${REF}" ]] || ! is_release_ref "${REF}"; then
+      die "local release requires an explicit release --ref"
+    fi
+  fi
   require_root
   ensure_os
   ensure_bootstrap_deps

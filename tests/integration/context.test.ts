@@ -210,3 +210,34 @@ describe("integration context external OIDC provider", () => {
     );
   });
 });
+
+test("cleanup-only rejects a missing manifest; failed deletes remain retryable while others complete", async () => {
+  await withIntegrationContext({
+    TERRARIUM_INTEGRATION_IDP_PROVIDER: "zitadel",
+    ZITADEL_CLOUD_ISSUER: "https://zitadel.example.test/",
+    ZITADEL_CLOUD_PAT: "zitadel-pat"
+  }, async context => {
+    const { createContext } = await importContextModule();
+    process.env.TERRARIUM_INTEGRATION_OUTPUT_DIR = join(context.config.outputDir, "missing");
+    expect(() => createContext({ ...defaultOptions, cleanupOnly: true })).toThrow("existing resources.json");
+    process.env.TERRARIUM_INTEGRATION_OUTPUT_DIR = context.config.outputDir;
+    for (const id of [41, 42]) {
+      context.resources.recordHetznerServer({ id, name: "host-" + id, label: "host-" + id, ipv4: "192.0.2." + id });
+    }
+    const calls: number[] = [];
+    context.hetzner.deleteServer = async id => {
+      calls.push(id);
+      if (id === 42) throw new Error("private error");
+    };
+    context.hetzner.waitForServerDeleted = async () => {};
+    await expect(context.runCleanup()).rejects.toThrow("Hetzner server 42");
+    await expect(context.runCleanup()).rejects.toThrow("Hetzner server 42");
+    expect(calls.sort()).toEqual([41, 42]);
+    const retry = createContext({ ...defaultOptions, cleanupOnly: true });
+    retry.hetzner.deleteServer = async id => { calls.push(id); };
+    retry.hetzner.waitForServerDeleted = async () => {};
+    await retry.runCleanup();
+    expect(calls).toEqual([41, 42, 42]);
+    expect(retry.resources.snapshot().hetzner.servers).toEqual([]);
+  });
+});

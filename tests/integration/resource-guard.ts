@@ -71,14 +71,21 @@ export class IntegrationResourceGuard {
         return;
       }
 
-      const missing: string[] = [];
+      const absent = new Set<number>();
       for (const server of servers) {
+        if (this.stopped) return;
         const exists = await this.options.hetzner.serverExists(server.id);
         if (!exists) {
-          missing.push(`${server.label}/${server.name} (${server.id})`);
+          absent.add(server.id);
         }
       }
 
+      // Release or cleanup may have raced a probe, including a later
+      // probe in the same batch. Only the current manifest is authoritative.
+      if (this.stopped || !absent.size) return;
+      const missing = this.options.resources.snapshot().hetzner.servers
+        .filter(server => absent.has(server.id) && !this.expectedServerDeletes.has(server.id))
+        .map(server => `${server.label}/${server.name} (${server.id})`);
       if (missing.length === 0) {
         return;
       }
@@ -91,8 +98,8 @@ export class IntegrationResourceGuard {
           )}. Failing fast instead of waiting for remote SSH/browser timeouts.`
         )
       );
-    } catch (error) {
-      this.options.logger.warn(`resource guard check failed: ${error instanceof Error ? error.message : String(error)}`);
+    } catch {
+      this.options.logger.warn("resource guard check failed");
     } finally {
       this.checking = false;
     }

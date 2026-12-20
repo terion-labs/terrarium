@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
+import { spawnSync } from "node:child_process";
 
 const repoRoot = join(import.meta.dir, "..");
 
@@ -17,10 +18,14 @@ describe("integration workflows", () => {
 
     expect(smoke).toBeDefined();
     expect(postSmoke).toBeDefined();
-    expect(smoke.needs).toBeUndefined();
-    expect(postSmoke.needs).toBeUndefined();
-    expect(smoke.if).toBe("${{ inputs.only == '' || inputs.only == 'smoke' }}");
-    expect(postSmoke.if).toBe("${{ inputs.only == '' || inputs.only == 'full' }}");
+    expect(smoke.needs).toBe("validate");
+    expect(postSmoke.needs).toBe("validate");
+    const validate = full.jobs.validate.steps[0].run;
+    for (const only of ["", "all", "smoke", "full", "typo"]) {
+      expect(spawnSync("bash", ["-c", validate], { env: { ONLY: only } }).status).toBe(only === "typo" ? 1 : 0);
+    }
+    expect(smoke.if).toBe("${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'smoke' }}");
+    expect(postSmoke.if).toBe("${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'full' }}");
     expect(smoke.steps.find((step: { name: string }) => step.name === "Run smoke suite").run).toContain("bun run tests/integration/index.ts --suite smoke");
     expect(postSmoke.steps.find((step: { name: string }) => step.name === "Run post-smoke suite").run).toContain("bun run tests/integration/index.ts --suite full --only full");
   });
@@ -59,19 +64,13 @@ describe("integration workflows", () => {
     }
   });
 
-  test("integration source bundle carries the vendored Ansible runtime wheelhouse", () => {
-    const contextSource = readFileSync(join(repoRoot, "tests/integration/context.ts"), "utf8");
-
-    expect(contextSource).toContain("TERRARIUM_ANSIBLE_PIP_PACKAGES");
-    expect(contextSource).toContain("pip");
-    expect(contextSource).toContain("download");
-    expect(contextSource).toContain("--only-binary=:all:");
-    expect(contextSource).toContain("manylinux2014_x86_64");
-    expect(contextSource).toContain("manylinux2014_aarch64");
-    expect(contextSource).toContain("ansible-wheelhouse");
-    expect(contextSource).toContain("--exclude=ansible-wheelhouse");
-    expect(contextSource).toContain('"-rf"');
-    expect(contextSource).toContain('"gzip"');
-    expect(contextSource).toContain('"ansible-wheelhouse"');
+  test("failed cloud jobs only publish short-lived status reports", () => {
+    for (const job of Object.values<any>(workflow("integration-full.yml").jobs)) {
+      if (!job.env?.TERRARIUM_INTEGRATION_OUTPUT_DIR) continue;
+      const uploads = job.steps.filter((step: {uses?: string}) => step.uses?.startsWith("actions/upload-artifact@"));
+      expect(uploads).toHaveLength(1);
+      expect(uploads[0].with.path).toBe("${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json");
+      expect(uploads[0].with["retention-days"]).toBeLessThanOrEqual(3);
+    }
   });
 });

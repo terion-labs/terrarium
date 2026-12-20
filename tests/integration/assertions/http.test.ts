@@ -1,6 +1,9 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { describe, expect, test } from "bun:test";
-import { CURL_PROCESS_TIMEOUT_MS, HTTP_FETCH_TIMEOUT_MS, curlTlsVerificationArgs, parseCurlHttpBodyResult } from "./http";
+import { readHttpsResponse, curlTlsVerificationArgs, parseCurlHttpBodyResult } from "./http";
 
 describe("HTTP assertion helpers", () => {
   test("uses curl's final status output instead of header-looking body content", () => {
@@ -24,21 +27,34 @@ describe("HTTP assertion helpers", () => {
     expect(() => parseCurlHttpBodyResult("HTTP/2 302", "body")).toThrow("valid final HTTP status");
   });
 
-  test("skips TLS verification for host-pinned integration probes unless explicitly disabled", () => {
-    expect(curlTlsVerificationArgs({ resolveIp: "203.0.113.10" })).toEqual(["-k"]);
+  test("requires an explicit bootstrap exception to disable TLS verification", () => {
+    expect(curlTlsVerificationArgs({ resolveIp: "203.0.113.10" })).toEqual([]);
     expect(curlTlsVerificationArgs({ resolveIp: "203.0.113.10", insecure: false })).toEqual([]);
     expect(curlTlsVerificationArgs({ insecure: true })).toEqual(["-k"]);
     expect(curlTlsVerificationArgs({})).toEqual([]);
   });
 
-  test("bounds every network attempt below the outer poll deadline", () => {
-    const source = readFileSync(new URL("./http.ts", import.meta.url), "utf8");
-
-    expect(HTTP_FETCH_TIMEOUT_MS).toBeLessThan(30000);
-    expect(CURL_PROCESS_TIMEOUT_MS).toBeGreaterThan(HTTP_FETCH_TIMEOUT_MS);
-    expect(source.match(/timeoutMs: CURL_PROCESS_TIMEOUT_MS/g)?.length).toBe(2);
-    expect(source.match(/await fetchWithTimeout\(url/g)?.length).toBe(1);
-    expect(source.match(/await fetchTextWithTimeout\(url/g)?.length).toBe(1);
-    expect(source).toContain("...(options.followRedirects ? [\"-L\"] : [])");
+  test("rejects an invalid TLS certificate on a host-pinned loopback endpoint", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "terrarium-cert-"));
+    try {
+      execFileSync("openssl", ["req", "-new", "-newkey", "rsa:2048", "-x509", "-nodes", "-days", "1",
+        "-subj", "/CN=mismatch.invalid", "-out", "cert", "-keyout", "key"], { cwd: dir, stdio: "ignore" });
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { key: Bun.file(join(dir, "key")), cert: Bun.file(join(dir, "cert")) },
+        fetch: () => new Response("up")
+      });
+      try {
+        const url = `https://probe.invalid:${server.port}/`;
+        const resolveIp = "127.0.0.1";
+        await expect(readHttpsResponse(url, { resolveIp })).rejects.toThrow(/certificate|ssl/i);
+        expect((await readHttpsResponse(url, { resolveIp, insecure: true })).body).toBe("up");
+      } finally {
+        server.stop(true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

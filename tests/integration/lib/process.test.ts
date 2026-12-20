@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { DEFAULT_LOCAL_PROCESS_ATTEMPTS, isRetryableLocalProcessFailure, run, runAllowFailure } from "./process";
 
 describe("integration process helpers", () => {
-  test("renders stdout and stderr for failed commands", async () => {
+  test("keeps argv and output out of process errors", async () => {
     await expect(run(["bash", "-lc", "echo useful-stdout; echo useful-stderr >&2; exit 7"])).rejects.toThrow(
-      /command failed \(7\): bash -lc.*stdout:\nuseful-stdout.*stderr:\nuseful-stderr/s
+      /^local command failed \(exit 7\)$/
     );
   });
 

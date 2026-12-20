@@ -35,7 +35,7 @@
     - name: Identify Python ZFS binding build
       ansible.builtin.set_fact:
         # Include the patch and toolchain recipe so changes invalidate existing builds.
-        terrarium_libzfs_build_id: "{{ terrarium_libzfs_source_sha256 }}:{{ terrarium_libzfs_python.stdout_lines[0] }}:{{ terrarium_libzfs_zfs_version.stdout }}:{{ lookup('ansible.builtin.file', role_path ~ '/files/libzfs-python3.patch') | hash('sha256') }}:cython-3.2.4-setuptools-84.0.0-wheel-0.48.0-v1"
+        terrarium_libzfs_build_id: "{{ terrarium_libzfs_source_sha256 }}:{{ terrarium_libzfs_python.stdout_lines[0] }}:{{ terrarium_libzfs_zfs_version.stdout }}:{{ lookup('ansible.builtin.file', role_path ~ '/files/libzfs-python3.patch') | hash('sha256') }}:cython-3.3.2-setuptools-84.2.1-wheel-0.48.0-v1"
         terrarium_libzfs_install_dir: "{{ terrarium_libzfs_python.stdout_lines[1] }}"
 
     - name: Check installed Python ZFS binding build
@@ -107,7 +107,7 @@
         - name: Install pinned Python ZFS build tools
           ansible.builtin.command: >-
             {{ terrarium_libzfs_build_dir }}/venv/bin/python -m pip install
-            Cython==3.2.4 setuptools==84.0.0 wheel==0.48.0
+            Cython==3.3.2 setuptools==84.2.1 wheel==0.48.0
 
         - name: Configure binding against Ubuntu ZFS headers
           ansible.builtin.command: ./configure --prefix=/usr

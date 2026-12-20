@@ -1,0 +1,54 @@
+import { expect, test } from "bun:test";
+import { join } from "node:path";
+import type { IntegrationContext } from "../context";
+import type { ManagedHost } from "../types";
+import { installTerrarium, waitForTerrariumPublicEndpoints } from "./common";
+
+const primary = {
+  label: "primary",
+  domains: { manage: "manage.example", lxd: "lxd.example", proxy: "proxy.example", auth: "auth.example" },
+  server: { ipv4: "192.0.2.1" }
+} as ManagedHost;
+
+test.each(["logto", "zitadel"] as const)("probes %s discovery before management endpoints with TLS verification", async provider => {
+  const visited: string[] = [];
+  await waitForTerrariumPublicEndpoints(primary, true, provider, async (url, _, options) => {
+    visited.push(url);
+    expect(options).toMatchObject({ resolveIp: primary.server.ipv4 });
+    expect(typeof options === "object" && options.insecure === true).toBeFalse();
+    return 200;
+  });
+  const path = provider === "logto" ? "/oidc" : "";
+  expect(visited).toEqual([`https://auth.example${path}/.well-known/openid-configuration`,
+    "https://manage.example", "https://proxy.example", "https://lxd.example"]);
+});
+
+test("fresh install and previous-release upgrade stage the signed bundle and keep secrets out of commands", async () => {
+  const staged: string[] = [];
+  const commands: string[] = [];
+  const context = {
+    candidate: { tag: "1.0.1", previous: "1.0.0", revision: "a".repeat(40) },
+    bundleDir: join(import.meta.dir, "../../.."),
+    bundle: "terrarium-linux-x64.zip",
+    config: { slug: "test", ipDnsDomain: "example", idpProvider: "logto" },
+    publicDns: { rootDomain: () => "example" },
+    ssh: () => ({
+      exec: async () => "",
+      execAllowFailure: async () => ({ exitCode: 0, stdout: "0", stderr: "" }),
+      copyTo: async (_: string, dest: string) => staged.push(dest),
+      execDetached: async (command: string) => commands.push(command)
+    })
+  } as unknown as IntegrationContext;
+  await installTerrarium(context, primary, { idpMode: "oidc", storageMode: "file", oidcClientSecret: "private-marker" });
+  await installTerrarium(context, { ...primary, label: "replica" }, { idpMode: "local", storageMode: "file" });
+  expect(staged.filter(name => name.endsWith(".zip"))).toHaveLength(2);
+  expect(staged.filter(name => name.endsWith(".sigstore.json"))).toHaveLength(2);
+  expect(commands[0]).toContain("install.sh --ref 1.0.1 --non-interactive --yes");
+  expect(commands[0]).toContain("--oidc-secret-file");
+  expect(commands[0]).not.toContain("private-marker");
+  expect(commands[1]).toMatch(/install\.sh --ref 1\.0\.0 .*install\.sh --ref 1\.0\.1 --update/);
+  for (const command of commands) {
+    expect(command).toContain("--idp-provider 'logto'");
+    expect(command).toContain("TERRARIUM_RELEASE_DIR=/root/terrarium-bundle");
+  }
+});

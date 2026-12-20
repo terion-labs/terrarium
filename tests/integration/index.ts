@@ -1,5 +1,6 @@
+import { IntegrationInputError, runWithCleanup, selectScenarios } from "./lifecycle";
 import { cac } from "cac";
-import { createContext, type IntegrationContext } from "./context";
+import { createContext } from "./context";
 import type { IntegrationCliOptions, SuiteName } from "./types";
 import { runSmokeSuite } from "./scenarios/smoke";
 import { runFullSuite } from "./scenarios/full";
@@ -16,40 +17,9 @@ cli
   .option("--cleanup-only", "Clean resources from the existing output-dir manifest without provisioning")
   .help();
 
+const suites = { smoke: runSmokeSuite, full: runFullSuite };
+
 try {
-  let context: IntegrationContext | undefined;
-  let cleanupStarted = false;
-  let fatalCleanupStarted = false;
-
-  async function cleanupOnce(reason: string): Promise<void> {
-    if (!context || cleanupStarted) {
-      return;
-    }
-    cleanupStarted = true;
-    context.logger.warn(`running integration cleanup (${reason})`);
-    await context.runCleanup();
-  }
-
-  async function failFast(error: Error): Promise<void> {
-    if (fatalCleanupStarted) {
-      return;
-    }
-    fatalCleanupStarted = true;
-    context?.logger.error(error.message);
-    console.error(`terrarium-integration: ${error.message}`);
-    await cleanupOnce("resource-guard");
-    process.exit(1);
-  }
-
-  function installSignalHandler(signal: NodeJS.Signals): void {
-    process.on(signal, () => {
-      void (async () => {
-        await cleanupOnce(signal);
-        process.exit(signal === "SIGINT" ? 130 : 143);
-      })();
-    });
-  }
-
   const parsed = cli.parse();
   if ((parsed.options as Record<string, unknown>).help) {
     process.exit(0);
@@ -57,54 +27,53 @@ try {
   const options = cli.options as unknown as Record<string, unknown>;
   const suite = String(options.suite || "smoke") as SuiteName;
   if (!["smoke", "full"].includes(suite)) {
-    throw new Error(`unsupported suite: ${suite}`);
+    throw new IntegrationInputError("Unsupported --suite. Select smoke or full.");
   }
 
   const normalized: IntegrationCliOptions = {
     suite,
-    only: Array.isArray(options.only) ? (options.only as string[]) : options.only ? [String(options.only)] : [],
+    only: Array.isArray(options.only) ? (options.only as string[]) : options.only !== undefined ? [String(options.only)] : [],
     keepOnFailure: Boolean(options.keepOnFailure),
     reuseInfra: Boolean(options.reuseInfra),
     releasePreflight: Boolean(options.releasePreflight),
     cleanupOnly: Boolean(options.cleanupOnly)
   };
 
-  context = createContext(normalized);
-  installSignalHandler("SIGINT");
-  installSignalHandler("SIGTERM");
+  const selected = selectScenarios(suite, normalized.only);
+  const context = createContext(normalized);
+  let stopping = false;
+  async function stop(exitCode: number): Promise<void> {
+    if (stopping) return;
+    stopping = true;
+    try {
+      await context.runCleanup();
+    } finally {
+      process.exit(exitCode);
+    }
+  }
+  process.on("SIGINT", () => void stop(130));
+  process.on("SIGTERM", () => void stop(143));
 
   if (normalized.cleanupOnly) {
-    await cleanupOnce("cleanup-only");
-    process.exit(0);
-  }
-
-  context.startResourceGuard((error) => {
-    void failFast(error);
-  });
-
-  await context.buildLinuxBundle();
-
-  try {
-    if (suite === "smoke") {
-      await context.withScenario("smoke", async () => {
-        await runSmokeSuite(context);
+    await context.runCleanup();
+  } else {
+    await runWithCleanup(async () => {
+      context.startResourceGuard(error => {
+        context.logger.error(error.message);
+        void stop(1);
       });
-    } else {
-      await context.withScenario("smoke", async () => {
-        await runSmokeSuite(context);
-      });
-      await context.withScenario("full", async () => {
-        await runFullSuite(context);
-      });
-    }
-  } finally {
-    if (!context.config.keepOnFailure) {
-      await cleanupOnce("normal-exit");
-    } else {
+      await context.buildLinuxBundle();
+      for (const name of selected) {
+        await context.withScenario(name, () => suites[name](context));
+      }
+    }, () => context.runCleanup(), context.config.keepOnFailure, () => {
+      context.stopResourceGuard();
       context.logger.warn("KEEP_ON_FAILURE enabled, leaving infrastructure in place");
-    }
+    });
   }
 } catch (error) {
-  console.error(`terrarium-integration: ${String(error).replace(/^Error: /, "")}`);
+  console.error(error instanceof IntegrationInputError
+    ? error.message
+    : "terrarium-integration failed. See operation statuses in the integration log.");
   process.exit(1);
 }

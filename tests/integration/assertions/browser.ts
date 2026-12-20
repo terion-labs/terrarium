@@ -72,7 +72,7 @@ const USERNAME_SUBMIT_SELECTORS = submitControlSelectors(["Next", "Continue", "S
 const PASSWORD_SUBMIT_SELECTORS = submitControlSelectors(["Sign in", "Login", "Continue"]);
 
 export function shouldIgnoreHttpsErrors(options: { resolveHosts?: Record<string, string>; ignoreHTTPSErrors?: boolean }): boolean {
-  return options.ignoreHTTPSErrors ?? Object.keys(options.resolveHosts ?? {}).length > 0;
+  return options.ignoreHTTPSErrors === true;
 }
 
 export function browserLifecycleTimeoutForLoginTargets(targetCount: number): number {

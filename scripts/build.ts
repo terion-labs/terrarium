@@ -42,6 +42,7 @@ writeFileSync(
   `export const TERRARIUM_VERSION = ${JSON.stringify(version)};\n\nexport const TERRARIUM_SPLASH = ${JSON.stringify(splash)};\n`
 );
 
-mkdirSync("dist", { recursive: true });
-
-await $`${bun} build  scripts/terrariumctl.ts --compile --bytecode --minify --outfile dist/terrariumctl`;
+if (!process.argv.includes("--metadata-only")) {
+  mkdirSync("dist", { recursive: true });
+  await $`${bun} build scripts/terrariumctl.ts --compile --bytecode --minify --outfile dist/terrariumctl`;
+}
