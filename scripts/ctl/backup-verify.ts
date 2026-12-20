@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
+import { freshBackup } from "../lib/backup-coverage";
 import { withBackupLock } from "../lib/backup-job";
 import { configString } from "../lib/common";
 import { bootDrill } from "../lib/drill";
@@ -49,8 +50,8 @@ export async function verifyRecovery(instance: string, config: Record<string, un
     const manifest = chain.at(-1);
     const point = manifest?.id ?? snapshots[0]!.snapshot;
     const created = manifest?.snapshot_created ?? manifest?.created_at ?? snapshots[0]?.created;
-    if (options.maxAge && (!created || Date.now() - Date.parse(created) > Number(options.maxAge) * 3_600_000)) {
-      throw new Error(`Restore point ${point} is older than ${options.maxAge} hours or has unknown age`);
+    if (options.maxAge && !freshBackup(created, Number(options.maxAge) * 3_600_000)) {
+      throw new Error(`Restore point ${point} is older than ${options.maxAge} hours or has an invalid timestamp`);
     }
     if (level !== "catalog") {
       const root = local?.root ?? (await physicalZfsRoot(pool));

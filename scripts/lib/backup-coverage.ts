@@ -35,6 +35,29 @@ function coveragePath(config: Record<string, unknown>, instance: LxdInstance, de
 
 const staleMs = 2 * 60 * 60 * 1000;
 
+/** Allow five minutes of clock skew, never a missing or far-future timestamp. */
+export function freshBackup(timestamp: string | undefined, maxAgeMs = staleMs, now = Date.now()) {
+  const age = now - Date.parse(timestamp ?? "");
+  return Number.isFinite(age) && age >= -300_000 && age <= maxAgeMs;
+}
+
+function loadCoverage(path: string, instance: string, destination: BackupDestination): BackupCoverage {
+  const missing: BackupCoverage = { instance, destination, status: "missing" };
+  try {
+    const row = readJsonFile<BackupCoverage>(path, missing);
+    if (
+      row?.instance === instance &&
+      row.destination === destination &&
+      ["ok", "pending", "failed", "missing"].includes(row.status) &&
+      (row.status !== "ok" || (row.point && row.lastVerified))
+    ) return row;
+  } catch (error) {
+    // A truncated history file must alert, but cannot permanently block the next export.
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return { ...missing, status: "failed" };
+}
+
 export function readBackupCoverage(
   config: Record<string, unknown>,
   instances: LxdInstance[],
@@ -47,11 +70,10 @@ export function readBackupCoverage(
       if (!configBoolean(config, "terrarium_enable_" + destination)) continue;
       const missing: BackupCoverage = { instance: instance.name, destination, status: "missing" };
       try {
-        const row = readJsonFile<BackupCoverage>(coveragePath(config, instance, destination, root), missing);
+        const row = loadCoverage(coveragePath(config, instance, destination, root), instance.name, destination);
         // Re-checking the same snapshot hourly must not make an old point look fresh.
         const timestamp = row.status === "pending" ? (row.pointCreated ?? row.lastAttempt) : row.pointCreated;
-        const age = now - Date.parse(timestamp ?? "");
-        if ((row.status === "pending" || row.status === "ok") && (!Number.isFinite(age) || age < -300_000 || age > staleMs))
+        if ((row.status === "pending" || row.status === "ok") && !freshBackup(timestamp, staleMs, now))
           row.status = "stale";
         rows.push(row);
       } catch {
@@ -71,7 +93,7 @@ export async function recordBackup(
 ) {
   const path = coveragePath(config, instance, destination, root);
   const save = (row: BackupCoverage) => writeIfChanged(path, JSON.stringify(row) + "\n", { mode: 0o600, directoryMode: 0o700 });
-  const previous = readJsonFile<Partial<BackupCoverage>>(path, {});
+  const previous = loadCoverage(path, instance.name, destination);
   const attempt: BackupCoverage = {
     ...previous,
     instance: instance.name,
@@ -88,8 +110,8 @@ export async function recordBackup(
       return false;
     }
     save({ ...attempt, status: "ok", point: result.point, pointCreated: result.created, lastVerified: new Date().toISOString() });
-    if (!result.created || Date.now() - Date.parse(result.created) > staleMs)
-      console.warn(`${instance.name}: latest ${destination} point is stale or has no timestamp`);
+    if (!freshBackup(result.created))
+      console.warn(`${instance.name}: latest ${destination} point is stale or has an invalid timestamp`);
     return true;
   } catch (error) {
     save({ ...attempt, status: "failed" });

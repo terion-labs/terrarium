@@ -16,7 +16,9 @@ export async function acquireHostLock(name: "mount" | "backup", waitSeconds: num
     "-c",
     "printf 'locked\\n'; cat >/dev/null"
   ];
-  const child = Bun.spawn(args, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  // Keep the lock through Ctrl-C while the caller rolls back or releases snapshot holds.
+  // Parent exit still closes the private pipe and releases the lock.
+  const child = Bun.spawn(args, { detached: true, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const reader = child.stdout.getReader();
   const acquired = await reader.read();
   reader.releaseLock();
