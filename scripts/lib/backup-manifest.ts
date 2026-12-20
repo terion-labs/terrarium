@@ -12,7 +12,8 @@ export type BackupComponent = {
 };
 
 export type BackupManifest = {
-  version: 2;
+  version: 2 | 3;
+  generation?: string;
   id: string;
   installation: string;
   project: "default";
@@ -34,7 +35,7 @@ function string(value: unknown, key: string): string {
 
 export function parseBackupManifest(value: unknown): BackupManifest {
   const data = record(value, "backup manifest");
-  if (data.version !== 2 || data.project !== "default") throw new Error("Unsupported backup manifest version or project");
+  if ((data.version !== 2 && data.version !== 3) || data.project !== "default") throw new Error("Unsupported backup manifest version or project");
   const type = instanceType(data.instance_type);
   if (!Array.isArray(data.components)) throw new Error("Backup manifest is missing components");
   const components = data.components.map((item): BackupComponent => {
@@ -50,8 +51,9 @@ export function parseBackupManifest(value: unknown): BackupManifest {
   const snapshot = string(data.snapshot, "snapshot");
   if (components.some((part) => part.snapshot.split("@")[1] !== snapshot) || new Set(components.map((part) => part.txg)).size !== 1) throw new Error("Backup components are from different snapshot transactions");
   if (data.parent !== null && typeof data.parent !== "string") throw new Error("Invalid backup parent");
+  if (data.version === 3 && !/^[a-f0-9-]{36}$/.test(string(data.generation, "generation"))) throw new Error("Invalid stream generation");
   const result: BackupManifest = {
-    version: 2, project: "default", id: string(data.id, "id"), installation: string(data.installation, "installation"),
+    version: data.version, ...(data.version === 3 ? { generation: String(data.generation) } : {}), project: "default", id: string(data.id, "id"), installation: string(data.installation, "installation"),
     instance: string(data.instance, "instance"), instance_uuid: string(data.instance_uuid, "instance_uuid"),
     instance_type: type, architecture: string(data.architecture, "architecture"), pool: string(data.pool, "pool"),
     snapshot, created_at: string(data.created_at, "created_at"), parent: data.parent as string | null, components
@@ -59,11 +61,12 @@ export function parseBackupManifest(value: unknown): BackupManifest {
   if (!Number.isFinite(Date.parse(result.created_at))) throw new Error("Invalid backup timestamp");
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(result.instance)) throw new Error("Invalid backup instance name");
   if (result.id !== `${result.installation}/default/${result.instance}/${result.instance_uuid}/${snapshot}`) throw new Error("Backup identity does not match its provenance");
-  for (const part of [result.installation, result.instance_uuid, snapshot]) if (!/^[a-zA-Z0-9_.:-]+$/.test(part)) throw new Error("Invalid backup identity segment");
+  for (const part of [result.installation, result.instance_uuid, snapshot]) if (part === "." || part === ".." || !/^[a-zA-Z0-9_.:-]+$/.test(part)) throw new Error("Invalid backup identity segment");
   const datasetRoots = components.map((part) => {
     const suffix = `/${type === "virtual-machine" ? "virtual-machines" : "containers"}/${result.instance}${part.role === "block" ? ".block" : ""}`;
     if (!part.dataset.endsWith(suffix) || !/^[a-zA-Z][a-zA-Z0-9_.:/-]*$/.test(part.dataset)) throw new Error("Backup component does not belong to its instance");
-    if (!part.object_key.endsWith(`/streams-v2/${result.id}/${part.role}.zfs.zst`)) throw new Error("Backup stream key does not match its component identity");
+    const stream = result.version === 3 ? `streams-v3/${result.id}/${result.generation}` : `streams-v2/${result.id}`;
+    if (!part.object_key.endsWith(`/${stream}/${part.role}.zfs.zst`)) throw new Error("Backup stream key does not match its component identity");
     return part.dataset.slice(0, -suffix.length);
   });
   if (new Set(datasetRoots).size !== 1) throw new Error("Backup components belong to different storage roots");

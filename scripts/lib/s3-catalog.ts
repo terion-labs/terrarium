@@ -1,0 +1,136 @@
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { backupChain, parseBackupManifest, type BackupComponent, type BackupManifest } from "./backup-manifest";
+import { configString, normalizeS3Endpoint, runAllowFailure } from "./common";
+
+export function s3Connection(config: Record<string, unknown>) {
+  const endpoint = normalizeS3Endpoint(configString(config, "terrarium_s3_endpoint"));
+  const bucket = configString(config, "terrarium_s3_bucket");
+  if (!bucket) throw new Error("S3 bucket is not configured");
+  const env: Record<string, string> = {
+    AWS_EC2_METADATA_DISABLED: "true", AWS_RETRY_MODE: "standard", AWS_MAX_ATTEMPTS: "5",
+    AWS_DEFAULT_REGION: configString(config, "terrarium_s3_region", "us-east-1"), AWS_PAGER: ""
+  };
+  const key = configString(config, "terrarium_s3_access_key");
+  const secret = configString(config, "terrarium_s3_secret_key");
+  if (key) env.AWS_ACCESS_KEY_ID = key;
+  if (secret) env.AWS_SECRET_ACCESS_KEY = secret;
+  const prefix = configString(config, "terrarium_s3_prefix", "terrarium").replace(/\/+$/, "");
+  if (!prefix || prefix.startsWith("/") || prefix.split("/").includes("..")) throw new Error("Invalid S3 prefix");
+  return { args: ["aws", ...(endpoint ? ["--endpoint-url", endpoint] : [])], env, bucket, prefix };
+}
+
+type Key = { id: string; version: 2 | 3; modified: string };
+type Connection = ReturnType<typeof s3Connection>;
+
+export class MissingBackup extends Error {}
+
+/** The S3 key index is authoritative. No local checkpoint can reserve a remote ID. */
+export class S3Catalog {
+  constructor(readonly s3: Connection, readonly work: string, private run = runAllowFailure) {}
+
+  private async request(operation: string, args: string[]) {
+    return this.run([...this.s3.args, "s3api", operation, "--bucket", this.s3.bucket, "--output", "json", ...args],
+      {env: this.s3.env, timeoutMs: 120_000});
+  }
+
+  async keys(identity = ""): Promise<Key[]> {
+    const entries: Key[] = [];
+    for (const version of [3, 2] as const) {
+      const root = `${this.s3.prefix}/manifests-v${version}/`;
+      const result = await this.request("list-objects-v2", ["--prefix", root + (identity ? identity + "/" : ""), "--query", "Contents[].{key:Key,modified:LastModified}"]);
+      if (result.exitCode) throw new Error(`Could not list backup manifests: ${result.stderr.trim()}`);
+      for (const {key, modified} of JSON.parse(result.stdout) ?? []) {
+        if (key.startsWith(root) && key.endsWith(".json")) entries.push({id: key.slice(root.length, -5), version, modified});
+      }
+    }
+    return entries.sort((a, b) => Date.parse(b.modified) - Date.parse(a.modified));
+  }
+
+  async get(id: string, version?: 2 | 3): Promise<BackupManifest | undefined> {
+    const file = join(this.work, randomUUID());
+    for (const v of version ? [version] : [3, 2]) {
+      try {
+        const key = `${this.s3.prefix}/manifests-v${v}/${id}.json`;
+        const result = await this.request("get-object", ["--key", key, file]);
+        if (result.exitCode) {
+          if (/\b(404|NoSuchKey|Not Found)\b/.test(result.stderr)) continue;
+          throw new Error(`Cannot inspect ${key}: ${result.stderr.trim()}`);
+        }
+        const manifest = parseBackupManifest(JSON.parse(readFileSync(file, "utf8")));
+        if (manifest.version !== v || manifest.id !== id || manifest.components.some(part => !part.object_key.startsWith(this.s3.prefix + "/streams-v" + v + "/"))) {
+          throw new Error(`Backup does not match its object key ${key}`);
+        }
+        return manifest;
+      } finally { rmSync(file, {force:true}); }
+    }
+    return undefined;
+  }
+
+  async verifyStream(part: BackupComponent) {
+    const result = await this.request("head-object", ["--key", part.object_key]);
+    if (result.exitCode) {
+      if (/\b(404|NoSuchKey|Not Found)\b/.test(result.stderr)) throw new MissingBackup(`Missing backup stream ${part.object_key}`);
+      throw new Error(`Could not check ${part.object_key}: ${result.stderr.trim()}`);
+    }
+    const meta = JSON.parse(result.stdout);
+    if (meta.ContentLength !== part.bytes || (meta.Metadata?.sha256 !== undefined && meta.Metadata.sha256 !== part.sha256)) {
+      throw new MissingBackup(`Backup stream size or digest metadata mismatch: ${part.object_key}`);
+    }
+  }
+
+  /** Re-read the published parent, not a possibly stale checkpoint from a different bucket. */
+  async chain(selected: BackupManifest, checkStreams = false, maxDepth = Infinity) {
+    const manifests = [selected];
+    const ids = new Set([selected.id]);
+    let current = selected;
+    while (current.parent) {
+      if (manifests.length >= maxDepth) throw new MissingBackup("Next export requires a new full baseline");
+      if (ids.has(current.parent)) throw new Error("Backup chain contains a cycle");
+      const parent = await this.get(current.parent, current.version === 2 ? 2 : undefined);
+      if (!parent) throw new MissingBackup(`Backup chain is missing parent ${current.parent}`);
+      ids.add(parent.id);
+      manifests.push(parent);
+      current = parent;
+    }
+    const chain = backupChain(manifests, selected);
+    if (checkStreams) {
+      for (const manifest of chain) await Promise.all(manifest.components.map(part => this.verifyStream(part)));
+    }
+    return chain;
+  }
+
+  private async create(key: string, json: string): Promise<boolean> {
+    const file = join(this.work, randomUUID());
+    writeFileSync(file, json, {mode:0o600});
+    try {
+      const result = await this.request("put-object", ["--key", key, "--body", file, "--if-none-match", "*"]);
+      if (!result.exitCode) return true;
+      if (/\b(412|PreconditionFailed|Precondition Failed)\b/.test(result.stderr)) return false;
+      throw new Error(`Conditional S3 write failed for ${key}: ${result.stderr.trim()}. Require an AWS CLI and endpoint supporting If-None-Match.`);
+    } finally { rmSync(file, {force:true}); }
+  }
+
+  /** Some S3-compatible endpoints silently ignore the precondition. Reject them before publishing data. */
+  async checkConditionalWrites() {
+    const key = `${this.s3.prefix}/probes/conditional-create`;
+    if (await this.create(key, "one") && await this.create(key, "two")) {
+      throw new Error("S3 endpoint ignored If-None-Match. Cannot protect existing backups");
+    }
+  }
+
+  async upload(file: string, part: BackupComponent) {
+    const result = await this.run([...this.s3.args, "s3", "cp", file, `s3://${this.s3.bucket}/${part.object_key}`, "--metadata", `sha256=${part.sha256}`, "--only-show-errors"], {env:this.s3.env});
+    if (result.exitCode) throw new Error(`Stream upload failed: ${result.stderr.trim()}`);
+    await this.verifyStream(part);
+  }
+
+  async publish(manifest: BackupManifest) {
+    const key = `${this.s3.prefix}/manifests-v3/${manifest.id}.json`;
+    const created = await this.create(key, JSON.stringify(manifest) + "\n");
+    const winner = await this.get(manifest.id, 3);
+    if (!winner || (created && winner.generation !== manifest.generation)) throw new Error(`Could not verify published manifest ${key}`);
+    return winner;
+  }
+}

@@ -2,24 +2,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { configString, normalizeS3Endpoint, runAllowFailure, shellEscape, writeIfChanged } from "./common";
+import { runAllowFailure, shellEscape, writeIfChanged } from "./common";
 import { isInfrastructureInstance, listInstances, vmCapability, lxcCommand } from "./lxd-instance";
 import { checkedCommand, completeSnapshot, instanceStorage, withSnapshotHolds, withIndependentFullStream, type StorageComponent } from "./lxd-storage";
-import { backupChain, parseBackupManifest, selectBackup, type BackupManifest, type BackupComponent } from "./backup-manifest";
+import { backupChain, type BackupManifest, type BackupComponent } from "./backup-manifest";
+
+import { S3Catalog, s3Connection } from "./s3-catalog";
+import { backupIdentity, publishSnapshotSet } from "./publish-snapshot";
 
 const STATE = process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium";
-
-export function s3Connection(config: Record<string, unknown>): { args: string[]; env: Record<string, string>; bucket: string; prefix: string } {
-  const endpoint = normalizeS3Endpoint(configString(config, "terrarium_s3_endpoint"));
-  const bucket = configString(config, "terrarium_s3_bucket");
-  if (!bucket) throw new Error("S3 bucket is not configured");
-  const env: Record<string, string> = { AWS_EC2_METADATA_DISABLED: "true", AWS_RETRY_MODE: "standard", AWS_MAX_ATTEMPTS: "5", AWS_DEFAULT_REGION: configString(config, "terrarium_s3_region", "us-east-1") };
-  const key = configString(config, "terrarium_s3_access_key");
-  const secret = configString(config, "terrarium_s3_secret_key");
-  if (key) env.AWS_ACCESS_KEY_ID = key;
-  if (secret) env.AWS_SECRET_ACCESS_KEY = secret;
-  return { args: ["aws", ...(endpoint ? ["--endpoint-url", endpoint] : [])], env, bucket, prefix: configString(config, "terrarium_s3_prefix", "terrarium").replace(/\/+$/, "") };
-}
 
 /** Kernel-owned lock: a killed backup process cannot leave a stale userspace lock behind. */
 export async function withBackupLock<T>(work: () => Promise<T>): Promise<T> {
@@ -55,7 +46,7 @@ export async function exportBackupSets(config: Record<string, unknown>): Promise
     if (!existsSync(installationPath)) writeFileSync(installationPath, `${randomUUID()}\n`, { mode: 0o600, flag: "wx" });
     const localInstallation = readFileSync(installationPath, "utf8").trim();
     const host = await vmCapability();
-    let catalog: BackupManifest[] | undefined;
+    let checked = false;
     const errors: string[] = [];
     for (const instance of await listInstances()) {
       if (isInfrastructureInstance(instance) || instance.config["user.terrarium.role"] === "image-staging" || instance.config["user.terrarium.quarantined-nics"] || host.clustered && instance.location !== host.member) continue;
@@ -71,56 +62,42 @@ export async function exportBackupSets(config: Record<string, unknown>): Promise
         // LXD carries this origin with the instance across cluster members.
         const installation = instance.config["user.terrarium.backup-origin"] || localInstallation;
         if (!instance.config["user.terrarium.backup-origin"]) await lxcCommand(["config", "set", instance.name, `user.terrarium.backup-origin=${installation}`]);
-        const suffix = snapshots[0]!.snapshot.split("@")[1]!;
-        const identity = `${installation}/default/${instance.name}/${uuid}`;
-        const id = `${identity}/${suffix}`;
-        const statePath = join(STATE, "backup-v2", identity, "last.json");
-        let parent = existsSync(statePath) ? parseBackupManifest(JSON.parse(readFileSync(statePath, "utf8"))) : undefined;
-        if (!parent) {
-          catalog ??= await loadBackupManifests(config);
-          parent = selectBackup(catalog.filter((item) => item.installation === installation), instance.name, "", uuid);
-        }
-        if (parent) {
-          const remote = await runAllowFailure([...s3.args, "s3api", "head-object", "--bucket", s3.bucket, "--key", `${s3.prefix}/manifests-v2/${parent.id}.json`], { env: s3.env });
-          if (remote.exitCode !== 0) {
-            if (/404|Not Found|NoSuchKey/.test(remote.stderr)) parent = undefined;
-            else throw new Error(`Could not verify parent manifest: ${remote.stderr.trim()}`);
-          }
-        }
-        if (parent?.id === id) {
-          if (snapshots.every((part) => parent!.components.some((previous) => previous.role === part.role && previous.dataset === part.dataset && previous.guid === part.guid))) continue;
-          throw new Error(`Snapshot name ${suffix} was reused with different contents; create a uniquely named snapshot before exporting`);
-        }
-        if (parent) {
-          for (const part of parent.components) {
-            const guid = await runAllowFailure(["zfs", "get", "-H", "-p", "-o", "value", "guid", part.snapshot]);
-            if (guid.exitCode !== 0 || guid.stdout.trim() !== part.guid || !snapshots.some((item) => item.dataset === part.dataset)) { parent = undefined; break; }
-          }
-        }
-        await withSnapshotHolds([...snapshots.map((part) => part.snapshot), ...(parent?.components.map((part) => part.snapshot) ?? [])], async () => {
-          const work = privateWorkDirectory();
-          try {
-            const components: BackupComponent[] = [];
-            for (const snapshot of snapshots) {
-              const file = join(work, `${snapshot.role}.zfs.zst`);
-              const base = parent?.components.find((part) => part.role === snapshot.role);
-              const saveStream = async (send: string[]) => { await checkedCommand(["bash", "-c", `set -o pipefail; ${send.map(shellEscape).join(" ")} | zstd -T0 -q > ${shellEscape(file)}`]); };
-              if (base) await saveStream(["zfs", "send", instance.type === "virtual-machine" ? "-p" : "-R", "-I", base.snapshot, snapshot.snapshot]);
-              else await withIndependentFullStream(snapshot, storage.root, saveStream);
-              const part = { ...snapshot, object_key: `${s3.prefix}/streams-v2/${id}/${snapshot.role}.zfs.zst`, sha256: await checksum(file), bytes: statSync(file).size };
-              await checkedCommand([...s3.args, "s3", "cp", file, `s3://${s3.bucket}/${part.object_key}`, "--only-show-errors"], { env: s3.env });
-              components.push(part);
-              rmSync(file);
+        const source = { installation, instance: instance.name, instance_uuid: uuid, instance_type: instance.type, architecture: instance.architecture, pool: storage.pool, snapshots };
+        const statePath = join(STATE, "backup-v2", backupIdentity(source), "last.json");
+        const checkpoint = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")).id : undefined;
+        const work = privateWorkDirectory();
+        try {
+          const catalog = new S3Catalog(s3, work);
+          if (!checked) { await catalog.checkConditionalWrites(); checked = true; }
+          const retained = async (parent: BackupManifest) => {
+            for (const part of parent.components) {
+              const guid = await runAllowFailure(["zfs", "get", "-H", "-p", "-o", "value", "guid", part.snapshot]);
+              if (guid.exitCode !== 0 || guid.stdout.trim() !== part.guid || !snapshots.some(item => item.dataset === part.dataset)) return false;
             }
-            const manifest = parseBackupManifest({ version: 2, id, installation, project: "default", instance: instance.name, instance_uuid: uuid, instance_type: instance.type, architecture: instance.architecture, pool: storage.pool, snapshot: suffix, created_at: new Date().toISOString(), parent: parent?.id ?? null, components });
-            const manifestFile = join(work, "manifest.json");
-            const json = `${JSON.stringify(manifest, null, 2)}\n`;
-            writeFileSync(manifestFile, json, { mode: 0o600 });
-            await checkedCommand([...s3.args, "s3", "cp", manifestFile, `s3://${s3.bucket}/${s3.prefix}/manifests-v2/${id}.json`, "--only-show-errors"], { env: s3.env });
-            writeIfChanged(statePath, json, { mode: 0o600, directoryMode: 0o700 });
-            console.log(`Exported ${instance.name} (${instance.type}) at ${suffix}: ${components.length} verified components`);
-          } finally { rmSync(work, { recursive: true, force: true }); }
-        });
+            return true;
+          };
+          const manifest = await publishSnapshotSet(catalog, {...source, checkpoint}, retained, (parent, key) =>
+            withSnapshotHolds([...snapshots, ...(parent?.components ?? [])].map(part => part.snapshot), async () => {
+              const components: BackupComponent[] = [];
+              for (const snapshot of snapshots) {
+                const file = join(work, `${snapshot.role}.zfs.zst`);
+                const base = parent?.components.find(part => part.role === snapshot.role);
+                const saveStream = async (send: string[]) => {
+                  await checkedCommand(["bash", "-c", `set -o pipefail; ${send.map(shellEscape).join(" ")} | zstd -T0 -q > ${shellEscape(file)}`]);
+                };
+                if (base) await saveStream(["zfs", "send", instance.type === "virtual-machine" ? "-p" : "-R", "-I", base.snapshot, snapshot.snapshot]);
+                else await withIndependentFullStream(snapshot, storage.root, saveStream);
+                const part = {...snapshot, object_key: key(snapshot), sha256: await checksum(file), bytes: statSync(file).size};
+                await catalog.upload(file, part);
+                components.push(part);
+                rmSync(file);
+              }
+              return components;
+            })
+          );
+          writeIfChanged(statePath, JSON.stringify(manifest) + "\n", {mode: 0o600, directoryMode: 0o700});
+          console.log(`Verified export ${manifest.id} (${instance.type}): ${manifest.components.length} components`);
+        } finally { rmSync(work, {recursive: true, force:true}); }
       } catch (error) { errors.push(`${instance.name}: ${String(error).replace(/^Error: /, "")}`); }
     }
     if (errors.length) throw new Error(errors.join("\n"));
@@ -131,8 +108,13 @@ export async function loadBackupManifests(config: Record<string, unknown>): Prom
   const s3 = s3Connection(config);
   const work = privateWorkDirectory();
   try {
-    await checkedCommand([...s3.args, "s3", "cp", `s3://${s3.bucket}/${s3.prefix}/manifests-v2/`, `${work}/`, "--recursive", "--only-show-errors"], { env: s3.env });
-    return [...new Bun.Glob("**/*.json").scanSync(work)].map((path) => parseBackupManifest(JSON.parse(readFileSync(join(work, path), "utf8"))));
+    const catalog = new S3Catalog(s3, work);
+    const manifests: BackupManifest[] = [];
+    for (const {id, version} of await catalog.keys()) {
+      const item = await catalog.get(id, version);
+      if (item) manifests.push(item);
+    }
+    return manifests;
   } finally { rmSync(work, { recursive: true, force: true }); }
 }
 

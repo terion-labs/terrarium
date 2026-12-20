@@ -15,6 +15,21 @@
   ignore_errors: true
   when: terrarium_enable_s3
 
+- name: Check installed AWS CLI conditional upload support without contacting S3
+  ansible.builtin.command:
+    argv: [aws, s3api, put-object, --generate-cli-skeleton, input]
+  register: terrarium_awscli_skeleton
+  changed_when: false
+  failed_when: false
+  when: terrarium_enable_s3
+
+- name: Select the pinned CLI when conditional writes are unavailable
+  ansible.builtin.set_fact:
+    terrarium_awscli_needs_fallback: >-
+      {{ terrarium_awscli_skeleton.rc | default(1) != 0
+         or 'IfNoneMatch' not in terrarium_awscli_skeleton.stdout | default('') }}
+  when: terrarium_enable_s3
+
 - name: Map AWS CLI fallback architecture
   ansible.builtin.set_fact:
     terrarium_awscli_arch: >-
@@ -28,7 +43,7 @@
       }}
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Compute AWS CLI fallback archive metadata
   ansible.builtin.set_fact:
@@ -36,7 +51,7 @@
     terrarium_awscli_archive_checksum: "{{ terrarium_awscli_sha256[terrarium_awscli_arch] }}"
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Install AWS CLI fallback prerequisites
   ansible.builtin.apt:
@@ -45,7 +60,7 @@
     state: present
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Create private AWS CLI fallback work directories
   ansible.builtin.file:
@@ -59,7 +74,7 @@
     - "{{ terrarium_awscli_stage_dir }}"
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Download AWS CLI v2 fallback archive
   ansible.builtin.get_url:
@@ -71,7 +86,7 @@
     mode: "0600"
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Remove extracted AWS CLI fallback directory
   ansible.builtin.file:
@@ -79,7 +94,7 @@
     state: absent
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Validate AWS CLI v2 fallback archive metadata
   ansible.builtin.shell: |
@@ -109,7 +124,7 @@
   changed_when: false
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Extract AWS CLI v2 fallback archive into private staging
   ansible.builtin.command:
@@ -121,14 +136,14 @@
       - "{{ terrarium_awscli_stage_dir }}"
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Install AWS CLI v2 fallback
   ansible.builtin.command:
     cmd: "{{ terrarium_awscli_stage_dir }}/aws/install --bin-dir /usr/local/bin --install-dir /usr/local/aws-cli --update"
   when:
     - terrarium_enable_s3
-    - terrarium_awscli_apt_install is failed
+    - terrarium_awscli_needs_fallback
 
 - name: Ensure backup directories exist
   ansible.builtin.file:

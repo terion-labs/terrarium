@@ -31,9 +31,13 @@ trm backup list
 trm backup restore --source s3 --instance app --as-new app-recovered
 ```
 
-New exports use version 2 manifests. Each records instance type, architecture, installation/project/instance identity, parent manifest, and every component's snapshot GUID, compressed size, and SHA-256 checksum. Streams are uploaded before the manifest is published. A failed component leaves the last successful backup state unchanged. Recursive snapshot holds protect the transfer from Sanoid pruning. Frequent snapshots are excluded from S3 export to avoid using short-lived incremental parents.
+New exports use version 3 manifests and unique stream generations. Version 2 remains readable. Each records instance type, architecture, installation/project/instance identity, parent manifest, and every component's snapshot GUID, compressed size, and SHA-256 checksum. Streams are uploaded before the manifest is published. A failed component leaves the last successful backup state unchanged. Recursive snapshot holds protect the transfer from Sanoid pruning. Frequent snapshots are excluded from S3 export to avoid using short-lived incremental parents.
 
-A valid retained parent produces an incremental export; a pruned or unavailable parent starts a new full baseline. Deleting an instance and reusing its name creates a separate backup identity. When several identities share a name, use `--at` with the full backup ID printed by `backup list`.
+A valid retained parent produces an incremental export. A pruned parent, missing ancestor stream or chain of 24 sets starts a new full baseline. Re-exporting an existing point reuses its published generation only when its snapshot GUIDs agree and its chain and object sizes validate. Conflicting GUIDs fail without replacing data. Use a new snapshot name for changed contents.
+
+The S3 endpoint must honor [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html). The exporter checks a small object under `probes/conditional-create` before uploading data. Run `trm reconfigure` to provision the required AWS CLI after upgrading. Upgrade every writer before resuming shared exports. Interrupted or competing uploads may leave unreferenced generation objects. Preserve all generations referenced by retained manifests, including ancestors. Avoid age-only expiration rules on these prefixes.
+
+ Deleting an instance and reusing its name creates a separate backup identity. When several identities share a name, use `--at` with the full backup ID printed by `backup list`.
 
 Restore validates the complete parent chain, downloads and verifies each stream, and receives into staging before replacing any live disk. Missing parents, cycles, checksum failures, and incomplete VM sets are errors. Previously written single-dataset container manifests remain readable through the legacy restore path.
 

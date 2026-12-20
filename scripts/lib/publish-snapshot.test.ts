@@ -1,0 +1,113 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { S3Catalog, s3Connection } from "./s3-catalog";
+import { publishSnapshotSet } from "./publish-snapshot";
+import { instanceComponents } from "./lxd-storage";
+import type { BackupManifest } from "./backup-manifest";
+
+const directories: string[] = [];
+afterEach(() => {
+  for (const dir of directories.splice(0)) rmSync(dir, {recursive:true, force:true});
+});
+
+function fixture() {
+  const work = mkdtempSync(join(tmpdir(), "mock-s3-"));
+  directories.push(work);
+  const objects = new Map<string, string>();
+  const settings = { interrupt: false, ignoreCondition: false, uploads: 0 };
+  const catalog = new S3Catalog(s3Connection({terrarium_s3_bucket:"fixture"}), work, async args => {
+    const flag = (name: string) => args[args.indexOf(name) + 1]!;
+    const key = flag("--key");
+    const ok = (data = {}) => ({exitCode:0, stdout:JSON.stringify(data), stderr:""});
+    const fail = (stderr:string) => ({exitCode:1, stdout:"", stderr});
+    switch (args[2]) {
+      case "put-object":
+        expect(flag("--if-none-match")).toBe("*");
+        if (settings.interrupt) return fail("simulated interruption");
+        if (objects.has(key) && !settings.ignoreCondition) return fail("PreconditionFailed");
+        objects.set(key, readFileSync(flag("--body"), "utf8"));
+        return ok();
+      case "get-object":
+        if (!objects.has(key)) return fail("NoSuchKey");
+        writeFileSync(args.at(-1)!, objects.get(key)!);
+        return ok();
+      case "head-object":
+        return objects.has(key) ? ok({ContentLength:objects.get(key)!.length}) : fail("404");
+      case "list-objects-v2": return ok(Array.from(objects.keys()).filter(k=>k.startsWith(flag("--prefix"))).map(key=>({key})));
+      case "cp":
+        settings.uploads++;
+        objects.set(args[4]!.slice("s3://fixture/".length), readFileSync(args[3]!, "utf8"));
+        return ok();
+      default: throw new Error("Unexpected command " + args[2]);
+    }
+  });
+  const save = async (suffix:string, checkpoint?:BackupManifest, guid = suffix.charCodeAt(0)) => {
+    const snapshots = instanceComponents("tank","virtual-machine","app").map((part,i) => ({
+      ...part, snapshot:part.dataset + "@" + suffix, guid:String(guid+i), txg:String(guid)
+    }));
+    return publishSnapshotSet(catalog, {
+      snapshots, installation:"install", instance:"app", instance_uuid:"uuid", instance_type:"virtual-machine", pool:"tank", architecture:"x86_64",
+      checkpoint: checkpoint?.id
+    }, async parent => parent.snapshot < suffix, async (parent,key) => {
+      const data = suffix + (parent ? "-incremental" : "-full");
+      const file = join(work,"stream");
+      writeFileSync(file, data);
+      const components = [];
+      for (const snapshot of snapshots) {
+        const part = {...snapshot, object_key:key(snapshot), bytes:data.length, sha256:createHash("sha256").update(data).digest("hex")};
+        await catalog.upload(file,part);
+        components.push(part);
+      }
+      await Bun.sleep(3);
+      return components;
+    });
+  };
+  return {objects, catalog, save, settings};
+}
+
+test("A → B → C → B preserves all streams, timestamps and parent links even if writes would fail", async () => {
+  const {save,catalog,objects,settings} = fixture();
+  const a = await save("A");
+  const b = await save("B",a);
+  const c = await save("C",b);
+  const before = [...objects];
+  settings.interrupt = true;
+  expect(await save("B",c)).toEqual(b);
+  expect([...objects]).toEqual(before);
+  expect(await catalog.chain(c,true)).toEqual([a,b,c]);
+  await expect(save("B",c,999)).rejects.toThrow("different contents");
+  expect(settings.uploads).toBe(6);
+});
+
+test("interruption leaves no published manifest, retry uses fresh generation, competing writers adopt one manifest", async () => {
+  const {save, objects, catalog, settings} = fixture();
+  settings.interrupt = true;
+  await expect(save("A")).rejects.toThrow("simulated interruption");
+  expect(await catalog.keys()).toHaveLength(0);
+  const orphan = [...objects.keys()];
+  settings.interrupt = false;
+  const [left,right] = await Promise.all([save("A"),save("A")]);
+  expect(left).toEqual(right);
+  expect(await catalog.keys()).toHaveLength(1);
+  expect(await catalog.chain(left,true)).toEqual([left]);
+  expect(left.components.every(c => !orphan.includes(c.object_key))).toBeTrue();
+});
+
+test("a missing ancestor invalidates reuse and forces a full baseline for the next snapshot", async () => {
+  const {save,objects} = fixture();
+  const a = await save("A");
+  const b = await save("B",a);
+  objects.delete(a.components[1]!.object_key);
+  await expect(save("B", b)).rejects.toThrow("Missing backup stream");
+  expect((await save("C",b)).parent).toBeNull();
+});
+
+test("rejects an endpoint silently ignoring conditional writes", async () => {
+  const {catalog,settings} = fixture();
+  await catalog.checkConditionalWrites();
+  settings.ignoreCondition = true;
+  await expect(catalog.checkConditionalWrites()).rejects.toThrow("ignored");
+});
