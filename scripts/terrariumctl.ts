@@ -89,18 +89,28 @@ cli.command("inspect <name>", "Show local workload placement, resources, routing
   .action(async (name, options) => diagnosticsCmd("inspect", options.json, name));
 
 cli
-  .command("backup <action>", "Backup operations: list, export, replicate, restore")
-  .option("--source <source>", "Restore source: local or s3")
+  .command("backup <action>", "Backup operations: list, snapshot, export, replicate, verify, restore, retained, retire")
+  .option("--source <source>", "Restore source: local, s3 or s3-legacy")
   .option("--instance <name>", "Instance name")
   .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
-  .usage("backup list | backup export | backup replicate | backup restore [--source local|s3] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
+  .option("--level <level>", "Verification level: catalog, stream, boot, application")
+  .option("--check <path>", "Executable inside an isolated application drill guest")
+  .option("--max-age <hours>", "Reject verification points older than this many hours")
+  .option("--before <path>", "Guest executable before a manual snapshot")
+  .option("--after <path>", "Guest cleanup executable paired with --before")
+  .usage("backup list | backup snapshot --instance NAME [--before PATH --after PATH] | backup verify --instance NAME [--source local|s3] [--level LEVEL] | backup export | backup replicate | backup retained | backup retire --instance NAME --at DATASET | backup restore [--source local|s3|s3-legacy] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
   .action(async (action, options) => {
     await backupActionCmd(action, {
-      source: options.source as string | undefined,
-      instance: options.instance as string | undefined,
-      at: options.at as string | undefined,
-      asNew: options.asNew as string | undefined
+      source: cliOption(options, "source"),
+      before: cliOption(options,"before"),
+      after: cliOption(options,"after"),
+      level: cliOption(options,"level"),
+      check: cliOption(options,"check"),
+      maxAge: cliOption(options,"maxAge",["max-age"]),
+      instance: cliOption(options, "instance"),
+      at: cliOption(options, "at"),
+      asNew: cliOption(options, "asNew", ["as-new"])
     });
   });
 
@@ -468,7 +478,7 @@ cli
 
 cli
   .command("idp <action>", "Identity provider operations")
-  .option("--source <source>", "Restore source: local or s3")
+  .option("--source <source>", "Restore source: local, s3 or s3-legacy")
   .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
   .option("--lines <count>", "Log lines to show", { ...STRING_OPTION, default: "120" })

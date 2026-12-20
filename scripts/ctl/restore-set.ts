@@ -1,3 +1,5 @@
+import { reportStagingSpace } from "../lib/backup-space";
+import { isolateDrillMetadata } from "../lib/drill";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -5,14 +7,16 @@ import { parse, stringify } from "yaml";
 import { confirm } from "@inquirer/prompts";
 import { runAllowFailure, runInteractiveChecked, shellEscape } from "../lib/common";
 import { lxcArgs, lxcCommand, readInstance, instanceType, record, vmCapability, type InstanceType, type LxdInstance } from "../lib/lxd-instance";
-import { checkedCommand, completeSnapshot, instanceComponents, instanceStorage, physicalZfsRoot, withSnapshotHolds, withIndependentFullStream, type InstanceStorage, type StorageComponent } from "../lib/lxd-storage";
-import { loadBackupManifests, promoteBackupSet, stageBackupSet, withBackupLock } from "../lib/s3-backup-sets";
-import { selectBackup } from "../lib/backup-manifest";
+import { checkedCommand, completeSnapshot, verifyHeldSnapshots, instanceComponents, instanceStorage, physicalZfsRoot, withSnapshotHolds, withIndependentFullStream, type InstanceStorage, type StorageComponent } from "../lib/lxd-storage";
+import { selectS3Chain, promoteBackupSet, stageBackupSet } from "../lib/s3-backup-sets";
+import { withBackupLock } from "../lib/backup-job";
+import { stageLegacyBackup } from "../terrarium-zfs-reconstruct";
+import { assertNewRestoreTargetIsUnused, checkRestoreTarget, rootPool, volumeIdentity, withStagedRestore } from "../lib/restore-target";
 import { prepareVmGuestIdentity, quarantineVm, sanitizeInstanceHostState, ensureQuarantineAcl } from "../lib/guest-identity";
 import { rewriteBackupYaml, relocateRecoveredStorage } from "../lib/recovery-metadata";
 import { prepareRootfsDirectoryForLxdRecover, mountRootfsDatasetForLxdRecover } from "../lib/recovery-rootfs";
 
-type RestoreSet = { components: StorageComponent[]; stagingRoot: string };
+type RestoreSet = { components: StorageComponent[]; stagingRoot: string; point: string };
 
 async function optionalInstance(name: string): Promise<LxdInstance | undefined> {
   const result = await runAllowFailure(lxcArgs("query", `/1.0/instances/${encodeURIComponent(name)}?project=default`), { timeoutMs: 15_000 });
@@ -38,14 +42,16 @@ export async function resolveRestoreStorage(name: string, pool: string): Promise
   return matches[0]!;
 }
 
-async function stageLocal(storage: InstanceStorage, at: string): Promise<RestoreSet> {
+export async function stageLocal(storage: InstanceStorage, at: string): Promise<RestoreSet> {
   const snapshots = await completeSnapshot(storage, at);
   if (!snapshots.length) throw new Error(`No complete local snapshot set matches ${at || "the requested instance"}`);
+  await reportStagingSpace(storage.root,storage.components);
   const stagingRoot = `${storage.root}/terrarium-restore-${randomUUID()}`;
   await checkedCommand(["zfs", "create", "-o", "mountpoint=none", stagingRoot]);
   const components = storage.components.map((part) => ({ role: part.role, dataset: `${stagingRoot}/${part.role}` }));
   try {
     await withSnapshotHolds(snapshots.map((part) => part.snapshot), async () => {
+      await verifyHeldSnapshots(snapshots);
       for (const snapshot of snapshots) {
         const target = components.find((part) => part.role === snapshot.role)!;
         await withIndependentFullStream(snapshot, storage.root, async (send) => {
@@ -56,9 +62,10 @@ async function stageLocal(storage: InstanceStorage, at: string): Promise<Restore
         await checkedCommand(["zfs", "set", `org.terrarium:source-txg=${snapshot.txg}`, `${target.dataset}@${snapshot.snapshot.split("@")[1]}`]);
       }
     });
-    return { components, stagingRoot };
+    return { components, stagingRoot, point:snapshots[0]!.snapshot };
   } catch (error) {
-    await runAllowFailure(["zfs", "destroy", "-r", stagingRoot]);
+    const result = await runAllowFailure(["zfs", "destroy", "-r", stagingRoot]);
+    if (result.exitCode) throw new Error(`${error}. Cleanup failed at ${stagingRoot}`);
     throw error;
   }
 }
@@ -68,7 +75,7 @@ function storageMountPath(pool: string, type: InstanceType, name: string): strin
   return join(root, pool, type === "virtual-machine" ? "virtual-machines" : "containers", name);
 }
 
-async function inspectStagedMetadata(staged: RestoreSet, type: InstanceType, source: string, target: string, pool: string): Promise<{ architecture: string }> {
+export async function inspectStagedMetadata(staged: RestoreSet, type: InstanceType, source: string, target: string, pool: string, asNew:boolean, drill?:string): Promise<{ architecture: string }> {
   const path = join(process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium", "restore", randomUUID());
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const filesystem = staged.components.find((part) => part.role === "filesystem")!.dataset;
@@ -85,9 +92,12 @@ async function inspectStagedMetadata(staged: RestoreSet, type: InstanceType, sou
     const host = await vmCapability();
     const destinationPool = record(JSON.parse(await lxcCommand(["query", `/1.0/storage-pools/${encodeURIComponent(pool)}${host.clustered ? `?target=${encodeURIComponent(host.member)}` : ""}`])), "destination pool");
     writeFileSync(join(path, "backup.yaml"), stringify(relocateRecoveredStorage(metadata, destinationPool, host.member)));
-    if (target !== source) {
+    if (asNew) {
       rewriteBackupYaml(path, source, target);
-      if (type === "virtual-machine") {
+      if (drill) {
+        const rewritten = record(parse(readFileSync(join(path,"backup.yaml"),"utf8")), "drill recovery metadata");
+        writeFileSync(join(path,"backup.yaml"),stringify(isolateDrillMetadata(rewritten,drill)));
+      } else if (type === "virtual-machine") {
         await ensureQuarantineAcl();
         const rewritten = record(parse(readFileSync(join(path, "backup.yaml"), "utf8")), "recovery metadata");
         const guest = record(rewritten.instance, "recovery instance");
@@ -131,67 +141,84 @@ async function mountRestoredFilesystem(pool: string, type: InstanceType, name: s
   }
 }
 
-async function finishRestore(staged: RestoreSet, pool: string, root: string, type: InstanceType, source: string, target: string, existing?: LxdInstance): Promise<void> {
-  const targets = instanceComponents(root, type, target);
-  if (!existing) {
-    if (await optionalInstance(target)) throw new Error(`Instance ${target} already exists; choose a different --as-new name`);
-    for (const part of targets) if ((await runAllowFailure(["zfs", "list", "-H", part.dataset])).exitCode === 0) throw new Error(`Restore target ${part.dataset} already exists`);
+export async function prepareImportedFilesystem(pool:string,type:InstanceType,target:string,targets:StorageComponent[]) {
+  // LXD must mount VM metadata inside its own mount namespace.
+  if (type === "container" && (await runAllowFailure(["zfs","list","-H",targets[0]!.dataset+"/rootfs"])).exitCode === 0) {
+    await mountRestoredFilesystem(pool,type,target,targets);
   }
-  const metadata = await inspectStagedMetadata(staged, type, source, target, pool);
-  const host = await vmCapability();
-  if (type === "virtual-machine" && !host.available) throw new Error(host.reason);
-  if (metadata.architecture && !host.architectures.includes(metadata.architecture)) throw new Error(`This host cannot run restored ${metadata.architecture} instances`);
-  if (existing) {
-    if (existing.type !== type || existing.architecture !== metadata.architecture) throw new Error("Restore type or architecture does not match the existing instance");
-    if (!(await confirm({ message: `Replace the disks of ${target} with this verified restore set? Previous disks will be retained.`, default: false }))) throw new Error("operation cancelled");
-    if (existing.status.toLowerCase() !== "stopped") await lxcCommand(["stop", target, "--timeout", "60"], { timeoutMs: 90_000 });
-  }
-  await promoteBackupSet(staged, targets, !!existing);
-  // LXD must mount VM metadata inside its own mount namespace. Mounting it
-  // externally at the LXD path can hide backup.yaml from the snap daemon.
-  if (type === "container" && (await runAllowFailure(["zfs", "list", "-H", `${targets[0]!.dataset}/rootfs`])).exitCode === 0) await mountRestoredFilesystem(pool, type, target, targets);
-  if (!existing) {
-    console.log(`Prepared ${target} (${type}) in LXD pool ${pool}. Select this pool and import the instance in the following LXD recovery dialog.`);
-    await runInteractiveChecked([process.env.TERRARIUM_LXD_BIN ?? "/snap/bin/lxd", "recover"]);
-    const imported = await readInstance(target);
-    if (imported.type !== type) throw new Error(`Recovered ${target} has the wrong instance type`);
-    await sanitizeInstanceHostState(target);
-    if (type === "virtual-machine") {
-      const saved = await quarantineVm(await readInstance(target));
-      await prepareVmGuestIdentity(target, false, saved);
-    }
-  }
-  console.log(`Restored ${target} (${type}); start it with lxc start ${target}`);
 }
 
-export async function restoreLocalSet(instance: string, at: string, newName: string, pool: string): Promise<void> {
-  await withBackupLock(async () => {
-    const storage = await resolveRestoreStorage(instance, pool);
-    const existing = newName ? undefined : await optionalInstance(instance);
-    if (!newName && !existing) throw new Error("An unregistered source must be restored with --as-new");
-    const staged = await stageLocal(storage, at);
-    await finishRestore(staged, storage.pool, storage.root, storage.type, instance, newName || instance, existing);
+async function executeRestore(source:string, target:string, storage:InstanceStorage, existing:LxdInstance|undefined, stage:()=>Promise<RestoreSet>) {
+  const {pool,root,type} = storage;
+  const host = await vmCapability();
+  const targets = instanceComponents(root,type,target);
+  const checkAvailable = () => assertNewRestoreTargetIsUnused(target, targets.map(part => part.dataset));
+  if (type === "virtual-machine" && !host.available) throw new Error(host.reason);
+  if (existing) {
+    if (host.clustered && existing.location !== host.member) throw new Error(`Restore ${target} on ${existing.location}`);
+    if (existing.type !== type) throw new Error("Backup and target types differ");
+    checkRestoreTarget(existing,existing);
+  } else await checkAvailable();
+  const before = existing ? await volumeIdentity(targets) : "";
+  const staged = await stage();
+  await withStagedRestore(staged.stagingRoot, async beginPromotion => {
+    const metadata = await inspectStagedMetadata(staged,type,source,target,pool,!existing);
+    if (metadata.architecture && !host.architectures.includes(metadata.architecture)) throw new Error(`This host cannot run restored ${metadata.architecture} instances`);
+    if (existing) {
+      if (existing.architecture !== metadata.architecture) throw new Error("Restore architecture does not match the existing instance");
+      const used = (await checkedCommand(["zfs","list","-H","-o","used",staged.stagingRoot])).trim();
+      const prompt = `Restore ${staged.point} to ${target} on ${host.member} (${used} staged)? This stops the guest until manually restarted. Previous disks stay at ${staged.stagingRoot}.`;
+      if (!(await confirm({message:prompt, default:false}))) throw new Error("operation cancelled");
+      const current = await readInstance(target);
+      checkRestoreTarget(existing,current);
+      if (before !== await volumeIdentity(targets)) throw new Error("Root volume changed during restore");
+      if (current.status.toLowerCase() === "running") await lxcCommand(["stop",target,"--timeout","60"], {timeoutMs:90_000});
+      checkRestoreTarget(existing,await readInstance(target),true);
+      if (before !== await volumeIdentity(targets) || root !== await physicalZfsRoot(pool)) throw new Error("Storage changed before replacement");
+    } else await checkAvailable();
+    beginPromotion();
+    await promoteBackupSet(staged,targets,!!existing);
+    await prepareImportedFilesystem(pool,type,target,targets);
+    if (!existing) {
+      console.log(`Prepared ${target} (${type}) from ${staged.point} in LXD pool ${pool}. Select this pool and import the instance in the following LXD recovery dialog.`);
+      await runInteractiveChecked([process.env.TERRARIUM_LXD_BIN ?? "/snap/bin/lxd", "recover"]);
+      const imported = await readInstance(target);
+      if (imported.type !== type) throw new Error(`Recovered ${target} has the wrong instance type`);
+      await sanitizeInstanceHostState(target);
+      if (type === "virtual-machine") {
+        const saved = await quarantineVm(await readInstance(target));
+        await prepareVmGuestIdentity(target,false,saved);
+      }
+    } else {
+      await checkedCommand(["zfs","set",`org.terrarium:retained=${target}:${existing.config["volatile.uuid"]}:${before}`,staged.stagingRoot]);
+    }
+    console.log(`Restored ${target} (${type}) from ${staged.point}. Start it with lxc start ${target}`);
   });
 }
 
-/** Returns false only when no versioned backup exists; callers may then use legacy container manifests. */
-export async function restoreS3Set(config: Record<string, unknown>, instance: string, at: string, newName: string, pool: string): Promise<boolean> {
-  return withBackupLock(async () => {
-    const existing = newName ? undefined : await optionalInstance(instance);
-    const manifests = await loadBackupManifests(config);
-    const selected = selectBackup(manifests, instance, at, existing?.config["volatile.uuid"]);
-    if (!selected) {
-      if (manifests.some((item) => item.instance === instance)) throw new Error(`No versioned backup matches ${instance} and the selected identity/restore point`);
-      return false;
-    }
-    if (!newName && !existing) throw new Error("An unregistered source must be restored with --as-new");
-    const host = await vmCapability();
-    if (existing && host.clustered && existing.location !== host.member) throw new Error(`Restore ${instance} on ${existing.location}`);
-    const restorePool = existing ? Object.values(existing.expanded_devices).find((device) => device.type === "disk" && device.path === "/")?.pool : pool;
-    if (!restorePool) throw new Error("Existing instance has no root pool");
+export async function restoreLocalSet(instance:string, at:string, newName:string, pool:string) {
+  await withBackupLock(async () => {
+    const storage = await resolveRestoreStorage(instance,pool);
+    const existing = newName ? undefined : await readInstance(instance);
+    await executeRestore(instance,newName || instance,storage,existing,()=>stageLocal(storage,at));
+  });
+}
+
+export async function restoreS3Set(config:Record<string,unknown>, instance:string, at:string, newName:string, pool:string, legacy=false) {
+  await withBackupLock(async () => {
+    const existing = newName ? undefined : await readInstance(instance);
+    if (existing && !existing.config["volatile.uuid"]) throw new Error("Restore target has no instance UUID");
+    const chain = legacy ? [] : await selectS3Chain(config,instance,at,existing?.config["volatile.uuid"]);
+    const selected = chain.at(-1);
+    const restorePool = existing ? rootPool(existing) : pool;
     const root = await physicalZfsRoot(restorePool);
-    const staged = await stageBackupSet(config, manifests, selected, root);
-    await finishRestore(staged, restorePool, root, selected.instance_type, instance, newName || instance, existing);
-    return true;
+    const type = selected?.instance_type ?? "container";
+    const storage = {type,pool:restorePool,root,components:instanceComponents(root,type,newName || instance)};
+    await executeRestore(instance,newName || instance,storage,existing,async () => {
+      if (legacy) return stageLegacyBackup(instance,at,root);
+      if (!selected) throw new Error("Missing selected manifest");
+      const staged = await stageBackupSet(config,chain,selected,root);
+      return {...staged,point:selected.id};
+    });
   });
 }

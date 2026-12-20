@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconstruct and verify the latest S3 restore point for %i
+After=network-online.target snap.lxd.daemon.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=TERRARIUM_BACKUP_SCHEDULED=1
+EnvironmentFile=/etc/terrarium/s3.env
+ExecStart=/usr/local/bin/terrariumctl backup verify --source s3 --instance %i --level stream --max-age 3
