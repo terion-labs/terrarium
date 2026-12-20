@@ -13,7 +13,11 @@
 | `terrariumctl image launch` | required: image alias and new instance name; optional launch flags | same as `terrariumctl launch` | Launches a new container from a Terrarium golden image. |
 | `terrariumctl image list/delete` | optional image alias for delete | n/a | Lists or removes local LXD images. |
 | `terrariumctl exec` | required: instance name; optional command after `--`, `--root`, `--user` | `terrarium` login shell | Opens a shell or runs a command inside a container as the non-root `terrarium` user by default. |
-| `terrariumctl backup list` | none | n/a | Lists local ZFS snapshots and, when enabled, S3 manifests. |
+| `terrariumctl backup list` | optional `--instance` | all | Lists local restore sets and S3 manifests. |
+| `terrariumctl backup snapshot` | `--instance`, optional paired `--before` and `--after` guest paths | no hooks | Takes a manual snapshot. |
+| `terrariumctl backup verify` | `--instance`, optional `--source`, `--at`, `--level`, `--max-age` and `--check` | local catalog | [Rehearses recovery](../operations/backups-and-restore.md#verify-recovery) up to catalog, stream, boot or application level. |
+| `terrariumctl backup retained` | none | n/a | Lists previous disks from successful replacements. |
+| `terrariumctl backup retire` | `--instance`, `--at` with exact retained dataset | asks for confirmation | Removes the previous disk set after checking ownership and boot status. |
 | `terrariumctl backup export` | none | n/a | Uploads the current incremental ZFS backup chain to configured S3 storage. |
 | `terrariumctl backup restore` | required: `--instance`; optional: `--source`, `--at`, `--as-new` | `--source local`, latest restore point, in-place restore | Restores an instance either in place by default or as a new instance when `--as-new` is provided. |
 | `terrariumctl reconfigure` | none | n/a | Re-runs the local Ansible reconciliation using the saved config. |
@@ -573,7 +577,7 @@ they are no longer the only control protecting `6641/tcp` and `6642/tcp`.
 
 | Flag | Argument | Required | Default | Meaning |
 | --- | --- | --- | --- | --- |
-| `--source` | `local` or `s3` | no | `local` | Chooses whether restore data comes from local ZFS snapshots or from S3 manifests and streams. |
+| `--source` | `local`, `s3` or `s3-legacy` | no | `local` | Selects local ZFS, versioned S3 or older container-only S3 manifests. |
 | `--instance` | instance name | yes | none | Names the source instance to restore from. |
 | `--at` | snapshot fragment or timestamp | no | latest local snapshot or latest S3 manifest chain | Selects the restore point to match. |
 | `--as-new` | new instance name | no | in-place restore | Restores into a new dataset and then hands off into interactive `lxd recover`. |

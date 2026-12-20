@@ -59,9 +59,42 @@ The S3 endpoint must honor [conditional writes](https://docs.aws.amazon.com/Amaz
 
 Deleting an instance and reusing its name creates a separate backup identity. When several identities share a name, use `--at` with the full backup ID printed by `backup list`.
 
+The S3 catalog reads object keys and keeps an ETag-checked local index in `/var/lib/terrarium/backup-spool/catalog/`. With transfers stopped, you can remove that index to rebuild it on the next listing. An exact full ID bypasses enumeration. Recovery always reads the selected manifest and all its parents directly from the bucket.
+
 Restore validates the complete parent chain, downloads and verifies each stream, and receives into staging before replacing any live disk. Missing parents, cycles, checksum failures, and incomplete VM sets are errors. Select older single-dataset container manifests explicitly with `trm backup restore --source s3-legacy --instance app --at EXACT_SUFFIX --as-new recovered`. Legacy records lack UUID provenance. The versioned S3 reader never falls back across identities.
 
-The host needs temporary space for a compressed component during export/download and ZFS staging space for full streams and restore reconstruction. Full streams preserve native LXD snapshot history and child filesystems while removing dependencies on cached image origins. S3 service results are shown by `trm status`; inspect `journalctl -u terrarium-s3-backup.service` for failures. The existing instance stays available when reconstruction fails before the replacement step.
+Compression uses two workers by default. Set `TERRARIUM_BACKUP_THREADS` to a value from 1 to 256 in the command environment or in a systemd drop-in for the export service. The host needs temporary space for a compressed component during export/download and ZFS staging space for full streams and restore reconstruction. Full streams preserve native LXD snapshot history and child filesystems while removing dependencies on cached image origins. S3 service results are shown by `trm status`; inspect `journalctl -u terrarium-s3-backup.service` for failures. The existing instance stays available when reconstruction fails before the replacement step.
+
+## Verify recovery
+
+Use the lowest level that answers your question. For S3, use a full ID from `backup list` to select a specific generation. Local points use a snapshot suffix or full dataset snapshot name.
+
+| Level | What it proves |
+| --- | --- |
+| `catalog` (default) | The local point is complete, or the S3 chain, remote object sizes and available digest metadata agree. No guest is started. |
+| `stream` | Terrarium can reconstruct into private ZFS staging, inspect LXD metadata and validate received snapshot GUIDs. S3 downloads also pass size and SHA-256 checks. Temporary datasets are removed. |
+| `boot` | An operator can import a temporary copy through the interactive LXD recovery dialog. Terrarium verifies that it has no network devices, profiles or host shares before booting it and checking guest execution. |
+| `application` | The disconnected guest also runs the absolute executable supplied as `--check`. It must finish successfully within 60 seconds. |
+
+```bash
+trm backup verify --instance app --source s3 --level stream --max-age 3
+```
+
+`--max-age` is measured in hours from snapshot creation, falling back to publication time for older S3 manifests. Every successful drill prints its elapsed time. To opt into weekly unattended S3 reconstruction on a host with adequate staging space, run `systemctl enable --now terrarium-backup-verify@app.timer`. Monitor failures and runtimes with `journalctl -u terrarium-backup-verify@app.service`. The unit fails when the point is older than three hours. Disable it before removing the guest or its backup configuration.
+
+For interactive checks, import only the displayed temporary guest. A successful ownership check lets Terrarium delete that temporary copy after the test, including when its application check fails. If import or ownership validation fails, inspect the reported copy manually. Use trusted images and a local health check that can run without network access.
+
+```bash
+trm backup verify --instance app --level application --check /usr/local/bin/check-db
+```
+
+## Manual application snapshots
+
+```bash
+trm backup snapshot --instance app --before /opt/db/pause --after /opt/db/resume
+```
+
+Both optional hooks run as root inside the guest with a 60-second deadline each. The cleanup hook runs on success, snapshot failure and pre-hook failure. Make it idempotent and configure an application-side timeout in case the host loses power or the process is killed. Ordinary Sanoid snapshots remain crash-consistent. Manual snapshots persist until removed.
 
 ## Backup scheduling and freshness
 

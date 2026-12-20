@@ -1,3 +1,5 @@
+import { reportStagingSpace } from "../lib/backup-space";
+import { isolateDrillMetadata } from "../lib/drill";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -40,9 +42,10 @@ export async function resolveRestoreStorage(name: string, pool: string): Promise
   return matches[0]!;
 }
 
-async function stageLocal(storage: InstanceStorage, at: string): Promise<RestoreSet> {
+export async function stageLocal(storage: InstanceStorage, at: string): Promise<RestoreSet> {
   const snapshots = await completeSnapshot(storage, at);
   if (!snapshots.length) throw new Error(`No complete local snapshot set matches ${at || "the requested instance"}`);
+  await reportStagingSpace(storage.root,storage.components);
   const stagingRoot = `${storage.root}/terrarium-restore-${randomUUID()}`;
   await checkedCommand(["zfs", "create", "-o", "mountpoint=none", stagingRoot]);
   const components = storage.components.map((part) => ({ role: part.role, dataset: `${stagingRoot}/${part.role}` }));
@@ -72,7 +75,7 @@ function storageMountPath(pool: string, type: InstanceType, name: string): strin
   return join(root, pool, type === "virtual-machine" ? "virtual-machines" : "containers", name);
 }
 
-async function inspectStagedMetadata(staged: RestoreSet, type: InstanceType, source: string, target: string, pool: string, asNew:boolean): Promise<{ architecture: string }> {
+export async function inspectStagedMetadata(staged: RestoreSet, type: InstanceType, source: string, target: string, pool: string, asNew:boolean, drill?:string): Promise<{ architecture: string }> {
   const path = join(process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium", "restore", randomUUID());
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const filesystem = staged.components.find((part) => part.role === "filesystem")!.dataset;
@@ -91,7 +94,10 @@ async function inspectStagedMetadata(staged: RestoreSet, type: InstanceType, sou
     writeFileSync(join(path, "backup.yaml"), stringify(relocateRecoveredStorage(metadata, destinationPool, host.member)));
     if (asNew) {
       rewriteBackupYaml(path, source, target);
-      if (type === "virtual-machine") {
+      if (drill) {
+        const rewritten = record(parse(readFileSync(join(path,"backup.yaml"),"utf8")), "drill recovery metadata");
+        writeFileSync(join(path,"backup.yaml"),stringify(isolateDrillMetadata(rewritten,drill)));
+      } else if (type === "virtual-machine") {
         await ensureQuarantineAcl();
         const rewritten = record(parse(readFileSync(join(path, "backup.yaml"), "utf8")), "recovery metadata");
         const guest = record(rewritten.instance, "recovery instance");
@@ -135,6 +141,13 @@ async function mountRestoredFilesystem(pool: string, type: InstanceType, name: s
   }
 }
 
+export async function prepareImportedFilesystem(pool:string,type:InstanceType,target:string,targets:StorageComponent[]) {
+  // LXD must mount VM metadata inside its own mount namespace.
+  if (type === "container" && (await runAllowFailure(["zfs","list","-H",targets[0]!.dataset+"/rootfs"])).exitCode === 0) {
+    await mountRestoredFilesystem(pool,type,target,targets);
+  }
+}
+
 async function executeRestore(source:string, target:string, storage:InstanceStorage, existing:LxdInstance|undefined, stage:()=>Promise<RestoreSet>) {
   const {pool,root,type} = storage;
   const host = await vmCapability();
@@ -165,10 +178,7 @@ async function executeRestore(source:string, target:string, storage:InstanceStor
     } else await checkAvailable();
     beginPromotion();
     await promoteBackupSet(staged,targets,!!existing);
-    // LXD must mount VM metadata inside its own mount namespace.
-    if (type === "container" && (await runAllowFailure(["zfs","list","-H",`${targets[0]!.dataset}/rootfs`])).exitCode === 0) {
-      await mountRestoredFilesystem(pool,type,target,targets);
-    }
+    await prepareImportedFilesystem(pool,type,target,targets);
     if (!existing) {
       console.log(`Prepared ${target} (${type}) from ${staged.point} in LXD pool ${pool}. Select this pool and import the instance in the following LXD recovery dialog.`);
       await runInteractiveChecked([process.env.TERRARIUM_LXD_BIN ?? "/snap/bin/lxd", "recover"]);

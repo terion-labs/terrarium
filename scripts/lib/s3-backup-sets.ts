@@ -1,3 +1,4 @@
+import { compressionThreads, requireSpoolSpace, reportStagingSpace } from "./backup-space";
 import { runBackupJobs, withBackupLock } from "./backup-job";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -28,6 +29,7 @@ export function privateWorkDirectory(): string {
 export async function exportBackupSets(config: Record<string, unknown>): Promise<void> {
   await withBackupLock(async () => {
     const s3 = s3Connection(config);
+    const threads = compressionThreads();
     const installationPath = join(STATE, "backup-installation-id");
     if (!existsSync(installationPath)) writeFileSync(installationPath, `${randomUUID()}\n`, { mode: 0o600, flag: "wx" });
     const localInstallation = readFileSync(installationPath, "utf8").trim();
@@ -61,7 +63,7 @@ export async function exportBackupSets(config: Record<string, unknown>): Promise
               const file = join(work, `${snapshot.role}.zfs.zst`);
               const base = parent?.components.find(part => part.role === snapshot.role);
               const saveStream = async (send: string[]) => {
-                await checkedCommand(["bash", "-c", `set -o pipefail; ${send.map(shellEscape).join(" ")} | zstd -T0 -q > ${shellEscape(file)}`]);
+                await checkedCommand(["bash", "-c", `set -o pipefail; ${send.map(shellEscape).join(" ")} | zstd ${threads} -q > ${shellEscape(file)}`]);
               };
               if (base) await saveStream(["zfs", "send", instance.type === "virtual-machine" ? "-p" : "-R", "-I", base.snapshot, snapshot.snapshot]);
               else await withIndependentFullStream(snapshot, storage.root, saveStream);
@@ -87,10 +89,11 @@ export async function loadBackupManifests(config: Record<string, unknown>, filte
   try {
     const catalog = new S3Catalog(s3, work);
     const manifests: BackupManifest[] = [];
-    for (const {id, version} of await catalog.keys()) {
+    for (const entry of await catalog.keys()) {
+      const {id} = entry;
       if (filter && id.split("/")[2] !== filter) continue;
       try {
-        const item = await catalog.get(id, version);
+        const item = await catalog.indexed(entry);
         if (item) manifests.push(item);
       } catch (error) { console.warn(`Unreadable S3 manifest ${id}: ${error}`); }
     }
@@ -115,6 +118,9 @@ export async function stageBackupSet(config: Record<string, unknown>, manifests:
   let created = false;
   const components = selected.components.map((part) => ({ role: part.role, dataset: `${stagingRoot}/${part.role}` }));
   try {
+    const spool = Math.max(...chain.flatMap(item=>item.components.map(part=>part.bytes)));
+    requireSpoolSpace(work,spool);
+    await reportStagingSpace(root,components,spool);
     await checkedCommand(["zfs", "create", "-o", "mountpoint=none", stagingRoot]);
     created = true;
     for (const manifest of chain) {

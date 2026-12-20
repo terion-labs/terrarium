@@ -274,3 +274,13 @@
     state: stopped
   failed_when: false
   when: not terrarium_enable_syncoid
+
+- name: Install opt-in weekly recovery verification units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop:
+    - terrarium-backup-verify@.service
+    - terrarium-backup-verify@.timer
+  notify: reload systemd

@@ -25,6 +25,7 @@ export type BackupManifest = {
   pool: string;
   snapshot: string;
   created_at: string;
+  snapshot_created?: string;
   parent: string | null;
   components: BackupComponent[];
 };
@@ -59,6 +60,8 @@ export function parseBackupManifest(value: unknown): BackupManifest {
     instance_type: type, architecture: string(data.architecture, "architecture"), pool: string(data.pool, "pool"),
     snapshot, created_at: string(data.created_at, "created_at"), parent: data.parent as string | null, components
   };
+  if (data.snapshot_created !== undefined) result.snapshot_created = string(data.snapshot_created,"snapshot_created");
+  if (result.snapshot_created && !Number.isFinite(Date.parse(result.snapshot_created))) throw new Error("Invalid snapshot creation time");
   if (!Number.isFinite(Date.parse(result.created_at))) throw new Error("Invalid backup timestamp");
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(result.instance)) throw new Error("Invalid backup instance name");
   if (result.id !== `${result.installation}/default/${result.instance}/${result.instance_uuid}/${snapshot}`) throw new Error("Backup identity does not match its provenance");

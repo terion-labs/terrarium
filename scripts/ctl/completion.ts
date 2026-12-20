@@ -36,7 +36,7 @@ const commands = [
 ];
 
 const actions: Record<string, string[]> = {
-  backup: ["list", "export", "replicate", "restore", "retained", "retire"],
+  backup: ["list", "export", "replicate", "restore", "retained", "retire", "verify", "snapshot"],
   image: ["create", "list", "launch", "delete"],
   config: ["import", "export"],
   cluster: ["status", "init", "invite", "token", "join", "evacuate", "restore", "move", "remove", "ovn"],
@@ -90,7 +90,7 @@ const optionGroups: Record<string, string[]> = {
     "--syncoid-target-dataset",
     "--syncoid-ssh-key"
   ],
-  backup: ["--source", "--instance", "--at", "--as-new"],
+  backup: ["--source", "--instance", "--at", "--as-new", "--level", "--max-age", "--check", "--before", "--after"],
   update: ["--ref", "--skip-reconfigure", "--non-interactive"],
   launch: [
     "--vm", "--target", "--wait", "--timeout", "--var", "--vars",
