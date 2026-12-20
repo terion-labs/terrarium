@@ -788,6 +788,8 @@ export function extractLxdJoinToken(output: string): string {
 }
 
 export function applyClusterConfig(config: MutableConfig, options: { network: string; parent: string; centralAddresses: string[]; peerCidrs: string[] }): void {
+  // System group IDs are assigned independently on each member.
+  delete config.terrarium_oauth2_proxy_gid;
   setConfigValue(config, "terrarium_cluster_enabled", true);
   setConfigValue(config, "terrarium_lxd_network_name", options.network);
   setConfigValue(config, "terrarium_lxd_network_parent", options.parent);

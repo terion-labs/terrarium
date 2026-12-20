@@ -364,15 +364,18 @@ async function verifyConfidentialClientProbe(
 
   const errorCode = String(parsed.error || "").trim();
   const errorDescription = String(parsed.error_description || "").trim();
-  if (errorCode === "invalid_client" || tokenResponse.status === 401 || tokenResponse.status === 403) {
-    throw new Error(errorDescription || errorCode || `OIDC token probe failed with HTTP ${tokenResponse.status}`);
+  const failure = `OIDC token probe failed with HTTP ${tokenResponse.status}`;
+  if (errorCode === "invalid_client") throw new Error(failure + " (invalid_client)");
+  if (tokenResponse.status === 401 || tokenResponse.status === 403) {
+    throw new Error(failure);
   }
 
   if (errorCode === "invalid_grant" || [errorCode, errorDescription].some((value) => value.includes("Errors.User.Code.Invalid"))) {
     return;
   }
 
-  throw new Error(errorDescription || errorCode || `OIDC token probe failed with HTTP ${tokenResponse.status}`);
+  const known = ["unsupported_grant_type", "invalid_request", "unauthorized_client", "invalid_scope"];
+  throw new Error(known.includes(errorCode) ? failure + " (" + errorCode + ")" : failure);
 }
 
 /**

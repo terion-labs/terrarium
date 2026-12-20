@@ -50,7 +50,7 @@ With Terrarium's built-in ZITADEL, these are project roles that Terrarium emits 
 
 ## Important Rules for External OIDC
 
-If you installed Terrarium using `--idp local`, everything above works with the local provider wiring. Terrarium manages the local OIDC clients for ZITADEL or Logto, including published-route callback URLs in the local ZITADEL app when you run `terrariumctl proxy sync`.
+If you installed Terrarium using `--idp local`, everything above works with the local provider wiring. Terrarium manages the local OIDC clients for ZITADEL or Logto, including published-route callback URLs in both providers when you run `terrariumctl proxy sync`.
 
 However, if you configured Terrarium to use an **External Identity Provider** (like ZITADEL Cloud, Logto Cloud, Auth0, Google, or GitHub), there is one extra step you must do manually.
 

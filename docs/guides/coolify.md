@@ -42,7 +42,7 @@ lxc config set coolify user.proxy "https://coolify-setup.example.com:8000@auth"
 terrariumctl proxy sync
 ```
 
-If your Terrarium install uses the local managed ZITADEL, `terrariumctl proxy sync` also updates the route-auth callback URL in ZITADEL automatically. With an external provider such as ZITADEL Cloud, add this setup callback URL to that provider manually:
+For local ZITADEL and Logto, `terrariumctl proxy sync` registers the route callback automatically. With an external provider such as ZITADEL Cloud, add this setup callback URL to that provider manually:
 ```text
 https://coolify-setup.example.com/oauth2/callback
 ```

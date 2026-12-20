@@ -272,7 +272,7 @@ Provider codes and variable names are lego's: https://go-acme.github.io/lego/dns
 
 Terrarium uses one OIDC client for Cockpit's oauth2-proxy, LXD, and `@auth` routes. LXD can use a separate client (`--lxd-oidc-client` plus `--lxd-oidc-secret-file`).
 
-**Local IDP (ZITADEL or Logto):** Terrarium provisions the clients, creates the admin role (named after the admin group, default `terrarium-admins`), grants it to the bootstrap admin, and emits the claim. ZITADEL emits a flat `groups` claim. Logto uses `roles` with scopes `openid profile email roles`. With local ZITADEL, `proxy sync` also registers each `@auth` route's callback URL. `terrariumctl idp sync` reconciles local IDP apps, roles, and claims. Create users and assign roles in the IDP's admin UI at `https://auth.<domain>`.
+**Local IDP (ZITADEL or Logto):** Terrarium provisions the clients, creates the admin role (named after the admin group, default `terrarium-admins`), grants it to the bootstrap admin, and emits the claim. ZITADEL emits a flat `groups` claim. Logto uses `roles` with scopes `openid profile email roles`. With either local provider, `proxy sync` also registers each `@auth` route's callback URL. `terrariumctl idp sync` reconciles local IDP apps, roles, and claims. Create users and assign roles in the IDP's admin UI at `https://auth.<domain>`.
 
 **External OIDC:** Terrarium never changes your provider. You must configure:
 

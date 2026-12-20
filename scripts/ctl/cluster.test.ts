@@ -252,7 +252,7 @@ esac
   });
 
   test("stores only global cluster networking settings in Terrarium config", () => {
-    const config: Record<string, unknown> = {};
+    const config: Record<string, unknown> = { terrarium_oauth2_proxy_gid: "997" };
 
     applyClusterConfig(config, {
       network: "terrarium-ovn",

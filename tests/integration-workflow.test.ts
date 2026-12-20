@@ -55,6 +55,11 @@ describe("integration workflows", () => {
     expect(smoke.concurrency.group).toBe("terrarium-integration-${{ github.workflow }}-${{ github.ref }}-smoke-${{ matrix.ubuntu }}");
 
     for (const job of [fullSmoke, postSmoke, smoke]) {
+      for (const [key, value] of Object.entries(job.env)) {
+        expect([key, value].join(" ")).not.toContain("secrets.");
+      }
+      expect(job.steps.filter((step: { env?: Record<string, string> }) => step.env?.HCLOUD_TOKEN)
+        .map((step: { name: string }) => step.name)).toEqual([job === postSmoke ? "Run post-smoke suite" : "Run smoke suite"]);
       expect(job.strategy.matrix.ubuntu).toEqual(["24.04", "26.04"]);
       expect(job.env.HCLOUD_IMAGE).toBe("ubuntu-${{ matrix.ubuntu }}");
       const keygenStep = job.steps.find((step: { name?: string }) => step.name === "Generate integration SSH key");

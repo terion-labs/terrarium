@@ -39,7 +39,7 @@ lxc config set dokploy user.proxy "https://dokploy.example.com:3000@auth"
 terrariumctl proxy sync
 ```
 
-If your Terrarium install uses the local managed ZITADEL, `terrariumctl proxy sync` also updates the route-auth callback URL in ZITADEL automatically. With an external provider such as ZITADEL Cloud, add this callback URL to that provider manually:
+For local ZITADEL and Logto, `terrariumctl proxy sync` registers the route callback automatically. With an external provider, register the following callback URL in its application settings.
 ```text
 https://dokploy.example.com/oauth2/callback
 ```

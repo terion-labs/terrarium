@@ -754,7 +754,9 @@ ${remoteCtl("set idp oidc")} \\
 /** Reconfigures the primary host back to the configured local IDP and validates its management UIs. */
 export async function switchBackToLocalIdp(context: IntegrationContext, host: ManagedHost): Promise<void> {
   const ssh = context.ssh(host);
-  await runDetachedRemoteCommand(ssh, "switch-local-idp", remoteCtl("set idp local"));
+  await runDetachedRemoteCommand(ssh, "switch-local-idp", remoteCtl(
+    `set idp local --provider ${shellArg(context.config.idpProvider)} --admin-group terrarium-admins`
+  ));
   const admin = await readLocalAdmin(context, ssh);
   await withStepTimeout(`local IDP management surfaces for ${host.label}`, 15 * 60 * 1000, () => verifyManagementSurfaces(context, host, admin));
   await withStepTimeout(`local IDP LXD API for ${host.label}`, 6 * 60 * 1000, () => verifyLxdApi(host, context));

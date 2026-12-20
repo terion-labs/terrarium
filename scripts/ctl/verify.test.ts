@@ -48,7 +48,7 @@ describe("OIDC verification", () => {
       return Response.json({ error: "invalid_client", error_description: "client not found" }, { status: 401 });
     }) as typeof fetch;
 
-    await expect(verifyOidcConfig(oidcOptions())).rejects.toThrow("client not found");
+    await expect(verifyOidcConfig(oidcOptions())).rejects.toThrow(/^OIDC token probe failed with HTTP 401 \(invalid_client\)$/);
   });
 
   test("rejects token errors that do not prove client authentication", async () => {

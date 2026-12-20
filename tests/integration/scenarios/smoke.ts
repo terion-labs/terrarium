@@ -94,9 +94,18 @@ export async function runSmokeSuite(context: IntegrationContext): Promise<void> 
       resolveIp: primary.server.ipv4
     });
 
-    await verifyLocalBackupRestore(primarySsh, `proxy-${context.config.slug}`);
-    await verifyS3BackupRestore(primarySsh, `proxy-${context.config.slug}`);
-    await verifySyncoid(primarySsh, replicaSsh, syncoidTargetDataset);
+    // Keep the selected point stable between writing v3 and restoring v1.
+    const timers = "terrarium-s3-backup.timer terrarium-syncoid.timer";
+    await primarySsh.exec("systemctl stop " + timers);
+    try {
+      await primarySsh.exec("timeout 900 bash -c 'while systemctl is-active --quiet terrarium-s3-backup.service terrarium-syncoid.service; do sleep 5; done'",
+        { timeoutMs: 930000 });
+      await verifyLocalBackupRestore(primarySsh, `proxy-${context.config.slug}`);
+      await verifyS3BackupRestore(primarySsh, `proxy-${context.config.slug}`);
+      await verifySyncoid(primarySsh, replicaSsh, syncoidTargetDataset);
+    } finally {
+      await primarySsh.exec("systemctl start " + timers);
+    }
 
     const prefix = context.fixtureRolePrefix(context.config.slug);
     const externalRouteLabels = [

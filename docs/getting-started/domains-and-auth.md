@@ -173,7 +173,8 @@ With local ZITADEL, Terrarium will automatically:
 - Provision the necessary management role.
 - Grant that role to the bootstrap admin user.
 - Emit a flat `groups` claim for `oauth2-proxy` and LXD to read.
-- Keep route-auth callback URLs in the managed ZITADEL app up to date when you run `terrariumctl proxy sync`.
+
+Run `terrariumctl proxy sync` to keep route callback URLs up to date with either local ZITADEL or local Logto.
 
 Choose local ZITADEL when the lower-resource local IDP is the priority. Choose local Logto when richer identity functionality and a more polished admin/user experience are worth the heavier local footprint.
 

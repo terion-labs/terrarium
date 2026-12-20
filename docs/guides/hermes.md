@@ -155,7 +155,7 @@ Terrarium will instantly:
 - Provision a Let's Encrypt SSL certificate for `hermes-dashboard.example.com`.
 - Protect the dashboard with oauth2-proxy before traffic reaches Hermes.
 
-If your Terrarium install uses the local managed ZITADEL, `terrariumctl proxy sync` also updates the route-auth callback URL in ZITADEL automatically. With an external provider such as ZITADEL Cloud, add the dashboard callback URL to that provider manually. For the root dashboard route above, add:
+For local ZITADEL and Logto, `terrariumctl proxy sync` registers the route callback automatically. With an external provider such as ZITADEL Cloud, add the dashboard callback URL to that provider manually. For the root dashboard route above, add:
 ```text
 https://hermes-dashboard.example.com/oauth2/callback
 ```
