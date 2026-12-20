@@ -42,6 +42,7 @@ import { execCmd } from "./ctl/exec";
 import { imageCreateCmd, imageDeleteCmd, imageLaunchCmd, imageListCmd } from "./ctl/image";
 import { idpBackupCmd, idpLogsCmd, idpRestoreCmd, idpStatusCmd } from "./ctl/idp";
 import { launchCmd, launchOptionsFromCli } from "./ctl/launch";
+import { diagnosticsCmd } from "./ctl/health";
 import { statusCmd } from "./ctl/status";
 import { reconfigureCmd } from "./ctl/system";
 import { updateCmd } from "./ctl/update";
@@ -77,9 +78,15 @@ cli.version(TERRARIUM_VERSION);
 
 registerInstallCommand(cli);
 
-cli.command("status", "Show Terrarium service and endpoint status").action(async () => {
-  await statusCmd();
-});
+cli.command("status", "Show Terrarium service and endpoint status")
+  .option("--json", "Print versioned JSON")
+  .action(async options => statusCmd({ json: options.json }));
+cli.command("doctor", "Check storage, services, configuration, backups and endpoints")
+  .option("--json", "Print versioned JSON")
+  .action(async options => diagnosticsCmd("doctor", options.json));
+cli.command("inspect <name>", "Show local workload placement, resources, routing and backups")
+  .option("--json", "Print compact JSON")
+  .action(async (name, options) => diagnosticsCmd("inspect", options.json, name));
 
 cli
   .command("backup <action>", "Backup operations: list, export, replicate, restore")

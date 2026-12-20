@@ -771,3 +771,11 @@ S3 verification notes:
 Use `--instance` and `--instance-path` for mount commands. The historical `--container` and `--container-path` spellings remain aliases and cannot conflict. `backup replicate` runs the configured Syncoid complete-set export now. `backup list` includes both local dataset types and versioned S3 backup IDs; pass a full ID to `--at` when an old name has multiple backup identities.
 
 `status` reports local VM capability, workload counts, ingress helper state, and last backup service results. See the [VM guide](../getting-started/virtual-machines.md) for UI creation, readiness diagnostics, routing, sharing, and recovery.
+
+## Operational checks
+
+Run `trm status --json` for a version 1 document. It includes the local member, services, management endpoints, workload limits and backup freshness. A null workload list means the inventory could not be read. An empty list means no workloads were found. Unavailable service states are reported as unknown.
+
+Use `trm inspect NAME --json` for one local workload. The report omits user data and credentials. A published label shows intent. Check routing and application health separately.
+
+`trm doctor --json` returns version 1 and a list of checks with name, status and a suggested command when action is needed. It checks the pool, members, management TLS, services, backup records, route timer and the last applied configuration. Exit status 2 indicates a failed or unknown check. Exit status 1 indicates that the command could not run. These commands do not change the host.
