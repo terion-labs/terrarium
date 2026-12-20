@@ -508,3 +508,47 @@ describe("provider transitions", () => {
     expect(localIdpOutputsPath(config)).toBe("/etc/terrarium/idp-apps.json");
   });
 });
+
+test("malformed credential errors do not echo secrets", () => {
+  for (const value of ["secret-value", "secret-value:token"]) {
+    expect(() => applySetDnsProviderConfig({}, { provider: "cloudflare", credentials: [value] })).toThrow(/^DNS credential (?!.*secret-value)/);
+  }
+});
+
+test("backup-only reconciliation preserves unrelated pending settings and records its own revision", () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrarium-applied-"));
+  const config = join(dir, "config.yaml");
+  const applied = join(dir, "last-applied.yaml");
+  try {
+    writeFileSync(config, "terrarium_email: pending@example.test\nterrarium_enable_syncoid: true\n");
+    writeFileSync(applied, "terrarium_email: active@example.test\nterrarium_enable_syncoid: true\n");
+    const task = `
+      import { setSyncoidCmd, setEmailsCmd } from "./scripts/ctl/config";
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { configRevision } from "./scripts/lib/config-store";
+      const config = process.env.TERRARIUM_CONFIG_PATH;
+      const applied = process.env.TERRARIUM_STATE_DIR + "/last-applied.yaml";
+      const actions = {
+        backupsOnly: async revision => {
+          if (revision !== configRevision(readFileSync(config, "utf8"))) throw new Error("revision mismatch");
+        },
+        reconfigure: async () => {
+          writeFileSync(applied, "terrarium_email: applied@example.test\\n");
+          writeFileSync(config, "terrarium_email: newer@example.test\\n");
+        },
+        syncProxy: async () => {}
+      };
+      await setSyncoidCmd({ disable: true }, actions);
+      if (readFileSync(applied, "utf8") !== "terrarium_email: active@example.test\\nterrarium_enable_syncoid: false\\n") throw new Error("unrelated settings changed");
+      await setEmailsCmd({email:"applied@example.test"}, actions);
+    `;
+    const result = Bun.spawnSync([process.execPath, "-e", task], {
+      cwd: join(import.meta.dir, "../.."),
+      env: { ...process.env, TERRARIUM_CONFIG_BACKEND: "file", TERRARIUM_STATE_DIR: dir, TERRARIUM_CONFIG_PATH: config }
+    });
+    if (result.exitCode) throw new Error(result.stderr.toString());
+    expect(readFileSync(applied, "utf8")).toBe("terrarium_email: applied@example.test\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
