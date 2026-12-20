@@ -69,6 +69,38 @@ esac
     }
   );
 
+  test("a confirmed force removal runs non-interactively and revokes only the departed peer", () => {
+    const dir = mkdtempSync(join(tmpdir(), "trm-remove-"));
+    try {
+      const config = join(dir, "config.yaml");
+      const helper = join(dir, "mock");
+      writeFileSync(config, "terrarium_cluster_peer_cidrs: [10.0.0.1/32, 10.0.0.2/32]\n");
+      writeFileSync(helper, `#!/bin/sh
+case "$*" in
+  'cluster list --format json')
+    echo '[{"server_name":"seed","status":"Online","url":"https://10.0.0.1:8443"},{"server_name":"lost","status":"Offline","url":"https://10.0.0.2:8443"}]' ;;
+  'cluster remove lost --force --yes') touch departed ;;
+  '--force delete allow from 10.0.0.2/32 '*) test -f departed ;;
+  *) exit 58 ;;
+esac
+`, { mode: 0o700 });
+      const command = [process.execPath, join(import.meta.dir, "../terrariumctl.ts"), "cluster", "remove"];
+      const remove = (member: string) => Bun.spawnSync([...command, member, "--force", "--yes", "--skip-reconfigure"], {
+        cwd: dir, timeout: 5_000, env: {
+          PATH: process.env.PATH, TERRARIUM_CONFIG_PATH: config, TERRARIUM_CONFIG_BACKEND: "file",
+          TERRARIUM_LXC_BIN: helper, TERRARIUM_UFW_BIN: helper
+        }
+      });
+      expect(remove("seed").stderr.toString()).toContain("last online cluster member");
+      const result = remove("lost");
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr.toString()).toBe("");
+      expect(parse(readFileSync(config, "utf8")).terrarium_cluster_peer_cidrs).toEqual(["10.0.0.1/32"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("normalizes cluster listener endpoints", () => {
     expect(normalizeClusterEndpoint("10.0.0.10")).toBe("10.0.0.10:8443");
     expect(normalizeClusterEndpoint("10.0.0.10:9443")).toBe("10.0.0.10:9443");
