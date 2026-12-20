@@ -1,31 +1,17 @@
+import { runBackupJobs, withBackupLock } from "./backup-job";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { runAllowFailure, shellEscape, writeIfChanged } from "./common";
-import { isInfrastructureInstance, listInstances, vmCapability, lxcCommand } from "./lxd-instance";
-import { checkedCommand, selectCompleteSnapshot, snapshotInventory, verifyHeldSnapshots, instanceStorage, withSnapshotHolds, withIndependentFullStream, type StorageComponent } from "./lxd-storage";
+import { lxcCommand } from "./lxd-instance";
+import { checkedCommand, verifyHeldSnapshots, withSnapshotHolds, withIndependentFullStream, type StorageComponent } from "./lxd-storage";
 import { backupChain, type BackupManifest, type BackupComponent } from "./backup-manifest";
 
 import { S3Catalog, s3Connection } from "./s3-catalog";
 import { backupIdentity, publishSnapshotSet } from "./publish-snapshot";
 
 const STATE = process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium";
-
-/** Kernel-owned lock: a killed backup process cannot leave a stale userspace lock behind. */
-export async function withBackupLock<T>(work: () => Promise<T>): Promise<T> {
-  mkdirSync(STATE, { recursive: true, mode: 0o700 });
-  const child = Bun.spawn(["flock", "--nonblock", join(STATE, "backup.lock"), "sh", "-c", "printf 'locked\\n'; cat >/dev/null"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-  const reader = child.stdout.getReader();
-  const acquired = await reader.read();
-  reader.releaseLock();
-  if (acquired.done || new TextDecoder().decode(acquired.value).trim() !== "locked") {
-    child.stdin.end();
-    await child.exited;
-    throw new Error("Another Terrarium backup or restore is running");
-  }
-  try { return await work(); } finally { child.stdin.end(); await child.exited; }
-}
 
 async function checksum(path: string): Promise<string> {
   const hash = createHash("sha256");
@@ -45,65 +31,53 @@ export async function exportBackupSets(config: Record<string, unknown>): Promise
     const installationPath = join(STATE, "backup-installation-id");
     if (!existsSync(installationPath)) writeFileSync(installationPath, `${randomUUID()}\n`, { mode: 0o600, flag: "wx" });
     const localInstallation = readFileSync(installationPath, "utf8").trim();
-    const host = await vmCapability();
-    const pools = new Map<string,string>();
-    const inventory = await snapshotInventory();
     let checked = false;
-    const errors: string[] = [];
-    for (const instance of await listInstances()) {
-      if (isInfrastructureInstance(instance) || instance.config["user.terrarium.role"] === "image-staging" || instance.config["user.terrarium.quarantined-nics"] || host.clustered && instance.location !== host.member) continue;
+    await runBackupJobs(config,"s3",async (instance,storage,sets) => {
+      const snapshots = sets.at(-1)!;
+      const uuid = instance.config["volatile.uuid"];
+      if (!uuid) throw new Error(`${instance.name}: LXD instance UUID is missing; cannot establish backup provenance`);
+      // LXD carries this origin with the instance across cluster members.
+      const installation = instance.config["user.terrarium.backup-origin"] || localInstallation;
+      if (!instance.config["user.terrarium.backup-origin"]) await lxcCommand(["config", "set", instance.name, `user.terrarium.backup-origin=${installation}`]);
+      const source = { installation, instance: instance.name, instance_uuid: uuid, instance_type: instance.type, architecture: instance.architecture, pool: storage.pool, snapshots };
+      const statePath = join(STATE, "backup-v2", backupIdentity(source), "last.json");
+      const checkpoint = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")).id : undefined;
+      const work = privateWorkDirectory();
       try {
-        const storage = await instanceStorage(instance,pools);
-        const snapshots = selectCompleteSnapshot(storage.components, inventory, "", true);
-        if (!snapshots.length) {
-          console.warn(`${instance.name}: no complete exportable snapshot set`);
-          continue;
-        }
-        const uuid = instance.config["volatile.uuid"];
-        if (!uuid) throw new Error(`${instance.name}: LXD instance UUID is missing; cannot establish backup provenance`);
-        // LXD carries this origin with the instance across cluster members.
-        const installation = instance.config["user.terrarium.backup-origin"] || localInstallation;
-        if (!instance.config["user.terrarium.backup-origin"]) await lxcCommand(["config", "set", instance.name, `user.terrarium.backup-origin=${installation}`]);
-        const source = { installation, instance: instance.name, instance_uuid: uuid, instance_type: instance.type, architecture: instance.architecture, pool: storage.pool, snapshots };
-        const statePath = join(STATE, "backup-v2", backupIdentity(source), "last.json");
-        const checkpoint = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")).id : undefined;
-        const work = privateWorkDirectory();
-        try {
-          const catalog = new S3Catalog(s3, work);
-          if (!checked) { await catalog.checkConditionalWrites(); checked = true; }
-          const retained = async (parent: BackupManifest) => {
-            for (const part of parent.components) {
-              const guid = await runAllowFailure(["zfs", "get", "-H", "-p", "-o", "value", "guid", part.snapshot]);
-              if (guid.exitCode !== 0 || guid.stdout.trim() !== part.guid || !snapshots.some(item => item.dataset === part.dataset)) return false;
+        const catalog = new S3Catalog(s3, work);
+        if (!checked) { await catalog.checkConditionalWrites(); checked = true; }
+        const retained = async (parent: BackupManifest) => {
+          for (const part of parent.components) {
+            const guid = await runAllowFailure(["zfs", "get", "-H", "-p", "-o", "value", "guid", part.snapshot]);
+            if (guid.exitCode !== 0 || guid.stdout.trim() !== part.guid || !snapshots.some(item => item.dataset === part.dataset)) return false;
+          }
+          return true;
+        };
+        const manifest = await publishSnapshotSet(catalog, {...source, checkpoint}, retained, (parent, key) =>
+          withSnapshotHolds([...snapshots, ...(parent?.components ?? [])].map(part => part.snapshot), async () => {
+            await verifyHeldSnapshots([...snapshots,...(parent?.components ?? [])]);
+            const components: BackupComponent[] = [];
+            for (const snapshot of snapshots) {
+              const file = join(work, `${snapshot.role}.zfs.zst`);
+              const base = parent?.components.find(part => part.role === snapshot.role);
+              const saveStream = async (send: string[]) => {
+                await checkedCommand(["bash", "-c", `set -o pipefail; ${send.map(shellEscape).join(" ")} | zstd -T0 -q > ${shellEscape(file)}`]);
+              };
+              if (base) await saveStream(["zfs", "send", instance.type === "virtual-machine" ? "-p" : "-R", "-I", base.snapshot, snapshot.snapshot]);
+              else await withIndependentFullStream(snapshot, storage.root, saveStream);
+              const part = {...snapshot, object_key: key(snapshot), sha256: await checksum(file), bytes: statSync(file).size};
+              await catalog.upload(file, part);
+              components.push(part);
+              rmSync(file);
             }
-            return true;
-          };
-          const manifest = await publishSnapshotSet(catalog, {...source, checkpoint}, retained, (parent, key) =>
-            withSnapshotHolds([...snapshots, ...(parent?.components ?? [])].map(part => part.snapshot), async () => {
-              await verifyHeldSnapshots([...snapshots,...(parent?.components ?? [])]);
-              const components: BackupComponent[] = [];
-              for (const snapshot of snapshots) {
-                const file = join(work, `${snapshot.role}.zfs.zst`);
-                const base = parent?.components.find(part => part.role === snapshot.role);
-                const saveStream = async (send: string[]) => {
-                  await checkedCommand(["bash", "-c", `set -o pipefail; ${send.map(shellEscape).join(" ")} | zstd -T0 -q > ${shellEscape(file)}`]);
-                };
-                if (base) await saveStream(["zfs", "send", instance.type === "virtual-machine" ? "-p" : "-R", "-I", base.snapshot, snapshot.snapshot]);
-                else await withIndependentFullStream(snapshot, storage.root, saveStream);
-                const part = {...snapshot, object_key: key(snapshot), sha256: await checksum(file), bytes: statSync(file).size};
-                await catalog.upload(file, part);
-                components.push(part);
-                rmSync(file);
-              }
-              return components;
-            })
-          );
-          writeIfChanged(statePath, JSON.stringify(manifest) + "\n", {mode: 0o600, directoryMode: 0o700});
-          console.log(`Verified export ${manifest.id} (${instance.type}): ${manifest.components.length} components`);
-        } finally { rmSync(work, {recursive: true, force:true}); }
-      } catch (error) { errors.push(`${instance.name}: ${String(error).replace(/^Error: /, "")}`); }
-    }
-    if (errors.length) throw new Error(errors.join("\n"));
+            return components;
+          })
+        );
+        writeIfChanged(statePath, JSON.stringify(manifest) + "\n", {mode: 0o600, directoryMode: 0o700});
+        console.log(`Verified export ${manifest.id} (${instance.type}): ${manifest.components.length} components`);
+        return manifest.id;
+      } finally { rmSync(work, {recursive: true, force:true}); }
+    });
   });
 }
 

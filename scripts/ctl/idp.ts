@@ -1,3 +1,4 @@
+import { resolveRestoreStorage } from "./restore-set";
 import { backupActionCmd } from "./backup";
 import { PREFIX, heading, label, requireConfig, success, value, type MutableConfig } from "./context";
 import {
@@ -16,6 +17,7 @@ type IdpCommandDeps = {
   requireConfig?: () => MutableConfig;
   runAllowFailure?: (cmd: string[]) => Promise<CommandResult>;
   runText?: (cmd: string[], prefix: string) => Promise<string>;
+  readDataset?: (name:string,pool:string)=>Promise<string>;
   backupExport?: () => Promise<void>;
   backupAction?: typeof backupActionCmd;
   now?: () => Date;
@@ -74,7 +76,12 @@ export async function idpBackupCmd(deps: IdpCommandDeps = {}): Promise<void> {
   }
 
   const pool = configString(config, "terrarium_lxd_pool_name", "terrarium");
-  const snapshot = `${pool}/containers/${runtime.instanceName}@${manualSnapshotName((deps.now ?? (() => new Date()))())}`;
+  const readDataset = deps.readDataset ?? (async (name,pool) => {
+    const storage = await resolveRestoreStorage(name,pool);
+    if (storage.type !== "container") throw new Error("The managed identity provider must be a local container");
+    return storage.components[0]!.dataset;
+  });
+  const snapshot = `${await readDataset(runtime.instanceName,pool)}@${manualSnapshotName((deps.now ?? (() => new Date()))())}`;
 
   await (deps.runText ?? runText)(["zfs", "snapshot", "-r", snapshot], PREFIX);
   (deps.log ?? console.log)(success(`Created ${snapshot}`));

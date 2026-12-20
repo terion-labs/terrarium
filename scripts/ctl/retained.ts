@@ -2,7 +2,7 @@ import { confirm } from "@inquirer/prompts";
 import { checkedCommand, physicalZfsRoot } from "../lib/lxd-storage";
 import { readInstance, vmCapability } from "../lib/lxd-instance";
 import { rootPool, volumeIdentity } from "../lib/restore-target";
-import { withBackupLock } from "../lib/s3-backup-sets";
+import { withBackupLock } from "../lib/backup-job";
 
 async function retained(root:string) {
   const rows = await checkedCommand(["zfs","list","-H","-d","1","-o","name,used,org.terrarium:retained",root]);

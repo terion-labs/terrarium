@@ -63,6 +63,12 @@ Restore validates the complete parent chain, downloads and verifies each stream,
 
 The host needs temporary space for a compressed component during export/download and ZFS staging space for full streams and restore reconstruction. Full streams preserve native LXD snapshot history and child filesystems while removing dependencies on cached image origins. S3 service results are shown by `trm status`; inspect `journalctl -u terrarium-s3-backup.service` for failures. The existing instance stays available when reconstruction fails before the replacement step.
 
+## Backup scheduling and freshness
+
+Scheduled S3 and Syncoid jobs share an exclusive host lock with restores. Each timer waits up to three ten-minute intervals. Manual operations report a busy lock immediately. A run with eligible guests and zero usable points fails. Individual skipped guests are reported even when other transfers succeed.
+
+Each destination records its latest attempt, verified restore point, snapshot time and verification time per guest UUID. A point more than two hours old is stale even when the most recent transfer check succeeded. Check Sanoid, space and the backup service journal for missing, failed or stale points. A changed destination starts a separate history.
+
 ## Syncoid replication
 
 Configure a destination with `trm set syncoid`. The hourly service and manual command use the same complete-set controller:
