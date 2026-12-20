@@ -17,7 +17,7 @@ import { join, resolve } from "node:path";
 import { runText, runInteractive, runAllowFailure } from "../lib/common";
 import { TERRARIUM_ANSIBLE_PIP_PACKAGES } from "./ansible-runtime";
 import { activateRelease } from "./activation";
-import { decodeConfig, readConfigDocument } from "../lib/config-store";
+import { configRevision, decodeConfig, readConfigDocument } from "../lib/config-store";
 import { CONFIG_PATH } from "./context";
 
 const PREFIX = "terrariumctl update";
@@ -36,6 +36,7 @@ const GITHUB_CLI_APT_REPO = "https://cli.github.com/packages";
 
 export type UpdateOptions = {
   ref?: string;
+  expectedRevision?: string;
   reconfigure?: boolean;
 };
 
@@ -266,6 +267,9 @@ export async function prepareCandidate(source: string, target: string, config: s
 export async function updateCmd(options: UpdateOptions = {}): Promise<void> {
   requireRoot();
   const config = readConfigDocument(CONFIG_PATH, PREFIX);
+  if (options.expectedRevision && configRevision(config) !== options.expectedRevision) {
+    throw new Error("The configuration changed after review. Generate a new update plan.");
+  }
   decodeConfig(config);
   const requestedRef = options.ref ?? "";
   let temporary = "";

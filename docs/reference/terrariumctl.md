@@ -2,12 +2,36 @@
 
 `terrariumctl` (or its shortcut alias `trm`) is the primary command-line tool for managing your Terrarium server. It handles installation, status checks, reconfiguration, proxy syncing, IDP syncing, backup exports, and restores.
 
+## Review a change
+
+Use `trm plan` on the host where you intend to apply a change. It reads the current inventory and prints the impact, recovery limits and a host-specific ID. Add `--json` for automation. Review the result, then pass its `id` to the matching command with the same options.
+
+```bash
+trm plan reconfigure --skip-hardening --json
+# Set PLAN_ID to the reviewed id.
+trm reconfigure --skip-hardening --expect-plan "${PLAN_ID:?set the reviewed plan ID}"
+```
+
+| Plan operation | Apply command | What to review |
+| --- | --- | --- |
+| `install` | `trm install` | Actual storage target, extent or file size and `--joiner`. Use the same storage options. This check covers allocation and member mode only. The installer can prepare packages before this check. |
+| `join` | `trm cluster join` | Empty storage, pool identity, address and membership replacement. Use the same token and WireGuard bundle in private. Keep them out of CI logs and shell history. |
+| `update` | `trm update` | Use a specific release with `--ref`. The plan binds the requested version. The updater verifies bundle provenance separately. |
+| `reconfigure` | `trm reconfigure` | Pool, management endpoints and whether to apply host hardening. |
+| `proxy` | `trm proxy sync` | Listener additions and removals, managed authentication and backend changes. The sync checks its plan while holding the proxy lock. |
+| `restore` | `trm backup restore` | Choose `--instance`, optional `--at` and `--as-new` for a private copy. Local and versioned S3 restores recheck the selected components under the backup lock. Legacy S3 restores need manual review. |
+
+Plan IDs detect changed inputs. They confer no access and leave normal confirmation prompts in place. Available space can change between review and execution. Leave room for staging, retain a tested backup before upgrades and keep a console session available for networking changes. A plan cannot predict every Ansible task or reserve resources.
+
 ## Top-Level Commands
 
 | Command | Arguments | Defaults | Meaning |
 | --- | --- | --- | --- |
 | `terrariumctl install` | optional flags, see below | interactive mode | Installs or bootstraps Terrarium on the current host, including preflight verification for external OIDC and S3 when enabled. |
-| `terrariumctl status` | none | n/a | Shows Terrarium service status, management endpoints, IDP mode, admin group, and the oauth2-proxy state. |
+| `trm plan` | operation and optional `--json` | read only | Reviews a proposed change. |
+| `trm doctor` | optional `--json` | local checks | Checks services, storage, TLS, configuration and backup coverage. Exit 2 indicates a failed or unknown check. |
+| `trm inspect` | name and optional `--json` | local member | Reports workload limits, usage, routes and recovery coverage. |
+| `terrariumctl status` | optional `--json` | n/a | Shows Terrarium service status, management endpoints, IDP mode, admin group, and the oauth2-proxy state. |
 | `terrariumctl launch` | required: image and instance name; optional provisioning flags | normal LXD launch with optional generated cloud-init | Launches an LXD container, optionally applying resource limits, generated Ansible/Docker Compose provisioning, and a Terrarium `user.proxy` label. |
 | `terrariumctl image create` | required: instance and image alias; optional: `--snapshot`, `--live`, `--reuse` | creates a temporary snapshot and sanitized image | Publishes a reusable golden LXD image from a container or snapshot without carrying published-route proxy config into the image. |
 | `terrariumctl image launch` | required: image alias and new instance name; optional launch flags | same as `terrariumctl launch` | Launches a new container from a Terrarium golden image. |

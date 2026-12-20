@@ -10,7 +10,7 @@ import { lxcArgs, lxcCommand, parseInstance, vmCapability, type LxdRunner, type 
 import { ensureIngressInstance, ingressInstanceName, managedInstanceAddress } from "./lib/lxd-ingress";
 
 const PREFIX = "terrariumctl proxy sync";
-const DEFAULT_CONFIG_PATH = "/etc/terrarium/config.yaml";
+const DEFAULT_CONFIG_PATH = process.env.TERRARIUM_CONFIG_PATH ?? "/etc/terrarium/config.yaml";
 const STATIC_CONFIG_PATH = "/etc/traefik/traefik.yml";
 const DYNAMIC_CONFIG_PATH = "/etc/traefik/dynamic/terrarium-lxc.yml";
 const UFW_STATE_PATH = "/var/lib/terrarium/traefik-ufw-state.json";
@@ -1996,11 +1996,16 @@ export async function applyProxyPlan(
   writeJsonFile(paths.backends, plan.entries);
 }
 
-export async function proxySyncCmd(configPath = DEFAULT_CONFIG_PATH): Promise<void> {
+export async function readProxyPlan(config: Record<string, unknown>) {
+  const [instances, host] = await Promise.all([loadInstancesForProxySync(), vmCapability()]);
+  return planProxySync(instances, host, config, loadProxyBackendState(), loadUfwState(), runAllowFailure, loadRouteAuthPorts());
+}
+
+export async function proxySyncCmd(configPath = DEFAULT_CONFIG_PATH, approve?: (plan: ProxyPlan, config: Record<string, unknown>) => void): Promise<void> {
   await withProxySyncLock(async () => {
     const config = loadConfig(configPath, PREFIX);
-    const [instances, host] = await Promise.all([loadInstancesForProxySync(), vmCapability()]);
-    const plan = await planProxySync(instances, host, config, loadProxyBackendState(), loadUfwState(), runAllowFailure, loadRouteAuthPorts());
+    const plan = await readProxyPlan(config);
+    approve?.(plan, config);
     await applyProxyPlan(plan, config);
   });
 }

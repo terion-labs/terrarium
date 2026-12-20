@@ -1,4 +1,5 @@
 import { $ } from "bun";
+import { assertApproval, installPlanId } from "./lib/approval";
 import { confirm, input, password, select } from "@inquirer/prompts";
 import type { CAC } from "cac";
 import chalk from "chalk";
@@ -55,6 +56,7 @@ type InstallOptions = {
   ref: string;
   mode: InstallMode;
   assumeYes: boolean;
+  expectPlan?: string;
   joiner: boolean;
   publicIp: string;
   email: string;
@@ -1299,6 +1301,7 @@ async function installTerrarium(options: InstallOptions): Promise<void> {
 
   const request = storageRequest(options);
   const plan = await planStorage(request);
+  if (options.expectPlan !== undefined) assertApproval(options.expectPlan, installPlanId(plan, options.joiner));
   await confirmStorage(options, plan);
   const identity = await applyStorage(request, plan);
   options.storageSource = identity.partuuid ? identity.source : "";
@@ -1369,6 +1372,7 @@ export function registerInstallCommand(cli: CAC): void {
 
   cli
     .command("install", "Install Terrarium on the current host")
+    .option("--expect-plan <id>", "Require the reviewed install storage and member mode")
     .option("--joiner", "Prepare an empty cluster member without standalone services or an IdP")
     .option("--non-interactive", "Disable prompts and require full configuration through flags")
     .option("--yes", "Assume yes for confirmation prompts")
@@ -1422,6 +1426,7 @@ export function registerInstallCommand(cli: CAC): void {
       options.mode = Boolean(cliOptions.nonInteractive) ? "non-interactive" : "interactive";
       options.assumeYes = Boolean(cliOptions.yes);
       options.joiner = Boolean(cliOptions.joiner);
+      if (cliOptions.expectPlan !== undefined) options.expectPlan = readCliOption(cliOptions, "expectPlan");
       options.email = readCliOption(cliOptions, "email");
       options.acmeEmail = readCliOption(cliOptions, "acmeEmail", ["acme-email"]);
       options.domain = readCliOption(cliOptions, "domain");

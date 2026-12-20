@@ -1,3 +1,4 @@
+import { assertApproval, planId } from "../lib/approval";
 import { reportStagingSpace } from "../lib/backup-space";
 import { isolateDrillMetadata } from "../lib/drill";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -42,8 +43,9 @@ export async function resolveRestoreStorage(name: string, pool: string): Promise
   return matches[0]!;
 }
 
-export async function stageLocal(storage: InstanceStorage, at: string): Promise<RestoreSet> {
+export async function stageLocal(storage: InstanceStorage, at: string, review?: { id: string; uuid?: string }): Promise<RestoreSet> {
   const snapshots = await completeSnapshot(storage, at);
+  if (review) assertApproval(review.id, planId("point", [review.uuid, snapshots]));
   if (!snapshots.length) throw new Error(`No complete local snapshot set matches ${at || "the requested instance"}`);
   await reportStagingSpace(storage.root,storage.components);
   const stagingRoot = `${storage.root}/terrarium-restore-${randomUUID()}`;
@@ -196,19 +198,21 @@ async function executeRestore(source:string, target:string, storage:InstanceStor
   });
 }
 
-export async function restoreLocalSet(instance:string, at:string, newName:string, pool:string) {
+export async function restoreLocalSet(instance:string, at:string, newName:string, pool:string, recoveryId?: string) {
   await withBackupLock(async () => {
     const storage = await resolveRestoreStorage(instance,pool);
     const existing = newName ? undefined : await readInstance(instance);
-    await executeRestore(instance,newName || instance,storage,existing,()=>stageLocal(storage,at));
+    await executeRestore(instance,newName || instance,storage,existing,()=>stageLocal(storage,at,
+      recoveryId ? { id: recoveryId, uuid: existing?.config["volatile.uuid"] } : undefined));
   });
 }
 
-export async function restoreS3Set(config:Record<string,unknown>, instance:string, at:string, newName:string, pool:string, legacy=false) {
+export async function restoreS3Set(config:Record<string,unknown>, instance:string, at:string, newName:string, pool:string, legacy=false, recoveryId?:string) {
   await withBackupLock(async () => {
     const existing = newName ? undefined : await readInstance(instance);
     if (existing && !existing.config["volatile.uuid"]) throw new Error("Restore target has no instance UUID");
     const chain = legacy ? [] : await selectS3Chain(config,instance,at,existing?.config["volatile.uuid"]);
+    if (recoveryId) assertApproval(recoveryId, planId("point", [existing?.config["volatile.uuid"], chain]));
     const selected = chain.at(-1);
     const restorePool = existing ? rootPool(existing) : pool;
     const root = await physicalZfsRoot(restorePool);

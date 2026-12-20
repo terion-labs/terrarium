@@ -73,6 +73,7 @@ export async function backupActionCmd(
   action: string,
   options: {
     source?: string;
+    recoveryId?: string;
     instance?: string;
     at?: string;
     asNew?: string;
@@ -97,7 +98,7 @@ export async function backupActionCmd(
   const pool = configString(config, "terrarium_lxd_pool_name", "terrarium");
   if (action === "snapshot") return snapshotGuest(instance, pool, options.before, options.after);
   if (action === "verify") return verifyRecovery(instance, config, options);
-  if (source === "local") return restoreLocalSet(instance, at, asNew, pool);
-  if (source === "s3" || source === "s3-legacy") return restoreS3Set(config, instance, at, asNew, pool, source === "s3-legacy");
+  if (source === "local") return restoreLocalSet(instance, at, asNew, pool, options.recoveryId);
+  if (source === "s3" || source === "s3-legacy") return restoreS3Set(config, instance, at, asNew, pool, source === "s3-legacy", options.recoveryId);
   throw new Error(`unsupported restore source: ${source}`);
 }

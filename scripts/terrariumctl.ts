@@ -43,6 +43,8 @@ import { imageCreateCmd, imageDeleteCmd, imageLaunchCmd, imageListCmd } from "./
 import { idpBackupCmd, idpLogsCmd, idpRestoreCmd, idpStatusCmd } from "./ctl/idp";
 import { launchCmd, launchOptionsFromCli } from "./ctl/launch";
 import { diagnosticsCmd } from "./ctl/health";
+import { approvedPlan, proxyReview, renderPlan, reviewPlan } from "./ctl/plan";
+import { assertApproval } from "./lib/approval";
 import { previewCmd } from "./ctl/preview";
 import { expireWorkloads, renewWorkload, forkWorkload } from "./ctl/workload";
 import { statusCmd } from "./ctl/status";
@@ -80,6 +82,30 @@ cli.version(TERRARIUM_VERSION);
 
 registerInstallCommand(cli);
 
+cli.command("plan <operation>", "Review install, join, update, reconfigure, proxy or restore without applying changes")
+  .option("--json", "Print the versioned plan and approval ID")
+  .option("--storage-mode <mode>", "Install using file, disk or partition")
+  .option("--storage-source <source>", "Install device or auto")
+  .option("--storage-size <size>", "New partition or file size")
+  .option("--joiner", "Prepare an empty member on install")
+  .option("--token <token>", "Cluster join token")
+  .option("--wireguard <bundle>", "Cluster join bundle")
+  .option("--storage-pool <pool>", "Local storage pool for cluster join")
+  .option("--address <ip>", "Address for cluster join")
+  .option("--peer-cidr <cidr>", "Cluster peer addresses")
+  .option("--skip-export", "Skip config export after a join")
+  .option("--ref <version>", "Exact release version for an update")
+  .option("--skip-reconfigure", "Skip reconciliation after update or join")
+  .option("--skip-hardening", "Skip SSH and host hardening during reconfigure")
+  .option("--source <source>", "Restore from local or s3")
+  .option("--instance <name>", "Guest to recover")
+  .option("--as-new <name>", "Recover to a new guest")
+  .option("--at <point>", "Exact recovery point or timestamp")
+  .action(async (operation, options) => {
+    const plan = await reviewPlan(operation, options);
+    console.log(options.json ? JSON.stringify(plan) : renderPlan(plan));
+  });
+
 cli.command("status", "Show Terrarium service and endpoint status")
   .option("--json", "Print versioned JSON")
   .action(async options => statusCmd({ json: options.json }));
@@ -96,6 +122,7 @@ cli
   .option("--instance <name>", "Instance name")
   .option("--at <snapshotOrTimestamp>", "Snapshot name fragment or timestamp")
   .option("--as-new <name>", "Restore as a new instance")
+  .option("--expect-plan <id>", "Require the reviewed restore point and target")
   .option("--level <level>", "Verification level: catalog, stream, boot, application")
   .option("--check <path>", "Executable inside an isolated application drill guest")
   .option("--max-age <hours>", "Reject verification points older than this many hours")
@@ -103,6 +130,8 @@ cli
   .option("--after <path>", "Guest cleanup executable paired with --before")
   .usage("backup list | backup snapshot --instance NAME [--before PATH --after PATH] | backup verify --instance NAME [--source local|s3] [--level LEVEL] | backup export | backup replicate | backup retained | backup retire --instance NAME --at DATASET | backup restore [--source local|s3|s3-legacy] --instance NAME [--at SNAPSHOT|TIMESTAMP] [--as-new NEWNAME]")
   .action(async (action, options) => {
+    if (options.expectPlan !== undefined && action !== "restore") throw new Error("--expect-plan requires backup restore");
+    const plan = await approvedPlan("restore", options);
     await backupActionCmd(action, {
       source: cliOption(options, "source"),
       before: cliOption(options,"before"),
@@ -111,25 +140,31 @@ cli
       check: cliOption(options,"check"),
       maxAge: cliOption(options,"maxAge",["max-age"]),
       instance: cliOption(options, "instance"),
-      at: cliOption(options, "at"),
+      recoveryId: plan?.recoveryId,
+      at: plan?.point ?? cliOption(options, "at"),
       asNew: cliOption(options, "asNew", ["as-new"])
     });
   });
 
 cli.command("reconfigure", "Re-run the Ansible reconciliation with the installed binary")
+  .option("--expect-plan <id>", "Require the reviewed configuration and storage identity")
   .option("--skip-hardening", "Keep the current SSH and host hardening settings")
   .action(async (options) => {
-  await reconfigureCmd({ applyHardening: !options.skipHardening });
-});
+    const plan = await approvedPlan("reconfigure", options);
+    await reconfigureCmd({ applyHardening: !options.skipHardening, expectedRevision: plan?.revision });
+  });
 
 cli
   .command("update", "Update installed Terrarium code/assets and re-run reconciliation")
+  .option("--expect-plan <id>", "Require the reviewed release and configuration")
   .option("--ref <ref>", "Release tag or source branch to update to", STRING_OPTION)
   .option("--skip-reconfigure", "Update code/assets without running Ansible reconciliation")
   .option("--non-interactive", "Accepted for install.sh --update compatibility")
   .action(async (options) => {
     const rawOptions = options as Record<string, unknown>;
+    const plan = await approvedPlan("update", rawOptions);
     await updateCmd({
+      expectedRevision: plan?.revision,
       ref: cliOption(rawOptions, "ref"),
       reconfigure: !Boolean(rawOptions.skipReconfigure)
     });
@@ -235,6 +270,7 @@ withLaunchOptions(cli.command("image <action> [...args]", "Golden image operatio
     const commandArgs = (args as string[]) ?? [];
     const rawOptions = options as Record<string, unknown>;
     const normalizedAction = action.trim().toLowerCase();
+    if (options.expectPlan !== undefined && normalizedAction !== "join") throw new Error("--expect-plan requires cluster join");
 
     if (normalizedAction === "create") {
       const [instance, alias] = commandArgs;
@@ -307,6 +343,7 @@ cli
 
 cli
   .command("cluster <action> [...args]", "Cluster operations")
+  .option("--expect-plan <id>", "Require the reviewed cluster join and storage identity")
   .option("--member <name>", "Local cluster member name for cluster init; defaults to hostname", STRING_OPTION)
   .option("--address <ipOrHostPort>", "Reachable LXD cluster address for this node; auto-discovered when omitted", STRING_OPTION)
   .option("--token <token>", "Single-use LXD cluster join token", STRING_OPTION)
@@ -333,6 +370,7 @@ cli
     const commandArgs = (args as string[]) ?? [];
     const rawOptions = options as Record<string, unknown>;
     const normalizedAction = action.trim().toLowerCase();
+    if (options.expectPlan !== undefined && normalizedAction !== "join") throw new Error("--expect-plan requires cluster join");
 
     if (normalizedAction === "status") {
       await clusterStatusCmd();
@@ -374,6 +412,7 @@ cli
       return;
     }
     if (normalizedAction === "join") {
+      await approvedPlan("join", rawOptions);
       await clusterJoinCmd({
         token: rawOptions.token as string | undefined,
         wireguard: rawOptions.wireguard as string | undefined,
@@ -424,12 +463,15 @@ cli
 
 cli
   .command("proxy <action>", "Proxy operations")
+  .option("--expect-plan <id>", "Require the reviewed routes and listeners")
   .usage("proxy sync")
-  .action(async (action) => {
+  .action(async (action, options) => {
     if (action !== "sync") {
       throw new Error(`unsupported proxy action: ${action}`);
     }
-    await syncProxyConfig();
+    await syncProxyConfig(undefined, options.expectPlan === undefined ? undefined : (plan, config) => {
+      assertApproval(options.expectPlan, proxyReview(plan, config).id);
+    });
   });
 
 function mountAlias(options: Record<string, unknown>, current: string, legacy: string, currentFlag = current, legacyFlag = legacy): string | undefined {
@@ -458,6 +500,7 @@ cli
   )
   .action(async (action, args, options) => {
     const normalizedAction = action.trim().toLowerCase();
+    if (options.expectPlan !== undefined && normalizedAction !== "join") throw new Error("--expect-plan requires cluster join");
     const commandArgs = (args as string[]) ?? [];
     const rawOptions = options as Record<string, unknown>;
 
