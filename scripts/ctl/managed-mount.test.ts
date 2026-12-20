@@ -85,9 +85,10 @@ test("same share with formerly colliding paths gets independent markers, private
   const { table, read, fstab, mounted } = fixture();
   const before = statSync(fstab);
   const left = await table().change(first, change);
+  // The filesystem can reuse the original inode after another replacement.
+  expect(statSync(fstab).ino).not.toBe(before.ino);
   const right = await table().change(second, { ...change, credentials: "other" });
   expect(left.marker).not.toBe(right.marker);
-  expect(statSync(fstab).ino).not.toBe(before.ino);
   expect(statSync(fstab).mode & 0o777).toBe(before.mode & 0o777);
   expect(statSync(left.credentialsPath).mode & 0o777).toBe(0o600);
   expect(readFileSync(left.credentialsPath, "utf8")).toBe(change.credentials);
