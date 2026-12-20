@@ -49,8 +49,10 @@ export function readBackupCoverage(
       try {
         const row = readJsonFile<BackupCoverage>(coveragePath(config, instance, destination, root), missing);
         // Re-checking the same snapshot hourly must not make an old point look fresh.
-        const age = now - Date.parse(row.pointCreated ?? row.lastAttempt ?? "");
-        if ((row.status === "pending" || row.status === "ok") && (!Number.isFinite(age) || age > staleMs)) row.status = "stale";
+        const timestamp = row.status === "pending" ? (row.pointCreated ?? row.lastAttempt) : row.pointCreated;
+        const age = now - Date.parse(timestamp ?? "");
+        if ((row.status === "pending" || row.status === "ok") && (!Number.isFinite(age) || age < -300_000 || age > staleMs))
+          row.status = "stale";
         rows.push(row);
       } catch {
         rows.push({ ...missing, status: "failed" });

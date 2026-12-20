@@ -9,6 +9,7 @@ export type SnapshotComponent = StorageComponent & { snapshot: string; guid: str
 
 export async function checkedCommand(args: string[], options: CommandOptions = {}): Promise<string> {
   const result = await runAllowFailure(args, options);
+  if (result.exitCode && args[0] === "aws") throw new Error(`S3 command failed (AWS CLI exit ${result.exitCode})`);
   if (result.exitCode !== 0) throw new Error(`${args[0]} failed (${result.exitCode}): ${result.stderr.trim() || result.stdout.trim()}`);
   return result.stdout;
 }
