@@ -244,7 +244,11 @@ export function mountConsumers(instances: LxdInstance[], hostPath: string, excep
 
 async function assertMountUnused(hostPath: string, except?: string): Promise<void> {
   const host = await vmCapability();
-  const instances = (await listInstances()).filter((instance) => !host.clustered || instance.location === host.member);
+  const guests = await listInstances();
+  if (host.clustered && (!host.member || guests.some((instance) => !instance.location))) {
+    throw new Error("Cannot determine local mount consumers. Check LXD cluster membership.");
+  }
+  const instances = guests.filter((instance) => !host.clustered || instance.location === host.member);
   const consumers = mountConsumers(instances, hostPath, except);
   if (consumers.length)
     throw new Error(
@@ -276,15 +280,19 @@ async function attachWithRemap(hostPath: string, instance: string, attach: () =>
   if (!mount) return attach();
   if (!(await table.mounted(mount.hostPath)))
     throw new Error(mount.hostPath + " is configured but not mounted. Mount the share before attaching it");
+  const attachShare = async () => {
+    await table.assertShare(mount, hostPath);
+    await attach();
+  };
   const idmap = await lookupInstanceRootIdmap(instance);
   const options = upsertMountOption(
     upsertMountOption(ensureFlagOption(ensureFlagOption(mount.options, "forceuid"), "forcegid"), "uid", idmap.uid),
     "gid",
     idmap.gid
   );
-  if (options.join(",") === mount.options.join(",")) return attach();
+  if (options.join(",") === mount.options.join(",")) return attachShare();
   await assertMountUnused(mount.hostPath, instance);
-  await table.change(mount.hostPath, { address: mount.address, options, attach });
+  await table.change(mount.hostPath, { address: mount.address, options, attach: attachShare });
 }
 
 export function cifsOptions(options: MountAddOptions, instanceRoot?: InstanceRootIdmap) {
