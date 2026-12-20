@@ -14,12 +14,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { runText, runInteractive } from "../lib/common";
+import { runText, runInteractive, runAllowFailure } from "../lib/common";
 import { TERRARIUM_ANSIBLE_PIP_PACKAGES } from "./ansible-runtime";
 import { activateRelease } from "./activation";
-import { readConfigDocument } from "../lib/config-store";
+import { decodeConfig, readConfigDocument } from "../lib/config-store";
 import { CONFIG_PATH } from "./context";
-import { parse } from "yaml";
 
 const PREFIX = "terrariumctl update";
 const REPO_DIR = process.env.TERRARIUM_REPO_DIR ?? "/opt/terrarium";
@@ -83,7 +82,7 @@ function syncTree(sourceDir: string, targetDir: string): void {
 
   if (existsSync(targetDir)) throw new Error("Candidate path already exists");
   mkdirSync(targetDir, { recursive: true });
-  for (const item of ["ansible", "dist", "ansible-wheelhouse", "runtime.json"]) {
+  for (const item of ["ansible", "dist", "ansible-wheelhouse", "runtime.json", "release.json"]) {
     if (!existsSync(join(sourceDir, item))) continue;
     cpSync(join(sourceDir, item), join(targetDir, item), {
       recursive: true,
@@ -156,6 +155,14 @@ async function verifyReleaseAttestation(workDir: string, bundleName: string): Pr
   );
 }
 
+export function validateReleaseIdentity(source:string, ref:string) {
+  const path=join(source,"release.json");
+  // Pre-metadata releases remain valid after checksum and attestation verification.
+  if (!existsSync(path)) return;
+  const release = JSON.parse(readFileSync(path,"utf8"));
+  if (release.tag!==ref || !/^[a-f0-9]{40}$/.test(release.revision)) throw new Error("Release metadata does not match the requested version");
+}
+
 async function downloadReleaseBundle(ref: string): Promise<string> {
   const arch = releaseArch();
   const resolvedRef = ref ? ref : await resolveLatestReleaseRef(arch);
@@ -172,6 +179,7 @@ async function downloadReleaseBundle(ref: string): Promise<string> {
     verifyReleaseChecksum(workDir, bundleName);
     await verifyReleaseAttestation(workDir, bundleName);
     await runText(["unzip", "-q", join(workDir, bundleName), "-d", workDir], PREFIX);
+    validateReleaseIdentity(workDir,resolvedRef);
     return workDir;
   } catch (error) {
     rmSync(workDir, { recursive: true, force: true });
@@ -189,31 +197,20 @@ async function buildSourceCheckout(ref: string, target: string) {
 }
 
 async function installAnsibleCollections(root: string): Promise<void> {
-  let lastOutput = "";
   for (let attempt = 1; attempt <= ANSIBLE_GALAXY_ATTEMPTS; attempt += 1) {
-    const result = Bun.spawn({
-      cmd: [join(root, "ansible-venv/bin/ansible-galaxy"), "collection", "install", "-p", ".ansible/collections", "-r", "requirements.yml"],
-      cwd: join(root, "ansible"),
-      stdout: "pipe",
-      stderr: "pipe"
-    });
-    const [exitCode, stdout, stderr] = await Promise.all([
-      result.exited,
-      result.stdout ? new Response(result.stdout).text() : Promise.resolve(""),
-      result.stderr ? new Response(result.stderr).text() : Promise.resolve("")
-    ]);
-    if (exitCode === 0) {
-      return;
-    }
-
-    lastOutput = `${stdout}\n${stderr}`.trim();
+    const result = await runAllowFailure(
+      [join(root, "ansible-venv/bin/ansible-galaxy"), "collection", "install", "-p", ".ansible/collections", "-r", "requirements.yml"],
+      { cwd: join(root, "ansible"), timeoutMs: 300_000 }
+    );
+    if (!result.exitCode) return;
+    if (result.exitCode === 130 || result.exitCode === 143) throw new Error("Ansible collection installation interrupted");
     if (attempt < ANSIBLE_GALAXY_ATTEMPTS) {
       console.warn(`${PREFIX}: ansible-galaxy collection install failed on attempt ${attempt}/${ANSIBLE_GALAXY_ATTEMPTS}; retrying`);
       await Bun.sleep(attempt * 5000);
     }
   }
 
-  throw new Error(`ansible-galaxy collection install failed after ${ANSIBLE_GALAXY_ATTEMPTS} attempts${lastOutput ? `\n${lastOutput}` : ""}`);
+  throw new Error(`ansible-galaxy collection install failed after ${ANSIBLE_GALAXY_ATTEMPTS} attempts`);
 }
 
 async function ensureUpdateDependencies(): Promise<void> {
@@ -241,8 +238,7 @@ export async function prepareCandidate(source: string, target: string, config: s
   if (!existsSync(wheels) || !readdirSync(wheels).some(name => name.endsWith(".whl"))) {
     throw new Error("Missing vendored Ansible wheelhouse. Rebuild the bundle before updating.");
   }
-  const parsed = parse(config);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid saved configuration");
+  decodeConfig(config);
   const manifest = join(target, "runtime.json");
   let packages = TERRARIUM_ANSIBLE_PIP_PACKAGES;
   if (existsSync(manifest)) {
@@ -270,6 +266,7 @@ export async function prepareCandidate(source: string, target: string, config: s
 export async function updateCmd(options: UpdateOptions = {}): Promise<void> {
   requireRoot();
   const config = readConfigDocument(CONFIG_PATH, PREFIX);
+  decodeConfig(config);
   const requestedRef = options.ref ?? "";
   let temporary = "";
   try {
@@ -282,6 +279,7 @@ export async function updateCmd(options: UpdateOptions = {}): Promise<void> {
     } else if (!source) {
       source = temporary = await downloadReleaseBundle(requestedRef);
     }
+    if (BUNDLE_DIR && requestedRef && isReleaseRef(requestedRef)) validateReleaseIdentity(source,requestedRef);
     const previous = await activateRelease({
       root: REPO_DIR, cli: INSTALLED_CLI,
       prepare: async (candidate) => {
