@@ -88,9 +88,9 @@ If one node goes down, some clients might experience a brief connection issue un
 
 ## OVN Networking (Advanced)
 
-Terrarium creates a virtual workload network called `terrarium-ovn`. Your containers attach to this network, allowing them to talk to each other across different physical servers. 
+Terrarium connects containers across physical servers through the `terrarium-ovn` network. When a member joins over WireGuard, Terrarium reduces the shared bridge MTU if needed to leave room for Geneve encapsulation. It preserves smaller values. If an existing guest can send small packets but stalls on larger transfers, check its interface MTU against `lxc network get terrarium-ovn bridge.mtu`. Renew its DHCP lease or restart it during a maintenance window if the guest still uses the old value.
 
-If you ever add or remove servers and need to manually refresh the internal network configuration, run:
+After adding or removing servers, use this command to refresh the internal network configuration manually.
 
 ```bash
 terrariumctl cluster ovn configure
