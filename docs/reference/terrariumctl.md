@@ -277,7 +277,7 @@ https://<public-host>[:container-port][/path][@auth[:group[,group...]][~callback
 http://<public-host>[:container-port][/path][@auth[:group[,group...]][~callback-host]]
 ```
 
-Use `https://` for normal public routes. It creates a HTTPS router with Let's Encrypt and redirects plain HTTP to HTTPS. Use `http://` only when you intentionally want a plain HTTP public route. The port is the port inside the container; the public listener is still 80/443. If the port is omitted, Terrarium targets container port `80`. A path, when present, is matched as a prefix. Query strings and fragments are not supported.
+Use `https://` for normal public routes. It creates a HTTPS router with Let's Encrypt and redirects plain HTTP to HTTPS. Use `http://` only when you intentionally want a plain HTTP public route. The port is the port inside the container; the public listener is still 80/443. If the port is omitted, Terrarium targets container port `80`. An explicit `https://app.example.com:443` forwards HTTP to guest port `443`. The scheme controls public TLS termination. A path, when present, is matched as a prefix. Query strings and fragments are not supported.
 
 Wildcard HTTPS hosts such as `https://*.example.com:8080` require DNS-01 ACME. Configure the single Traefik DNS provider with lego environment variable names:
 
@@ -322,7 +322,12 @@ Operational rules:
 - The container must have an IPv4 address on the Terrarium network, or a managed host-loopback proxy backend.
 - The service inside the container must listen on `0.0.0.0`, not only `127.0.0.1`.
 - Run `terrariumctl proxy sync` after changing labels, or wait for the automatic sync timer.
-- Duplicate HTTP host/path claims and duplicate TCP/UDP public ports are rejected during sync.
+- Ports must be between 1 and 65535. TCP ports 80, 443, 4180, 18080 and active route-auth listeners are reserved.
+- A public HTTPS route also claims its HTTP redirect. A second HTTP route with the same host and path conflicts. Duplicate callback paths and duplicate public ports for the same transport are also rejected.
+
+Sync validates the inventory and routes before changing devices. A missing guest address withdraws its routes until the guest gets an address. A failed inventory query leaves the previous configuration in place. The sync waits for protected-route listeners, publishes the files, then checks a generation-specific [Traefik ping route](https://doc.traefik.io/traefik/v3.4/operations/ping/) on loopback before retiring old devices. A failed restart or readiness check restores the previous files and schedules another restart on the next sync. Failed firewall deletions stay recorded for retry.
+
+After a failure, inspect `journalctl -u terrarium-traefik-sync.service`, correct the cause, and rerun `terrariumctl proxy sync`. Prepared devices or authentication services may remain until the next successful sync.
 
 ## exec
 

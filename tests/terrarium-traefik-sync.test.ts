@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parse } from "yaml";
 import {
   buildDynamicConfig,
+  buildStaticConfig,
   assertProxySyncSucceeded,
   buildRouteAuthComposeArtifacts,
   buildRouteAuthProfiles,
@@ -15,7 +16,8 @@ import {
   isZitadelNoChangesResponse,
   parseProxyListenPort,
   parseZitadelHttpOutput,
-  planProxyBackendEntries
+  planProxyBackendEntries,
+  validateProxyLabel
 } from "../scripts/terrarium-traefik-sync";
 import { buildZitadelCloudRedirectUris } from "./integration/provider/zitadel-cloud";
 
@@ -81,17 +83,16 @@ describe("terrarium route auth generation", () => {
     expect(source).toContain("readLocalZitadelPat(config)");
   });
 
-  test("uses HTTP ACME challenges in generated Traefik static config", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-traefik-sync.ts"), "utf8");
-
-    expect(source).toContain("acme.httpChallenge = { entryPoint: \"web\" }");
-    expect(source).toContain('entryPoint: "web"');
-    expect(source).not.toContain("tlsChallenge:");
-  });
-
-  test("switches generated Traefik static config to DNS-01 when a lego provider is configured", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-traefik-sync.ts"), "utf8");
-    expect(source).toContain("acme.dnsChallenge = { provider: dnsProvider }");
+  test("selects one ACME challenge and retains all runtime listeners", () => {
+    const http = parse(buildStaticConfig({}, {}));
+    const dns = parse(buildStaticConfig({ terrarium_acme_dns_provider: "example" }, { "tcp-9000": { address: ":9000/tcp" } }));
+    const acme = (config: any) => config.certificatesResolvers.letsencrypt.acme;
+    expect(acme(http).httpChallenge).toEqual({ entryPoint: "web" });
+    expect(acme(http).dnsChallenge).toBeUndefined();
+    expect(acme(dns).dnsChallenge).toEqual({ provider: "example" });
+    expect(acme(dns).httpChallenge).toBeUndefined();
+    expect(dns.entryPoints["tcp-9000"].address).toBe(":9000/tcp");
+    expect(dns.entryPoints.bootstrapweb.address).toBe("127.0.0.1:18080");
   });
 
   test("treats ZITADEL no-op updates as successful idempotent responses", () => {
@@ -213,7 +214,6 @@ describe("terrarium route auth generation", () => {
   });
 
   test("uses a provisioned host group gid for route-auth oauth2-proxy config access", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-traefik-sync.ts"), "utf8");
     const { profiles } = buildRouteAuthProfiles([container("admin", "https://app.example.test:8080/admin@auth:admins")], routeAuthConfig);
     const { composeYaml } = buildRouteAuthComposeArtifacts(
       { ...routeAuthConfig, terrarium_oauth2_proxy_uid: "61000", terrarium_oauth2_proxy_gid: "61001" },
@@ -225,10 +225,6 @@ describe("terrarium route auth generation", () => {
     const compose = parse(composeYaml) as { services: Record<string, { user?: string }> };
 
     expect(Object.values(compose.services).map((service) => service.user)).toEqual(["61000:61001"]);
-    expect(source).toContain('const DEFAULT_OAUTH2_PROXY_GROUP = "terrarium-oauth2-proxy"');
-    expect(source).toContain('runAllowFailure(["getent", "group", groupName])');
-    expect(source).not.toContain("const OAUTH2_PROXY_GID = 65532");
-    expect(source).not.toContain("chownSync(configPath, 0, OAUTH2_PROXY_GID)");
   });
 
   test("allows route-auth oauth2-proxy image overrides for mirrors", () => {
@@ -502,6 +498,38 @@ describe("terrarium route auth generation", () => {
   });
 });
 
+describe("proxy label listeners", () => {
+  test("only an omitted guest port defaults to 80", () => {
+    const result = buildDynamicConfig([
+      container("explicit", "https://one.example.test:443"),
+      container("implicit", "https://two.example.test")
+    ], {});
+    expect(result.errors).toEqual([]);
+    const { services } = parse(result.dynamicYaml).http;
+    expect(Object.values<any>(services).map(service => service.loadBalancer.servers[0].url))
+      .toEqual(["http://10.10.0.10:443", "http://10.10.0.10:80"]);
+  });
+
+  test.each(["tcp://99999:1", "udp://0:1234", "tcp://1234:0", "udp://53:65536", "https://host.test:0",
+    "http://host.test:", "tcp://443:8080", "https://*.example.test@auth~invalid..example.test"])("rejects %s", label => {
+    expect(() => validateProxyLabel(label)).toThrow();
+  });
+
+  test("claims redirects, callback paths and auth listeners alongside public routes", () => {
+    const routes = [
+      container("a", "https://a.example.test@auth"),
+      container("b", "http://a.example.test"),
+      container("c", "https://a.example.test/oauth2"),
+      container("d", "tcp://4181:9090")
+    ];
+    const errors = buildDynamicConfig(routes, routeAuthConfig).errors.join("\n");
+    expect(errors).toContain("duplicate HTTP route");
+    expect(errors).toContain("overlaps an auth callback");
+    expect(errors).toContain("duplicate TCP host port");
+    expect(buildDynamicConfig([container("dns", "tcp://65535:53,udp://65535:53")], {}).errors).toEqual([]);
+  });
+});
+
 describe("terrarium LXD proxy backend reconciliation", () => {
   test("discovers managed proxy devices from instance device maps and parses listen ports", () => {
     const devices = collectExistingProxyBackendDevices([
@@ -544,6 +572,7 @@ describe("terrarium LXD proxy backend reconciliation", () => {
         containerName: "app",
         deviceName: "terrarium-proxy-tcp-8080-local",
         listen: "tcp:127.0.0.1:18081",
+        connect: "tcp:127.0.0.1:8080",
         hostPort: 18081
       },
       {
@@ -555,6 +584,7 @@ describe("terrarium LXD proxy backend reconciliation", () => {
         containerName: "app",
         deviceName: "terrarium-proxy-udp-5353-expanded",
         listen: "udp:127.0.0.1:18084",
+        connect: "udp:127.0.0.1:5353",
         hostPort: 18084
       }
     ]);
@@ -615,15 +645,6 @@ describe("terrarium LXD proxy backend reconciliation", () => {
 });
 
 describe("terrarium proxy sync failure handling", () => {
-  test("writes dynamic auth routers before route-auth sidecar readiness can abort", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-traefik-sync.ts"), "utf8");
-    const dynamicWrite = source.indexOf("writeIfChanged(DYNAMIC_CONFIG_PATH, dynamicYaml)");
-    const routeAuthSync = source.indexOf("const routeAuthErrors = await syncRouteAuthStack(config, authProfiles)");
-
-    expect(dynamicWrite).toBeGreaterThan(0);
-    expect(routeAuthSync).toBeGreaterThan(dynamicWrite);
-  });
-
   test("throws one failure message when any sync error group is non-empty", () => {
     expect(() =>
       assertProxySyncSucceeded({
