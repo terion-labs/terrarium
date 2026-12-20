@@ -1755,7 +1755,7 @@ export async function clusterRemoveCmd(member: string, options: ClusterRemoveOpt
         throw new Error("operation cancelled");
       }
     }
-    await runText([LXC, "cluster", "remove", normalized, "--force"], PREFIX);
+    await runText([LXC, "cluster", "remove", normalized, "--force", "--yes"], PREFIX);
     await reconcileAfterMemberRemove(removedAddress, survivors, options.skipReconfigure);
     console.log(success(`Force-removed LXD cluster member ${normalized}`));
     return;
