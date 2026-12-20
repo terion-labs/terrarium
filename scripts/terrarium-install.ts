@@ -617,7 +617,7 @@ export function externalOidcSetupInstructions(options: {
   oidcScopes?: string;
   proxyDomain: string;
 }): string {
-  const effectiveProvider = resolveEffectiveIdpProvider("oidc", options.idpProvider);
+  const effectiveProvider = resolveEffectiveIdpProvider("oidc", options.idpProvider ? validatePublicIdpProvider(options.idpProvider) : "");
   const providerConfig = {
     terrarium_oidc_groups_claim: options.oidcGroupsClaim,
     terrarium_oidc_scopes: options.oidcScopes,
@@ -1337,6 +1337,13 @@ export function buildConfig(options: InstallOptions): string {
     terrarium_s3_prefix: options.s3Prefix,
     terrarium_s3_access_key: options.s3AccessKey,
     terrarium_s3_secret_key: options.s3SecretKey,
+    terrarium_idp_overrides: {
+      oidcGroupsClaim: options.oidcGroupsClaim,
+      oidcScopes: options.oidcScopes,
+      lxdOidcGroupsClaim: options.lxdOidcGroupsClaim,
+      lxdOidcScopes: options.lxdOidcScopes,
+      localIdpOutputsPath: options.localIdpOutputsPath
+    },
     terrarium_enable_syncoid: options.enableSyncoid,
     terrarium_syncoid_target: options.syncoidTarget,
     terrarium_syncoid_target_dataset: options.syncoidTargetDataset,

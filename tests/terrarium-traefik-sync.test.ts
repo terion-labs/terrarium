@@ -349,15 +349,6 @@ describe("terrarium route auth generation", () => {
     expect(Object.values(profileConfigs)[0].split("\n")).not.toContain('oidc_issuer_url = "https://auth.example.test"');
   });
 
-  test("uses the shared local IDP outputs path helper for route auth local reads", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-traefik-sync.ts"), "utf8");
-
-    expect(source).toContain("function resolveLocalIdpOutputsPath");
-    expect(source).toContain('configString(config, "terrarium_local_idp_outputs_path")');
-    expect(source).toContain('configString(config, "terrarium_zitadel_outputs_path")');
-    expect(source).not.toContain('readJsonFile<Record<string, { value?: string }>>("/etc/terrarium/zitadel-apps.json", {})');
-  });
-
   test("generates policy-specific forwardAuth middleware and oauth callback routes without query policy", () => {
     const { dynamicYaml, authProfiles, errors } = buildDynamicConfig(
       [

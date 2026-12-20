@@ -107,6 +107,8 @@
     terrarium_syncoid_ssh_key: /root/.ssh/id_ed25519
     terrarium_apply_hardening: true
     terrarium_config_bundle:
+      terrarium_config_version: 1
+      terrarium_idp_overrides: "{{ terrarium_idp_overrides | default(none) }}"
       terrarium_repo_dir: "{{ terrarium_repo_dir }}"
       terrarium_config_path: "{{ terrarium_config_path }}"
       terrarium_state_dir: "{{ terrarium_state_dir }}"
@@ -414,6 +416,7 @@
     - role: traefik
     - role: lxd
     - role: idp_zitadel
+      when: terrarium_idp_mode == 'local' and terrarium_idp_provider_effective == 'zitadel'
     - role: idp_logto
       when:
         - terrarium_idp_mode == 'local'
@@ -583,3 +586,31 @@
         state: started
         enabled: true
         daemon_reload: true
+
+    # Leave the old runtime available for recovery if the replacement is not ready.
+    - name: Verify replacement identity discovery before retiring other providers
+      ansible.builtin.uri:
+        url: "{{ terrarium_oidc_issuer_effective | regex_replace('/+$', '') }}/.well-known/openid-configuration"
+        return_content: true
+        validate_certs: true
+        timeout: 10
+      register: terrarium_identity_ready
+      retries: 3
+      delay: 5
+      until: terrarium_identity_ready.status | default(0) == 200 and terrarium_identity_ready.json.issuer | default('') | regex_replace('/+$', '') == terrarium_oidc_issuer_effective | regex_replace('/+$', '')
+      when: terrarium_idp_mode in ['local', 'oidc']
+      no_log: true
+
+    - name: Retire inactive identity services after successful reconciliation
+      ansible.builtin.include_role:
+        name: "{{ inactive.role }}"
+        allow_duplicates: true
+      loop:
+        - {role: idp_logto, provider: logto}
+        - {role: idp_zitadel, provider: zitadel}
+      loop_control:
+        loop_var: inactive
+      when:
+        - terrarium_identity_ready is succeeded
+        - terrarium_identity_ready is not skipped
+        - terrarium_idp_mode != 'local' or terrarium_idp_provider_effective != inactive.provider

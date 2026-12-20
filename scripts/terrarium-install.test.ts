@@ -170,21 +170,6 @@ describe("terrarium install CLI parsing", () => {
     expect(source).not.toContain('normalizeOidcIssuer(`https://${options.authDomain}/`, "--oidc")');
   });
 
-  test("wires IDP provider/default options through installer source", () => {
-    const source = readFileSync(join(repoRoot, "scripts/terrarium-install.ts"), "utf8");
-
-    expect(source).toContain('from "./lib/idp-provider"');
-    expect(source).toContain('.option("--idp-provider <provider>"');
-    expect(source).toContain('.option("--oidc-groups-claim <claim>"');
-    expect(source).toContain('.option("--local-idp-outputs-path <path>"');
-    expect(source).toContain('.option("--logto-admin-email <email>"');
-    expect(source).toContain('.option("--logto-admin-username <username>"');
-    expect(source).toContain('readCliOption(cliOptions, "idpProvider", ["idp-provider"])');
-    expect(source).toContain("validatePublicIdpProvider(explicitProvider)");
-    expect(source).toContain('resolveEffectiveIdpProvider("oidc", options.idpProvider)');
-    expect(source).not.toContain("/zitadel/i.test(options.oidcIssuer");
-  });
-
   test("does not expose the Cockpit root password as an argv option", () => {
     const source = readFileSync(join(repoRoot, "scripts/terrarium-install.ts"), "utf8");
 

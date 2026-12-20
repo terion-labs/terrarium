@@ -19,7 +19,7 @@ import { configBoolean, configString, normalizeS3Endpoint } from "../lib/common"
 import { existsSync, readFileSync } from "node:fs";
 import { verifyOidcConfig, verifyS3Config, type OidcVerificationOptions } from "./verify";
 import { exportClusterStoreToConfigFile, importConfigFileToClusterStore, writePrivateConfig, readConfigDocument } from "../lib/config-store";
-import { resolveLocalOidcIssuer, validatePublicIdpProvider } from "../lib/idp-provider";
+import { resolveLocalOidcIssuer, setProviderOverrides, validatePublicIdpProvider } from "../lib/idp-provider";
 
 /** Callback bundle used after any saved config change that affects the running host. */
 export type ReconcileActions = {
@@ -327,13 +327,10 @@ export function applySetIdpConfig(config: MutableConfig, options: SetIdpOptions)
   }
   const explicitProvider = options.provider === undefined ? undefined : validatePublicIdpProvider(options.provider);
 
+  setProviderOverrides(config, options);
+  if (config.terrarium_idp_mode !== nextMode || config.terrarium_idp_provider === "generic") delete config.terrarium_idp_provider;
   setConfigValue(config, "terrarium_idp_mode", nextMode);
   if (explicitProvider !== undefined) setConfigValue(config, "terrarium_idp_provider", explicitProvider);
-  if (options.oidcGroupsClaim !== undefined) setConfigValue(config, "terrarium_oidc_groups_claim", options.oidcGroupsClaim);
-  if (options.oidcScopes !== undefined) setConfigValue(config, "terrarium_oidc_scopes", options.oidcScopes);
-  if (options.lxdOidcGroupsClaim !== undefined) setConfigValue(config, "terrarium_lxd_oidc_groups_claim", options.lxdOidcGroupsClaim);
-  if (options.lxdOidcScopes !== undefined) setConfigValue(config, "terrarium_lxd_oidc_scopes", options.lxdOidcScopes);
-  if (options.localIdpOutputsPath !== undefined) setConfigValue(config, "terrarium_local_idp_outputs_path", options.localIdpOutputsPath);
 
   if (nextMode === "local") {
     const nextAdminGroup = options.adminGroup || configString(config, "terrarium_admin_group") || "terrarium-admins";

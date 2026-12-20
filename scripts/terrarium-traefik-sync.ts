@@ -1,3 +1,4 @@
+import { resolveEffectiveIdpProvider, resolveOidcScopes, resolveOidcGroupsClaim, resolveLocalIdpOutputsPath } from "./lib/idp-provider";
 import { createHash } from "node:crypto";
 import { URL } from "node:url";
 import { dirname, join } from "node:path";
@@ -23,7 +24,6 @@ const DEFAULT_OAUTH2_PROXY_GROUP = "terrarium-oauth2-proxy";
 const ROUTE_AUTH_READY_ATTEMPTS = 12;
 const ROUTE_AUTH_READY_INTERVAL_MS = 1000;
 const DEFAULT_ZITADEL_INSTANCE_NAME = "terrarium-idp";
-const ZITADEL_OUTPUTS_PATH = "/etc/terrarium/zitadel-apps.json";
 const ZITADEL_BOOTSTRAP_DIR = "/var/lib/terrarium/zitadel/bootstrap";
 const SYSTEM_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt";
 const CONTAINER_CA_BUNDLE_PATH = "/etc/ssl/certs/terrarium-ca-certificates.crt";
@@ -170,30 +170,6 @@ type ProxySyncLockOwner = {
   acquiredAt?: number;
 };
 
-
-function resolveEffectiveIdpProvider(idpMode: string, provider: string): string {
-  const normalized = provider.trim().toLowerCase();
-  if (normalized) {
-    return normalized;
-  }
-  return idpMode === "local" ? "zitadel" : "generic";
-}
-
-function resolveLocalIdpOutputsPath(config: Record<string, unknown>): string {
-  return (
-    configString(config, "terrarium_local_idp_outputs_path") ||
-    configString(config, "terrarium_zitadel_outputs_path") ||
-    ZITADEL_OUTPUTS_PATH
-  );
-}
-
-function resolveOidcGroupsClaim(config: Record<string, unknown>, idpProvider: string): string {
-  return configString(config, "terrarium_oidc_groups_claim") || (idpProvider === "logto" ? "roles" : "groups");
-}
-
-function resolveOidcScopes(config: Record<string, unknown>, idpProvider: string): string {
-  return configString(config, "terrarium_oidc_scopes") || (idpProvider === "logto" ? "openid profile email roles" : "openid profile email");
-}
 
 function compactCommandOutput(value: string): string {
   const trimmed = value.trim();

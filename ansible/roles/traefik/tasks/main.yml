@@ -89,7 +89,6 @@
   loop:
     - "{{ terrarium_traefik_config_dir }}"
     - "{{ terrarium_traefik_config_dir }}/dynamic"
-    - "{{ terrarium_traefik_config_dir }}/bootstrap-certs"
     - /var/lib/traefik
 
 - name: Create Traefik secret directory
@@ -100,9 +99,35 @@
     group: root
     mode: "0700"
 
+- name: Check local trusted auth TLS before creating a temporary CA
+  ansible.builtin.command:
+    argv:
+      - curl
+      - --silent
+      - --noproxy
+      - "*"
+      - --max-time
+      - "5"
+      - --resolve
+      - "{{ terrarium_auth_domain }}:443:127.0.0.1"
+      - --output
+      - /dev/null
+      - "https://{{ terrarium_auth_domain }}/"
+  register: terrarium_existing_auth_tls
+  failed_when: false
+  changed_when: false
+  when: terrarium_idp_mode == 'local' and terrarium_auth_domain | default('') | length > 0
+
 - name: Determine whether bootstrap TLS is required
   ansible.builtin.set_fact:
-    terrarium_bootstrap_tls_enabled: "{{ terrarium_idp_mode == 'local' and (terrarium_auth_domain | default('') | length > 0) }}"
+    terrarium_bootstrap_tls_enabled: "{{ terrarium_idp_mode == 'local' and (terrarium_auth_domain | default('') | length > 0) and terrarium_existing_auth_tls.rc | default(1) != 0 }}"
+
+- name: Create temporary certificate directory only during bootstrap
+  ansible.builtin.file:
+    path: "{{ terrarium_traefik_config_dir }}/bootstrap-certs"
+    state: directory
+    mode: "0700"
+  when: terrarium_bootstrap_tls_enabled
 
 - name: Build bootstrap certificate SAN list
   ansible.builtin.set_fact:
@@ -213,6 +238,7 @@
   ansible.builtin.template:
     src: traefik.yml.j2
     dest: "{{ terrarium_traefik_config_dir }}/traefik.yml"
+    force: false
     mode: "0644"
   notify: restart traefik
 
