@@ -1,3 +1,4 @@
+import { isReleaseRef } from "./lib/release-ref";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -11,7 +12,7 @@ export const attestationFile = "terrarium-release-attestation.sigstore.json";
 export const bundleName = (arch: string) => `terrarium-linux-${arch}.zip`;
 
 export function releaseMetadata(tag: string, revision: string): Release {
-  if (!/^v?\d+(?:\.\d+)*(?:[.-][A-Za-z0-9]+)?$/.test(tag) || !/^[0-9a-f]{40}$/.test(revision)) {
+  if (!isReleaseRef(tag) || !/^[0-9a-f]{40}$/.test(revision)) {
     throw new Error("Expected a release tag and a full commit SHA");
   }
   return { tag, revision };

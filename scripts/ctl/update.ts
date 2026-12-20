@@ -1,3 +1,5 @@
+import { isReleaseRef } from "../lib/release-ref";
+import { assertPoolIdentity, verifyStorage, type PoolIdentity } from "../lib/local-pool";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -37,6 +39,7 @@ const GITHUB_CLI_APT_REPO = "https://cli.github.com/packages";
 export type UpdateOptions = {
   ref?: string;
   expectedRevision?: string;
+  expectedStorage?: PoolIdentity;
   reconfigure?: boolean;
 };
 
@@ -54,10 +57,6 @@ function releaseArch(): string {
     return "arm64";
   }
   throw new Error(`unsupported architecture: ${process.arch}`);
-}
-
-function isReleaseRef(ref: string): boolean {
-  return /^v?[0-9]+(\.[0-9]+)*([.-][A-Za-z0-9]+)?$/.test(ref);
 }
 
 function localSourcePath(repoUrl: string): string {
@@ -266,18 +265,25 @@ export async function updateCmd(options: UpdateOptions = {}): Promise<void> {
     } else if (!source) {
       source = temporary = await downloadReleaseBundle(requestedRef);
     }
-    if (BUNDLE_DIR && requestedRef && isReleaseRef(requestedRef)) validateReleaseIdentity(source,requestedRef);
+    if (options.expectedRevision || (BUNDLE_DIR && requestedRef && isReleaseRef(requestedRef))) {
+      validateReleaseIdentity(source, requestedRef);
+    }
     const previous = await activateRelease({
       root: REPO_DIR, cli: INSTALLED_CLI,
       prepare: async (candidate) => {
         await prepareCandidate(source, candidate, config);
+        if (options.expectedStorage) {
+          assertPoolIdentity(await verifyStorage(options.expectedStorage.pool), options.expectedStorage);
+        }
         if (readConfigDocument(CONFIG_PATH, PREFIX) !== config) {
           throw new Error("Configuration changed during preparation. Restart the update.");
         }
       },
       apply: async () => {
         if (options.reconfigure !== false) {
-          await runInteractive([INSTALLED_CLI, "reconfigure", "--skip-hardening"], PREFIX);
+          await runInteractive([INSTALLED_CLI, "reconfigure", "--skip-hardening"], PREFIX, {
+            env: { TERRARIUM_UPDATE_REVISION: configRevision(config) }
+          });
         } else {
           await runText([INSTALLED_CLI, "completion", "all", "install"], PREFIX);
         }

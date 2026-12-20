@@ -70,7 +70,7 @@ async function confirmDestructive(message: string): Promise<void> {
 /** Shared callback bundle used by all `set ...` commands after config changes. */
 const reconcileActions = {
   reconfigure: () => reconfigureCmd({ applyHardening: false }),
-  backupsOnly: () => reconfigureCmd({ applyHardening: false, backupsOnly: true }),
+  backupsOnly: (expectedRevision?: string) => reconfigureCmd({ applyHardening: false, backupsOnly: true, expectedRevision }),
   syncProxy: syncProxyConfig,
   syncIdp: syncIdpConfig
 };
@@ -152,7 +152,11 @@ cli.command("reconfigure", "Re-run the Ansible reconciliation with the installed
   .option("--skip-hardening", "Keep the current SSH and host hardening settings")
   .action(async (options) => {
     const plan = await approvedPlan("reconfigure", options);
-    await reconfigureCmd({ applyHardening: !options.skipHardening, expectedRevision: plan?.revision });
+    await reconfigureCmd({
+      applyHardening: !options.skipHardening,
+      expectedRevision: plan?.revision ?? process.env.TERRARIUM_UPDATE_REVISION,
+      expectedStorage: plan?.storage
+    });
   });
 
 cli
@@ -166,6 +170,7 @@ cli
     const plan = await approvedPlan("update", rawOptions);
     await updateCmd({
       expectedRevision: plan?.revision,
+      expectedStorage: plan?.storage,
       ref: cliOption(rawOptions, "ref"),
       reconfigure: !Boolean(rawOptions.skipReconfigure)
     });
@@ -271,7 +276,6 @@ withLaunchOptions(cli.command("image <action> [...args]", "Golden image operatio
     const commandArgs = (args as string[]) ?? [];
     const rawOptions = options as Record<string, unknown>;
     const normalizedAction = action.trim().toLowerCase();
-    if (options.expectPlan !== undefined && normalizedAction !== "join") throw new Error("--expect-plan requires cluster join");
 
     if (normalizedAction === "create") {
       const [instance, alias] = commandArgs;
@@ -413,8 +417,9 @@ cli
       return;
     }
     if (normalizedAction === "join") {
-      await approvedPlan("join", rawOptions);
+      const plan = await approvedPlan("join", rawOptions);
       await clusterJoinCmd({
+        expectedStorage: plan?.storage,
         token: rawOptions.token as string | undefined,
         wireguard: rawOptions.wireguard as string | undefined,
         address: rawOptions.address as string | undefined,
@@ -501,7 +506,6 @@ cli
   )
   .action(async (action, args, options) => {
     const normalizedAction = action.trim().toLowerCase();
-    if (options.expectPlan !== undefined && normalizedAction !== "join") throw new Error("--expect-plan requires cluster join");
     const commandArgs = (args as string[]) ?? [];
     const rawOptions = options as Record<string, unknown>;
 

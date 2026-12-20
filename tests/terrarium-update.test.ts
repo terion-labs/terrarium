@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readlinkSync, symlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checksumForReleaseAsset, prepareCandidate, validateReleaseIdentity } from "../scripts/ctl/update";
@@ -165,4 +165,35 @@ test("incoming release tag mismatch and invalid saved config fail without printi
     activateRelease({ ...f, prepare: (target) => prepareCandidate(f.source, target, "key: [private-value", f.run) })
   ).rejects.toThrow(/^Invalid Terrarium YAML configuration$/);
   expect(f.commands).toBeEmpty();
+});
+
+test("rollback preserves a relative CLI symlink across multiple updates", async () => {
+  const f = fixture();
+  f.wheels();
+  rmSync(f.cli);
+  symlinkSync("installed/dist/terrariumctl", f.cli);
+  await expect(activateRelease({ ...f, apply: async () => { throw new Error("broken"); } })).rejects.toThrow("broken");
+  expect(readlinkSync(f.cli)).toBe("installed/dist/terrariumctl");
+  expect(readFileSync(f.cli, "utf8")).toBe("old");
+  await activateRelease(f);
+  writeFileSync(join(f.source, "dist/terrariumctl"), "third");
+  await expect(activateRelease({ ...f, apply: async () => { throw new Error("again"); } })).rejects.toThrow("again");
+  expect(readFileSync(f.cli, "utf8")).toBe("new");
+  expect(readFileSync(join(f.root, "dist/terrariumctl"), "utf8")).toBe("new");
+});
+
+test("a concurrent CLI replacement survives failed reconciliation and leaves a journal", async () => {
+  const f = fixture();
+  f.wheels();
+  await expect(activateRelease({
+    ...f,
+    apply: async () => {
+      writeFileSync(f.cli + ".next", "operator");
+      renameSync(f.cli + ".next", f.cli);
+      throw new Error("host failed");
+    }
+  })).rejects.toThrow("Keep both trees");
+  expect(readFileSync(f.cli, "utf8")).toBe("operator");
+  const journal = JSON.parse(readFileSync(join(activationState(f.root).lock, "activation.json"), "utf8"));
+  expect(readFileSync(join(journal.previous, "dist/terrariumctl"), "utf8")).toBe("old");
 });

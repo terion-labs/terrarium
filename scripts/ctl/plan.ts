@@ -1,7 +1,8 @@
+import { isReleaseRef } from "../lib/release-ref";
 import { hostname } from "node:os";
 import { configString } from "../lib/common";
 import { configRevision, decodeConfig, readConfigSnapshot } from "../lib/config-store";
-import { DEFAULT_POOL, storageCommand, verifyStorage } from "../lib/local-pool";
+import { DEFAULT_POOL, storageCommand, verifyStorage, type PoolIdentity } from "../lib/local-pool";
 import { planStorage } from "../lib/storage-plan";
 import { readInstance } from "../lib/lxd-instance";
 import { completeSnapshot } from "../lib/lxd-storage";
@@ -24,7 +25,7 @@ type Plan = {
   id: string;
   impact: string;
   recovery: string;
-  changes: Record<string, unknown>;
+  changes: Record<string, unknown> & { storage?: PoolIdentity | Awaited<ReturnType<typeof planStorage>> };
   availableBytes?: string;
   revision?: string;
   point?: string;
@@ -103,7 +104,8 @@ export async function reviewPlan(operation: string, options: Options): Promise<P
     const joiner = Boolean(options.joiner);
     return { ...base, id: installPlanId(storage, joiner), changes: { storage, joiner } };
   }
-  if (operation === "update" && !/^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$/.test(option("ref") ?? "")) {
+  const ref = option("ref") ?? "";
+  if (operation === "update" && (!isReleaseRef(ref) || !/^v?\d+\.\d+\.\d+(?:-[A-Za-z0-9]+)?$/.test(ref))) {
     throw new Error("Provide an explicit release version with --ref for an update plan");
   }
   if (operation === "restore") restoreRequest(options);
@@ -140,7 +142,8 @@ export async function approvedPlan(operation: string, options: Options) {
   if (options.expectPlan === undefined) return;
   const plan = await reviewPlan(operation, options);
   assertApproval(options.expectPlan, plan.id);
-  return plan;
+  const storage = plan.changes.storage;
+  return { ...plan, storage: storage && "guid" in storage ? storage : undefined };
 }
 
 export function renderPlan(plan: Plan) {

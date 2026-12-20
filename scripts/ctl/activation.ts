@@ -53,12 +53,16 @@ function isActive(root: string, candidate: string): boolean {
   return !!lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink() && resolve(dirname(root), readlinkSync(root)) === candidate;
 }
 
-function installBinary(source: string, cli: string): void {
+function installBinary(source: string, cli: string, linkTarget?: string): void {
   const tmp = mkdtempSync(join(dirname(cli), ".trm-"));
   try {
     const file = join(tmp, "cli");
-    copyFileSync(source, file);
-    chmodSync(file, 0o755);
+    if (linkTarget) {
+      symlinkSync(linkTarget, file);
+    } else {
+      copyFileSync(source, file);
+      chmodSync(file, 0o755);
+    }
     renameSync(file, cli);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -102,7 +106,9 @@ export async function activateRelease({ root, cli, prepare, apply, exchange = ex
     const original = identity(root);
     const originalCli = identity(cli);
     if (!original || !originalCli) throw new Error("Installation disappeared during update");
-    const record = { pid: process.pid, root, candidate, previous, cli, savedCli, original };
+    const cliTarget = lstatSync(cli).isSymbolicLink() ? readlinkSync(cli) : undefined;
+    let expectedCli = originalCli;
+    const record = { pid: process.pid, root, candidate, previous, cli, savedCli, cliTarget, original };
     const active = () => isActive(root, candidate) && identity(previous) === original;
     const reverted = () => identity(root) === original && isActive(previous, candidate);
     const uncertain = () => new Error("Release ownership changed or rollback failed. Keep both trees and inspect " + journal);
@@ -117,15 +123,17 @@ export async function activateRelease({ root, cli, prepare, apply, exchange = ex
     removeLock = false;
     try {
       exchange(root, previous);
-      if (!active()) throw uncertain();
+      if (!active() || identity(cli) !== expectedCli) throw uncertain();
       writeJournal(journal, { ...record, phase: "reconciling" });
       installBinary(join(candidate, "dist", "terrariumctl"), cli);
+      expectedCli = identity(cli) ?? "";
       await apply(candidate);
-      if (!active()) throw uncertain();
+      if (!active() || identity(cli) !== expectedCli) throw uncertain();
       writeJournal(join(release, "result.json"), { ...record, phase: "applied" });
       removeLock = true;
       return previous;
     } catch (error) {
+      if (identity(cli) !== expectedCli) throw uncertain();
       if (active()) {
         try {
           exchange(root, previous);
@@ -135,7 +143,7 @@ export async function activateRelease({ root, cli, prepare, apply, exchange = ex
         }
         if (!reverted()) throw uncertain();
         try {
-          installBinary(savedCli, cli);
+          if (expectedCli !== originalCli) installBinary(savedCli, cli, cliTarget);
           writeJournal(join(release, "result.json"), { ...record, phase: "reverted", hostChangesPossible: true });
         } catch {
           throw new Error("Restored the previous tree, but CLI or journal recovery failed. Inspect " + journal);

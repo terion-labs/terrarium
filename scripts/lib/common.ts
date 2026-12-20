@@ -246,7 +246,7 @@ export async function runShell(
 }
 
 /** Runs a subprocess with inherited stdio for fully interactive flows. */
-export async function runInteractive(cmd: string[], prefix: string, options: { cwd?: string } = {}): Promise<void> {
+export async function runInteractive(cmd: string[], prefix: string, options: { cwd?: string; env?: Record<string, string> } = {}): Promise<void> {
   try {
     await runInteractiveChecked(cmd, options);
   } catch (error) {
@@ -255,10 +255,10 @@ export async function runInteractive(cmd: string[], prefix: string, options: { c
 }
 
 /** Interactive execution that preserves a caller's cleanup and recovery error handling. */
-export async function runInteractiveChecked(cmd: string[], options: { cwd?: string } = {}): Promise<void> {
+export async function runInteractiveChecked(cmd: string[], options: { cwd?: string; env?: Record<string, string> } = {}): Promise<void> {
   let child;
   try {
-    child = Bun.spawn({ cmd, cwd: options.cwd, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+    child = Bun.spawn({ cmd, cwd: options.cwd, env: { ...process.env, ...options.env }, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
   } catch {
     throw new CommandError(basename(cmd[0]!), 127);
   }

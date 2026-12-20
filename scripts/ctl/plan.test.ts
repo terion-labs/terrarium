@@ -63,7 +63,9 @@ esac
     const stale = run("12345", "reconfigure", "--expect-plan", plan.id);
     expect(stale.status).toBe(1);
     expect(stale.err).toContain("plan has changed");
-    expect(run("12345", "plan", "update", "--ref", "main").status).toBe(1);
+    for (const ref of ["main", "1.0.0-rc.1", "v2.0.0.."]) {
+      expect(run("12345", "plan", "update", "--ref", ref).status).toBe(1);
+    }
     expect(run("12345", "plan", "update", "--ref", "0.0.40").out).toContain("0.0.40");
     expect(readFileSync(log, "utf8")).not.toContain("unexpected");
   } finally { rmSync(root, { recursive: true, force: true }); }

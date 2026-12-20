@@ -1,3 +1,4 @@
+import { assertPoolIdentity, verifyStorage, type PoolIdentity } from "../lib/local-pool";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,6 +11,7 @@ export type ReconfigureOptions = {
   applyHardening?: boolean;
   backupsOnly?: boolean;
   expectedRevision?: string;
+  expectedStorage?: PoolIdentity;
 };
 
 /**
@@ -33,6 +35,9 @@ export async function reconfigureCmd(options: ReconfigureOptions = {}): Promise<
     throw new Error("Configuration changed after planning. Review a new plan before reconfiguring.");
   }
   decodeConfig(saved.document);
+  if (options.expectedStorage) {
+    assertPoolIdentity(await verifyStorage(options.expectedStorage.pool), options.expectedStorage);
+  }
   const tempDir = mkdtempSync(join(tmpdir(), "terrarium-reconfigure-"));
   const tempConfigPath = join(tempDir, "config.yaml");
   try {
