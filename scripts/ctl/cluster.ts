@@ -13,7 +13,7 @@ import {
   success
 } from "./context";
 import { exportClusterStoreToConfigFile } from "../lib/config-store";
-import { lxcArgs, lxcCommand, readInstance, listInstances, vmCapability, isInfrastructureInstance, MANAGED_PROFILES, type InstanceType } from "../lib/lxd-instance";
+import { lxcCommand, readInstance, listInstances, vmCapability, isInfrastructureInstance, MANAGED_PROFILES, type InstanceType } from "../lib/lxd-instance";
 import { preflightJoinStorage } from "./join-storage";
 import { reconfigureCmd } from "./system";
 
@@ -33,7 +33,6 @@ const UFW = process.env.TERRARIUM_UFW_BIN ?? "ufw";
 const WG = process.env.TERRARIUM_WG_BIN ?? "wg";
 const IP = process.env.TERRARIUM_IP_BIN ?? "ip";
 const HOSTNAME = process.env.TERRARIUM_HOSTNAME_BIN ?? "hostname";
-const TIMEOUT = process.env.TERRARIUM_TIMEOUT_BIN ?? "timeout";
 const GETENT = process.env.TERRARIUM_GETENT_BIN ?? "getent";
 const SYSTEMCTL = process.env.TERRARIUM_SYSTEMCTL_BIN ?? "systemctl";
 const OPENSSL = process.env.TERRARIUM_OPENSSL_BIN ?? "openssl";

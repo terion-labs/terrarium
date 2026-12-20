@@ -525,7 +525,7 @@ describe("terrarium local Logto sync", () => {
             stdout: `{"error":"invalid_client","error_description":"invalid client ${secret} ${encodedSecret} ${String(options?.stdin ?? "")}"}\n__terrarium_logto_http_status__:400`,
             stderr: ""
           }),
-          writeHeaderFile: (content, label) => ({ dir: `/tmp/terrarium-logto-sync-test-${label}`, path: `/tmp/terrarium-logto-sync-test-${label}` })
+          writeHeaderFile: (_content, label) => ({ dir: `/tmp/terrarium-logto-sync-test-${label}`, path: `/tmp/terrarium-logto-sync-test-${label}` })
         })
       );
       throw new Error("expected requestLogtoManagementToken to reject");

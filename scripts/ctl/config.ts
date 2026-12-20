@@ -162,12 +162,13 @@ export async function runReconcileActions(config: MutableConfig, actions: Reconc
   await actions.syncProxy();
 }
 
-async function persistAndReconcile(config: MutableConfig, summary: string, actions: ReconcileActions): Promise<void> {
+async function persistAndReconcile(config: MutableConfig, summary: string, actions: ReconcileActions, scope: "all" | "backups" = "all"): Promise<void> {
   const previous = saveMutableConfig(config);
   const lastApplied = join(process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium", "last-applied.yaml");
   if (!existsSync(lastApplied)) writePrivateConfig(lastApplied, previous);
   try {
-    await runReconcileActions(config, actions);
+    if (scope === "backups" && actions.backupsOnly) await actions.backupsOnly();
+    else await runReconcileActions(config, actions);
     writePrivateConfig(lastApplied, readConfigDocument(CONFIG_PATH, "set"));
   } catch (error) {
     throw new Error(`Reconciliation failed. Desired settings are saved. Inspect ${lastApplied} and retry reconfigure. ${error instanceof Error ? error.message : ""}`);
@@ -410,11 +411,6 @@ export async function setIdpCmd(options: SetIdpOptions, actions: ReconcileAction
   await persistAndReconcile(config, plan.summary, actions);
 }
 
-function backupActions(actions: ReconcileActions): ReconcileActions {
-  if (!actions.backupsOnly) return actions;
-  return { reconfigure: actions.backupsOnly, syncIdp: async () => {}, syncProxy: async () => {}, readLocalIdpOutputs: () => "" };
-}
-
 /** Updates or disables S3 backup export settings. */
 export async function setS3Cmd(options: SetS3Options, actions: ReconcileActions): Promise<void> {
   const config = loadMutableConfig();
@@ -446,7 +442,7 @@ export async function setS3Cmd(options: SetS3Options, actions: ReconcileActions)
     });
   }
 
-  await persistAndReconcile(config, nextEnabled ? "Updated S3 settings" : "Disabled S3 backups", backupActions(actions));
+  await persistAndReconcile(config, nextEnabled ? "Updated S3 settings" : "Disabled S3 backups", actions, "backups");
 }
 
 /** Updates or disables syncoid replication settings. */
@@ -470,7 +466,7 @@ export async function setSyncoidCmd(options: SetSyncoidOptions, actions: Reconci
     }
   }
 
-  await persistAndReconcile(config, nextEnabled ? "Updated syncoid settings" : "Disabled syncoid replication", backupActions(actions));
+  await persistAndReconcile(config, nextEnabled ? "Updated syncoid settings" : "Disabled syncoid replication", actions, "backups");
 }
 
 /**

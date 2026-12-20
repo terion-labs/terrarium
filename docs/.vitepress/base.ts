@@ -9,4 +9,3 @@ export function resolveBase(input = process.env.TERRARIUM_DOCS_BASE ?? "/terrari
   const withLeadingSlash = raw.startsWith("/") ? `/${raw.replace(/^\/+/, "")}` : `/${raw}`;
   return withLeadingSlash.endsWith("/") ? withLeadingSlash : `${withLeadingSlash}/`;
 }
-

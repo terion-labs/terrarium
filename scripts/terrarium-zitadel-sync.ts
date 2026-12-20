@@ -482,7 +482,7 @@ function oidcAppConfigBody(authDomain: string, spec: LocalOidcAppSpec): Record<s
   };
 }
 
-export function localOidcAppSpecs(config: Record<string, unknown>, authDomain: string): LocalOidcAppSpec[] {
+export function localOidcAppSpecs(config: Record<string, unknown>, _authDomain: string): LocalOidcAppSpec[] {
   const manageDomain = configString(config, "terrarium_manage_domain");
   const proxyDomain = configString(config, "terrarium_proxy_domain");
   const lxdDomain = configString(config, "terrarium_lxd_domain");

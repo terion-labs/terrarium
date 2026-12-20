@@ -2,7 +2,6 @@ import { runInteractive, shellEscape } from "../lib/common";
 import { PREFIX } from "./context";
 import { lxcArgs, readInstance, waitForInstanceReady } from "../lib/lxd-instance";
 
-const LXC = process.env.TERRARIUM_LXC_BIN ?? "/snap/bin/lxc";
 const DEFAULT_CONTAINER_USER = "terrarium";
 
 export type ExecOptions = {

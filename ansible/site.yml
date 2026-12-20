@@ -432,6 +432,12 @@
       changed_when: false
       no_log: true
 
+    - name: Capture the exact configuration imported for this reconciliation
+      ansible.builtin.slurp:
+        src: "{{ terrarium_config_path }}"
+      register: terrarium_imported_config
+      no_log: true
+
     - name: Remove transient local config export after dqlite import
       ansible.builtin.file:
         path: "{{ terrarium_config_path }}"
@@ -612,3 +618,12 @@
         - terrarium_identity_ready is succeeded
         - terrarium_identity_ready is not skipped
         - terrarium_idp_mode != 'local' or terrarium_idp_provider_effective != inactive.provider
+
+    - name: Record the last successful reconciliation privately
+      ansible.builtin.copy:
+        content: "{{ terrarium_imported_config.content | b64decode }}"
+        dest: "{{ terrarium_state_dir }}/last-applied.yaml"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
