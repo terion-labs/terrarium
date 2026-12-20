@@ -1,5 +1,5 @@
 import { lxcArgs, record } from "../lib/lxd-instance";
-import { assertPoolIdentity, localPool, savedPool, storageCommand, verifyLxdPool, type PoolIdentity } from "../lib/local-pool";
+import { assertPoolIdentity, localPool, lxdEnvironment, savedPool, storageCommand, verifyLxdPool, type PoolIdentity } from "../lib/local-pool";
 
 // LXD creates these filesystem containers even on an unused ZFS pool.
 // An unexpected dataset, zvol, bookmark or snapshot requires operator review.
@@ -18,11 +18,11 @@ function requireEmptyDatasets(pool: string, output: string): void {
   if (allowed.has(pool)) throw new Error("Missing root dataset in ZFS inventory.");
 }
 
-export async function preflightJoinStorage(pool: string, run = storageCommand, saved = savedPool()): Promise<PoolIdentity> {
+export async function preflightJoinStorage(pool: string, run = storageCommand, saved = savedPool(), joiner = false): Promise<PoolIdentity> {
   if (!saved) throw new Error("Missing local pool identity. Inspect trm storage verify and run it with --remember before joining.");
   const identity = await localPool(pool, run);
   assertPoolIdentity(identity, saved);
-  const env = await verifyLxdPool(pool, run);
+  const env = joiner ? await lxdEnvironment(run) : await verifyLxdPool(pool, run);
   if (env.server_clustered !== false) throw new Error("Cluster join requires a standalone LXD server.");
   const query = async (url: string): Promise<unknown[]> => {
     const items = JSON.parse(await run(lxcArgs("query", "/1.0/" + url)));
@@ -30,10 +30,14 @@ export async function preflightJoinStorage(pool: string, run = storageCommand, s
     return items;
   };
   const pools = await query("storage-pools");
-  if (pools.length !== 1 || pools[0] !== "/1.0/storage-pools/" + encodeURIComponent(pool)) {
+  if (joiner) {
+    if (pools.length !== 0) throw new Error("An empty joining member must have no registered LXD storage pools.");
+  } else if (pools.length !== 1 || pools[0] !== "/1.0/storage-pools/" + encodeURIComponent(pool)) {
     throw new Error("Cluster join requires exactly one local Terrarium pool.");
   }
-  for (const path of ["instances", "storage-pools/" + encodeURIComponent(pool) + "/volumes"]) {
+  const paths = ["instances"];
+  if (!joiner) paths.push("storage-pools/" + encodeURIComponent(pool) + "/volumes");
+  for (const path of paths) {
     const items = await query(path + "?recursion=1&all-projects=true");
     if (items.length) {
       const list = items.map(item => {
@@ -43,6 +47,8 @@ export async function preflightJoinStorage(pool: string, run = storageCommand, s
       throw new Error(`Cluster join requires an empty server. Found ${path}: ${list.join(", ")}. Use a fresh joining host without a local IdP.`);
     }
   }
-  requireEmptyDatasets(pool, await run(["zfs", "list", "-Hr", "-t", "all", "-o", "name,type", pool]));
+  const datasets = await run(["zfs", "list", "-Hr", "-t", "all", "-o", "name,type", pool]);
+  if (joiner && datasets !== pool + "\tfilesystem") throw new Error("A prepared joining pool must contain only its empty root dataset.");
+  requireEmptyDatasets(pool, datasets);
   return identity;
 }

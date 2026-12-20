@@ -84,9 +84,13 @@ export function assertPoolIdentity(current: PoolIdentity, expected: PoolIdentity
   }
 }
 
-export async function verifyLxdPool(pool: string, run: StorageCommand) {
+export async function lxdEnvironment(run: StorageCommand) {
   const host = record(JSON.parse(await run(lxcArgs("query", "/1.0"))), "LXD server");
-  const env = record(host.environment, "LXD environment");
+  return record(host.environment, "LXD environment");
+}
+
+export async function verifyLxdPool(pool: string, run: StorageCommand) {
+  const env = await lxdEnvironment(run);
   const target = env.server_clustered === true ? `?target=${encodeURIComponent(String(env.server_name))}` : "";
   const storage = record(JSON.parse(await run(lxcArgs("query", `/1.0/storage-pools/${encodeURIComponent(pool)}${target}`))), "LXD pool");
   const config = record(storage.config, "LXD pool configuration");

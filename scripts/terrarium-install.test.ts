@@ -19,6 +19,15 @@ import {
 const repoRoot = join(import.meta.dir, "..");
 
 describe("terrarium install CLI parsing", () => {
+  test("an empty joiner stages no local identity or backup configuration", () => {
+    const options = { ...defaultOptions(), joiner: true, oidcClientSecret: "local-oidc", rootPassword: "local-root" };
+    const config = parse(buildConfig(options));
+    expect(config.terrarium_config_bundle).toEqual({ terrarium_joiner: true });
+    expect(JSON.stringify(config)).not.toContain("local-");
+    expect(config.terrarium_idp_mode).toBeUndefined();
+    expect(config.terrarium_enable_s3).toBeUndefined();
+  });
+
   test("recovers exact numeric-looking OIDC client IDs from argv when cac coerces them", () => {
     const cli = cac("terrariumctl");
     const managementClientId = "370342054720506035";

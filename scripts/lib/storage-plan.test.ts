@@ -177,6 +177,17 @@ describe("member-local storage ownership", () => {
     expect(state.writes).toEqual([]);
   });
 
+  test("prepared joiner accepts a pristine pool without standalone LXD registration only", async () => {
+    const { host, state, installed } = fixture();
+    installed();
+    const run = (args: string[]) => args.at(-1) === "/1.0/storage-pools" ? Promise.resolve("[]") : host.run(args);
+    await expect(preflightJoinStorage(identity.pool, host.run, identity, true)).rejects.toThrow("no registered");
+    await expect(preflightJoinStorage(identity.pool, run, identity, true)).rejects.toThrow("only its empty root");
+    state.datasets = "terrarium\tfilesystem";
+    expect(await preflightJoinStorage(identity.pool, run, identity, true)).toEqual(identity);
+    expect(state.writes).toEqual([]);
+  });
+
   test.each(["IdP", "volume", "snapshot", "dataset", "ownership", "PARTUUID", "missing"])("blocks join before mutations for %s", async risk => {
     const { host, state, installed } = fixture();
     installed();

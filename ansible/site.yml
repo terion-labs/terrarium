@@ -404,7 +404,9 @@
       no_log: true
   roles:
     - role: base
+      tags: [joiner]
     - role: zfs
+      tags: [joiner]
     - role: cockpit
     - role: cockpit_plugins
     - role: traefik

@@ -55,6 +55,7 @@ type InstallOptions = {
   ref: string;
   mode: InstallMode;
   assumeYes: boolean;
+  joiner: boolean;
   publicIp: string;
   email: string;
   acmeEmail: string;
@@ -1039,6 +1040,15 @@ async function confirmStorage(options: InstallOptions, plan: StoragePlan): Promi
 }
 
 export function buildConfig(options: InstallOptions): string {
+  if (options.joiner) {
+    return stringify({
+      terrarium_repo_dir: REPO_DIR,
+      terrarium_config_bundle: { terrarium_joiner: true },
+      terrarium_manage_domain: "",
+      terrarium_proxy_domain: "",
+      terrarium_lxd_domain: ""
+    });
+  }
   const config: Record<string, unknown> = {
     terrarium_repo_dir: REPO_DIR,
     terrarium_public_ip: options.publicIp,
@@ -1098,8 +1108,9 @@ function buildSecretConfig(options: InstallOptions): string {
   });
 }
 
-async function runPlaybook(configPath: string, secretConfigPath: string): Promise<void> {
-  await $`cd ${join(REPO_DIR, "ansible")}; ${TERRARIUM_ANSIBLE_PLAYBOOK} -i inventory.ini site.yml -e @${configPath} -e @${secretConfigPath}`;
+async function runPlaybook(configPath: string, secretConfigPath: string, joiner: boolean): Promise<void> {
+  const tags = joiner ? ["--tags", "joiner"] : [];
+  await $`cd ${join(REPO_DIR, "ansible")}; ${TERRARIUM_ANSIBLE_PLAYBOOK} -i inventory.ini site.yml ${tags} -e @${configPath} -e @${secretConfigPath}`;
 }
 
 function printDnsGuidance(options: InstallOptions): void {
@@ -1131,6 +1142,7 @@ export function defaultOptions(): InstallOptions {
     ref: "main",
     mode: "interactive",
     assumeYes: false,
+    joiner: false,
     publicIp: "",
     email: "",
     acmeEmail: "",
@@ -1245,6 +1257,12 @@ async function installTerrarium(options: InstallOptions): Promise<void> {
   requireRoot();
   ensureOs();
 
+  if (options.joiner && (options.idpMode || options.enableS3 || options.enableSyncoid)) {
+    fail("--joiner uses identity and backup settings from the cluster. Omit --idp, --enable-s3 and --enable-syncoid.");
+  }
+  if (options.joiner && hasConfigDocument(CONFIG_PATH, PREFIX)) {
+    fail("--joiner requires an unconfigured host. Use cluster join on an already prepared member.");
+  }
   if (await handleExistingInteractiveInstall(options)) {
     success("Terrarium update finished.");
     return;
@@ -1253,16 +1271,24 @@ async function installTerrarium(options: InstallOptions): Promise<void> {
   await ensureDeps();
   await prepareRepo(options.ref);
 
-  options.publicIp = await detectPublicIp(options.publicIp);
   applyGeneratedRootPassword(options);
-  if (options.mode === "interactive") {
-    await interactiveConfig(options);
+  if (options.joiner) {
+    if (!options.rootPassword && rootPasswordState() !== "usable") {
+      if (options.mode === "non-interactive") fail("Provide --generate-root-pwd or --root-pwd-file for Cockpit after joining.");
+      options.rootPassword = await promptPasswordWithConfirmation("Set a root password for Cockpit after joining");
+    }
+    if (options.mode === "interactive") await promptStorage(options);
+    if (options.storageMode === "file") options.storageSize ||= "64G";
   } else {
-    validateNonInteractive(options);
-    await verifyConfiguredIntegrations(options);
+    options.publicIp = await detectPublicIp(options.publicIp);
+    if (options.mode === "interactive") {
+      await interactiveConfig(options);
+    } else {
+      validateNonInteractive(options);
+      await verifyConfiguredIntegrations(options);
+    }
+    validateIdpProviderOption(options);
   }
-
-  validateIdpProviderOption(options);
 
   const request = storageRequest(options);
   const plan = await planStorage(request);
@@ -1278,12 +1304,17 @@ async function installTerrarium(options: InstallOptions): Promise<void> {
   writeFileSync(secretConfigPath, buildSecretConfig(options), { encoding: "utf8", mode: 0o600 });
 
   try {
-    printDnsGuidance(options);
-    await runPlaybook(configPath, secretConfigPath);
+    if (!options.joiner) printDnsGuidance(options);
+    await runPlaybook(configPath, secretConfigPath, options.joiner);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
 
+  if (options.joiner) {
+    success("Empty member prepared. Run the cluster join command from the seed to finish installation.");
+    if (options.generatedRootPasswordPath) info("Generated root password saved to " + options.generatedRootPasswordPath);
+    return;
+  }
   success("Terrarium installation finished.");
   console.log(`${chalk.cyan("Cockpit:")} ${chalk.white(`https://${options.manageDomain}`)}`);
   console.log(`${chalk.cyan("Traefik dashboard:")} ${chalk.white(`https://${options.proxyDomain}`)}`);
@@ -1331,6 +1362,7 @@ export function registerInstallCommand(cli: CAC): void {
 
   cli
     .command("install", "Install Terrarium on the current host")
+    .option("--joiner", "Prepare an empty cluster member without standalone services or an IdP")
     .option("--non-interactive", "Disable prompts and require full configuration through flags")
     .option("--yes", "Assume yes for confirmation prompts")
     .option("--ref <ref>", "Git branch or tag to checkout for the Terrarium repo", STRING_OPTION)
@@ -1382,6 +1414,7 @@ export function registerInstallCommand(cli: CAC): void {
       options.ref = readCliOption(cliOptions, "ref") || options.ref;
       options.mode = Boolean(cliOptions.nonInteractive) ? "non-interactive" : "interactive";
       options.assumeYes = Boolean(cliOptions.yes);
+      options.joiner = Boolean(cliOptions.joiner);
       options.email = readCliOption(cliOptions, "email");
       options.acmeEmail = readCliOption(cliOptions, "acmeEmail", ["acme-email"]);
       options.domain = readCliOption(cliOptions, "domain");

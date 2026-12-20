@@ -189,6 +189,7 @@ trm image delete golden-web
 | `--logto-admin-username` | username | no | `terrarium_admin` for local Logto | Sets the bootstrap admin username for self-hosted Logto. Whitespace and control characters are rejected. |
 | `--generate-root-pwd` | none | yes in non-interactive mode when root has no usable local password unless `--root-pwd-file` is passed; no otherwise | none | Generates a strong Cockpit root password and saves it to `/etc/terrarium/secrets/cockpit_root_password` with root-only permissions. |
 | `--root-pwd-file` | path | yes in non-interactive mode when root has no usable local password unless `--generate-root-pwd` is passed; no otherwise | none | Reads the Cockpit root password from a local file. |
+| `--joiner` | none | optional | disabled | Prepare an empty member for cluster join. Identity, domain and backup settings come from the cluster. |
 | `--storage-mode` | `disk`, `partition`, or `file` | yes in non-interactive mode; no in interactive mode | prompted in interactive mode | Selects how the LXD ZFS pool is created. |
 | `--storage-source` | path or `auto` | yes for `disk` and `partition` in non-interactive installs; no in interactive mode | prompted when needed in interactive mode | Sets the source disk or partition for `disk` or `partition` mode, or uses `auto` only when exactly one eligible blank disk exists. Both modes require `--yes` in unattended installs. |
 | `--storage-size` | size string | optional | `64G` for files, all free space for new partitions | Sets the size of a new file or partition. Minimum 256 MiB. |

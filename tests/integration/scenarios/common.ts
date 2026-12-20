@@ -16,7 +16,7 @@ type HostProvisionOptions = {
 };
 
 type InstallOptions = {
-  idpMode: "local" | "oidc";
+  idpMode: "local" | "oidc" | "joiner";
   storageMode: "disk" | "partition" | "file";
   storageSource?: string;
   storageSize?: string;
@@ -175,8 +175,10 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     `--domain ${shellArg(context.publicDns.rootDomain(host.server.ipv4))}`,
     `--email ${shellArg(options.email || baseEmail(context))}`,
     `--acme-email ${shellArg(options.acmeEmail || baseEmail(context))}`,
-    `--idp ${options.idpMode}`,
-    `--idp-provider ${shellArg(context.config.idpProvider)}`,
+    ...(options.idpMode === "joiner" ? ["--joiner"] : [
+      `--idp ${options.idpMode}`,
+      `--idp-provider ${shellArg(context.config.idpProvider)}`
+    ]),
     `--storage-mode ${options.storageMode}`
   ];
   const rootPasswordPath = `/root/terrarium-install-${host.label}-root-password`;
@@ -198,7 +200,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     args.push(`--auth-domain ${shellArg(options.authDomain || host.domains.auth)}`);
     args.push(`--zitadel-admin-email ${shellArg(options.zitadelAdminEmail || baseEmail(context))}`);
     args.push(`--admin-group ${shellArg(options.adminGroup || "terrarium-admins")}`);
-  } else {
+  } else if (options.idpMode === "oidc") {
     args.push(`--admin-group ${shellArg(options.adminGroup || "terrarium-admins")}`);
     args.push(`--oidc ${shellArg(options.oidcIssuer || "")}`);
     args.push(`--oidc-client ${shellArg(options.oidcClientId || "")}`);
@@ -249,7 +251,8 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
   await waitForDetachedCommand(ssh, remoteStatusPath, remoteLogPath, 45 * 60 * 1000, {
     localTailPath: join(context.localArtifactsDir, `${basename(remoteLogPath)}.tail`)
   });
-  await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm status >/dev/null");
+  await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm storage verify >/dev/null");
+  if (options.idpMode !== "joiner") await ssh.exec("/usr/local/bin/trm status >/dev/null");
 }
 
 function terrariumConfigValue(config: string, key: string): string | undefined {
