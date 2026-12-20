@@ -50,13 +50,33 @@ Flags:
 - `--keep-on-failure` leaves infrastructure in place after a failure so you can
   inspect the host directly.
 - `--reuse-infra` enables reuse hooks where a provider supports them.
-- `--release-preflight` marks the run as a release-preflight invocation.
+- `--release-preflight` requires a signed release candidate. It never compiles
+  a replacement when the candidate is unavailable.
 - `--cleanup-only` reads the existing output manifest and tears down resources
   without provisioning a new run. Failed deletes return a nonzero exit status
   and remain in the manifest. Retry with the same output directory.
 
 Pinned IP addresses only change DNS resolution. The HTTP and browser checks
 still require a valid TLS certificate for each public name.
+
+## Release preflight
+
+Tag pushes and manual dispatches from the default branch resolve a release tag
+to a commit reachable from that branch. A signed candidate contains the pinned
+installer, Linux x64 and arm64 ZIPs, `SHA256SUMS` and a Sigstore bundle.
+Each ZIP carries its tag, commit, architecture and runtime requirements.
+Native runners verify both binaries and install the vendored wheels offline
+on Ubuntu 24.04 and 26.04. The cloud matrix uses its configured architecture
+(x64 by default). The smoke replica installs the previous stable release,
+then runs the candidate's `install.sh --update`. The other hosts install the
+candidate directly. The publish job rechecks the tag and the original manifest
+digest and publishes these files without rebuilding.
+
+The release workflow sets `TERRARIUM_RELEASE_DIR`, `TERRARIUM_VERSION`,
+`TERRARIUM_REVISION` and `TERRARIUM_PREVIOUS_VERSION`. The directory must
+contain the original signed assets. For ordinary local cloud runs, install
+`zip`, Python 3 and pip alongside Bun. Both paths package only Git-tracked
+Ansible files and use the same runtime requirements.
 
 ## Smoke vs Full
 

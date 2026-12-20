@@ -11,9 +11,9 @@ on:
       only:
         description: Optional scenario filter (smoke or full)
         required: false
-        default: ""
+        default: all
         type: choice
-        options: ["", smoke, full]
+        options: [all, smoke, full]
   workflow_call:
     inputs:
       keep_on_failure:
@@ -28,6 +28,14 @@ on:
         required: false
         type: boolean
         default: false
+      release_tag:
+        type: string
+      previous_tag:
+        type: string
+      revision:
+        type: string
+      manifest:
+        type: string
     secrets:
       HCLOUD_TOKEN:
         required: true
@@ -84,7 +92,7 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           case "$ONLY" in
-            ""|smoke|full) ;;
+            ""|all|smoke|full) ;;
             *) echo "Expected smoke, full or no filter" >&2; exit 1 ;;
           esac
 
@@ -97,7 +105,7 @@ jobs:
       matrix:
         ubuntu: ["24.04", "26.04"]
     timeout-minutes: 360
-    if: ${{ inputs.only == '' || inputs.only == 'smoke' }}
+    if: ${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'smoke' }}
     concurrency:
       group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-smoke-${{ matrix.ubuntu }}
       cancel-in-progress: false
@@ -130,13 +138,33 @@ jobs:
       TERRARIUM_INTEGRATION_OUTPUT_DIR: ${{ github.workspace }}/tests/integration/output/smoke-${{ matrix.ubuntu }}
       KEEP_ON_FAILURE: ${{ inputs.keep_on_failure && 'true' || 'false' }}
       RELEASE_PREFLIGHT: ${{ inputs.release_preflight && 'true' || 'false' }}
+      TERRARIUM_VERSION: ${{ inputs.release_tag }}
+      TERRARIUM_PREVIOUS_VERSION: ${{ inputs.previous_tag }}
+      TERRARIUM_REVISION: ${{ inputs.revision }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: inputs.release_preflight
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Verify release manifest before provisioning
+        if: inputs.release_preflight
+        working-directory: ${{ runner.temp }}/candidate
+        env:
+          MANIFEST: ${{ inputs.manifest }}
+        run: |
+          printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "TERRARIUM_RELEASE_DIR=$PWD" >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@v2
       - name: Install integration dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssh-client tar
+          sudo apt-get install -y openssh-client zip unzip
           bun install --frozen-lockfile
           bunx playwright install --with-deps chromium
       - name: Generate integration SSH key
@@ -174,7 +202,7 @@ jobs:
       matrix:
         ubuntu: ["24.04", "26.04"]
     timeout-minutes: 360
-    if: ${{ inputs.only == '' || inputs.only == 'full' }}
+    if: ${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'full' }}
     concurrency:
       group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-post-smoke-${{ matrix.ubuntu }}
       cancel-in-progress: false
@@ -207,13 +235,33 @@ jobs:
       TERRARIUM_INTEGRATION_OUTPUT_DIR: ${{ github.workspace }}/tests/integration/output/post-smoke-${{ matrix.ubuntu }}
       KEEP_ON_FAILURE: ${{ inputs.keep_on_failure && 'true' || 'false' }}
       RELEASE_PREFLIGHT: ${{ inputs.release_preflight && 'true' || 'false' }}
+      TERRARIUM_VERSION: ${{ inputs.release_tag }}
+      TERRARIUM_PREVIOUS_VERSION: ${{ inputs.previous_tag }}
+      TERRARIUM_REVISION: ${{ inputs.revision }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: inputs.release_preflight
+        with:
+          name: release-candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Verify release manifest before provisioning
+        if: inputs.release_preflight
+        working-directory: ${{ runner.temp }}/candidate
+        env:
+          MANIFEST: ${{ inputs.manifest }}
+        run: |
+          printf '%s  SHA256SUMS\n' "$MANIFEST" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          echo "TERRARIUM_RELEASE_DIR=$PWD" >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@v2
       - name: Install integration dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssh-client tar
+          sudo apt-get install -y openssh-client zip unzip
           bun install --frozen-lockfile
           bunx playwright install --with-deps chromium
       - name: Generate integration SSH key

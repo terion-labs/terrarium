@@ -1,7 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { attestationFile } from "../../../scripts/release";
 import { IntegrationContext } from "../context";
 import type { ExternalOidcFixture, IntegrationIdpProvider, ManagedHost, VolumeRecord } from "../types";
 import { SshHost } from "../remote/ssh";
@@ -53,14 +54,6 @@ function localInstallRootPassword(ctx: IntegrationContext): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function repoArchiveRemotePath(localArchivePath: string): string {
-  return `/root/${basename(localArchivePath)}`;
-}
-
-function binaryRemotePath(): string {
-  return "/root/terrarium-bundle/dist/terrariumctl";
 }
 
 function remoteCtl(command: string): string {
@@ -145,13 +138,35 @@ export async function provisionHost(context: IntegrationContext, options: HostPr
   return host;
 }
 
-/** Uploads the current working tree and the Linux test binary to a remote host. */
+const remoteBundle = "/root/terrarium-bundle";
+
+/** Preflight exercises install.sh. Development runs use the same ZIP layout unsigned. */
 export async function stageBundleOnHost(context: IntegrationContext, ssh: SshHost): Promise<void> {
-  await ssh.exec("mkdir -p /root/terrarium-bundle/dist /root/terrarium-src");
-  await ssh.copyTo(context.linuxBinaryPath, binaryRemotePath());
-  await ssh.copyTo(context.sourceArchivePath, repoArchiveRemotePath(context.sourceArchivePath));
-  await ssh.exec(`rm -rf /root/terrarium-src/* && tar -xzf ${repoArchiveRemotePath(context.sourceArchivePath)} -C /root/terrarium-src`);
-  await ssh.exec(`chmod 755 ${binaryRemotePath()}`);
+  await ssh.exec(`install -d -m 0700 ${remoteBundle}`);
+  const files = context.candidate ? [context.bundle, "install.sh", "SHA256SUMS", attestationFile] : [context.bundle];
+  for (const name of files) await ssh.copyTo(join(context.bundleDir, name), `${remoteBundle}/${name}`);
+  if (!context.candidate) {
+    await ssh.exec(`cd ${remoteBundle} && python3 -m zipfile -e ${context.bundle} . && chmod 755 dist/terrariumctl && rm ${context.bundle}`);
+    return;
+  }
+  const digest = createHash("sha256").update(await Bun.file(join(context.bundleDir, "install.sh")).bytes()).digest("hex");
+  await ssh.exec(`cd ${remoteBundle} && echo '${digest}  install.sh' | sha256sum -c -`);
+}
+
+export function installCommand(context: Pick<IntegrationContext, "candidate">, host: ManagedHost, args: string[]): string {
+  const release = context.candidate;
+  if (!release) {
+    return `TERRARIUM_BUNDLE_DIR=${remoteBundle} ${remoteBundle}/dist/terrariumctl install ${args.join(" ")}`;
+  }
+  const bootstrap = `bash ${remoteBundle}/install.sh`;
+  const candidate = `TERRARIUM_RELEASE_DIR=${remoteBundle} TERRARIUM_REVISION=${release.revision} ${bootstrap} --ref ${release.tag}`;
+  const checkVersion = (tag: string) => `[[ "$(/usr/local/bin/terrariumctl --version)" == "terrariumctl/${tag} "* ]]`;
+  const commands = host.label === "replica" ? [
+    `${bootstrap} --ref ${release.previous} ${args.join(" ")}`,
+    checkVersion(release.previous),
+    `${candidate} --update`
+  ] : [`${candidate} ${args.join(" ")}`];
+  return [...commands, checkVersion(release.tag)].join(" && ");
 }
 
 /** Runs the Terrarium installer non-interactively on a remote host. */
@@ -169,7 +184,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
   }
 
   const args = [
-    `${binaryRemotePath()} install --non-interactive --yes`,
+    "--non-interactive --yes",
     `--domain ${shellArg(context.publicDns.rootDomain(host.server.ipv4))}`,
     `--email ${shellArg(options.email || baseEmail(context))}`,
     `--acme-email ${shellArg(options.acmeEmail || baseEmail(context))}`,
@@ -237,13 +252,11 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
   const remoteStatusPath = `/root/terrarium-install-${host.label}.exit`;
   const remoteLogPath = `/root/terrarium-install-${host.label}.log`;
   await ssh.exec(`rm -f ${shellArg(remoteScriptPath)} ${shellArg(remoteStatusPath)} ${shellArg(remoteLogPath)}`);
-  const installCommand = [
+  const command = [
     ...(secretFiles.length > 0 ? [`trap "rm -f ${secretFiles.map(shellArg).join(" ")}" EXIT`] : []),
-    `export TERRARIUM_REPO_URL=${shellArg("file:///root/terrarium-src")}`,
-    `export TERRARIUM_BUNDLE_DIR=${shellArg("/root/terrarium-bundle")}`,
-    args.join(" ")
+    installCommand(context, host, args)
   ].join(" && ");
-  await ssh.execDetached(installCommand, remoteScriptPath, remoteStatusPath, remoteLogPath);
+  await ssh.execDetached(command, remoteScriptPath, remoteStatusPath, remoteLogPath);
   await waitForDetachedCommand(ssh, remoteStatusPath, 45 * 60 * 1000);
   await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm status >/dev/null");
 }
@@ -325,18 +338,19 @@ export function localAuthDiscoveryUrl(authDomain: string, provider: IntegrationI
 export async function waitForTerrariumPublicEndpoints(
   host: ManagedHost,
   includeAuth: boolean,
-  localIdpProvider: IntegrationIdpProvider
+  localIdpProvider: IntegrationIdpProvider,
+  probe = waitForHttpStatusResolved
 ): Promise<void> {
   if (includeAuth) {
     // Surface local IdP discovery/TLS readiness before oauth2-proxy turns those failures into 500s.
-    await waitForHttpStatusResolved(localAuthDiscoveryUrl(host.domains.auth, localIdpProvider), [200], {
+    await probe(localAuthDiscoveryUrl(host.domains.auth, localIdpProvider), [200], {
       timeoutMs: 300000,
       resolveIp: host.server.ipv4
     });
   }
-  await waitForHttpStatusResolved(`https://${host.domains.manage}`, [302, 303], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
-  await waitForHttpStatusResolved(`https://${host.domains.proxy}`, [302, 303], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
-  await waitForHttpStatusResolved(`https://${host.domains.lxd}`, [200, 302], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
+  await probe(`https://${host.domains.manage}`, [302, 303], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
+  await probe(`https://${host.domains.proxy}`, [302, 303], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
+  await probe(`https://${host.domains.lxd}`, [200, 302], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
 }
 
 /** Verifies the UI endpoints and auth gates for a Terrarium management surface. */

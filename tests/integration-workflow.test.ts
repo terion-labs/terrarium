@@ -21,11 +21,11 @@ describe("integration workflows", () => {
     expect(smoke.needs).toBe("validate");
     expect(postSmoke.needs).toBe("validate");
     const validate = full.jobs.validate.steps[0].run;
-    for (const only of ["", "smoke", "full", "typo"]) {
+    for (const only of ["", "all", "smoke", "full", "typo"]) {
       expect(spawnSync("bash", ["-c", validate], { env: { ONLY: only } }).status).toBe(only === "typo" ? 1 : 0);
     }
-    expect(smoke.if).toBe("${{ inputs.only == '' || inputs.only == 'smoke' }}");
-    expect(postSmoke.if).toBe("${{ inputs.only == '' || inputs.only == 'full' }}");
+    expect(smoke.if).toBe("${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'smoke' }}");
+    expect(postSmoke.if).toBe("${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'full' }}");
     expect(smoke.steps.find((step: { name: string }) => step.name === "Run smoke suite").run).toContain("bun run tests/integration/index.ts --suite smoke");
     expect(postSmoke.steps.find((step: { name: string }) => step.name === "Run post-smoke suite").run).toContain("bun run tests/integration/index.ts --suite full --only full");
   });

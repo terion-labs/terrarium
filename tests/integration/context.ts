@@ -1,9 +1,10 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./lib/process";
 import { IntegrationLogger } from "./lib/logger";
 import { loadIntegrationConfig } from "./config";
-import { TERRARIUM_ANSIBLE_PIP_PACKAGES } from "../../scripts/ctl/ansible-runtime";
+import { attestationFile, buildBundle, bundleName, releaseMetadata, type Release } from "../../scripts/release";
+import { IntegrationInputError } from "./lifecycle";
 import type {
   DomainBundle,
   ExternalOidcFixture,
@@ -49,16 +50,6 @@ function describeCleanupStep(step: CleanupStep): string {
   return `External OIDC ${step.idpProvider} project ${step.projectId}`;
 }
 
-function ansibleWheelhousePlatform(binaryTarget: string): string {
-  if (binaryTarget === "x64") {
-    return "manylinux2014_x86_64";
-  }
-  if (binaryTarget === "arm64") {
-    return "manylinux2014_aarch64";
-  }
-  throw new Error(`unsupported integration binary target for Ansible wheelhouse: ${binaryTarget}`);
-}
-
 /** Global per-run context shared by all integration scenarios. */
 export class IntegrationContext {
   readonly config: IntegrationConfig;
@@ -72,9 +63,9 @@ export class IntegrationContext {
   readonly cifs: CifsProvider;
   readonly results: ScenarioResult[] = [];
   readonly localArtifactsDir: string;
-  readonly linuxBundleDir: string;
-  readonly linuxBinaryPath: string;
-  readonly sourceArchivePath: string;
+  readonly bundleDir: string;
+  readonly bundle: string;
+  readonly candidate?: Release & { previous: string };
   readonly resources: CleanupManifestStore;
   private readonly cleanupTasks: CleanupTask[] = [];
   private readonly sshKeyIdByName = new Map<string, number>();
@@ -84,12 +75,24 @@ export class IntegrationContext {
   constructor(options: IntegrationCliOptions) {
     this.config = loadIntegrationConfig(options);
     this.localArtifactsDir = join(this.config.outputDir, "artifacts");
-    this.linuxBundleDir = join(this.config.outputDir, "bundle");
-    this.linuxBinaryPath = join(this.linuxBundleDir, "dist", "terrariumctl");
-    this.sourceArchivePath = join(this.linuxBundleDir, "terrarium-src.tar.gz");
+    this.bundleDir = join(this.config.outputDir, "bundle");
+    const target = this.config.hcloudBinaryTarget;
+    if (target !== "arm64" && target !== "x64") throw new IntegrationInputError("Unsupported HCLOUD_BINARY_TARGET");
+    this.bundle = bundleName(target);
+    if (this.config.releasePreflight && !options.cleanupOnly) {
+      const dir = process.env.TERRARIUM_RELEASE_DIR;
+      if (!dir || [this.bundle, "install.sh", "SHA256SUMS", attestationFile].some(file => !existsSync(join(dir, file)))) {
+        throw new IntegrationInputError("Release preflight requires the signed release assets in TERRARIUM_RELEASE_DIR.");
+      }
+      this.bundleDir = dir;
+      const revision = process.env.TERRARIUM_REVISION ?? "";
+      const metadata = releaseMetadata(process.env.TERRARIUM_VERSION ?? "", revision);
+      const previous = releaseMetadata(process.env.TERRARIUM_PREVIOUS_VERSION ?? "", revision).tag;
+      if (previous === metadata.tag) throw new IntegrationInputError("The upgrade must start from a different version.");
+      this.candidate = { ...metadata, previous };
+    }
     this.resources = new CleanupManifestStore(join(this.config.outputDir, "resources.json"), this.config.slug);
     mkdirSync(this.localArtifactsDir, { recursive: true });
-    mkdirSync(join(this.linuxBundleDir, "dist"), { recursive: true });
 
     this.logger = new IntegrationLogger(join(this.config.outputDir, "integration.log"));
     this.hetzner = new HetznerCloudProvider(this.config, this.logger.child("hetzner"));
@@ -102,65 +105,13 @@ export class IntegrationContext {
   }
 
   async buildLinuxBundle(): Promise<void> {
-    this.logger.info("building linux terrariumctl bundle for remote installation");
-    await run(
-      [
-        "bun",
-        "build",
-        "--compile",
-        `--target=bun-linux-${this.config.hcloudBinaryTarget}`,
-        "scripts/terrariumctl.ts",
-        "--outfile",
-        this.linuxBinaryPath
-      ],
-      { cwd: this.config.repoRoot }
-    );
-
-    const wheelhousePath = join(this.linuxBundleDir, "ansible-wheelhouse");
-    rmSync(wheelhousePath, { recursive: true, force: true });
-    mkdirSync(wheelhousePath, { recursive: true });
-    for (const pythonVersion of ["312", "314"]) {
-      await run(
-        [
-          "python3",
-          "-m",
-          "pip",
-          "download",
-          "--dest",
-          wheelhousePath,
-          "--only-binary=:all:",
-          "--implementation",
-          "cp",
-          "--python-version",
-          pythonVersion,
-          "--abi",
-          `cp${pythonVersion}`,
-          "--platform",
-          ansibleWheelhousePlatform(this.config.hcloudBinaryTarget),
-          ...TERRARIUM_ANSIBLE_PIP_PACKAGES
-        ],
-        { cwd: this.config.repoRoot }
-      );
+    if (this.candidate) {
+      this.logger.info("using the signed release candidate");
+      return;
     }
-
-    const sourceTarPath = join(this.linuxBundleDir, "terrarium-src.tar");
-    rmSync(sourceTarPath, { force: true });
-    rmSync(this.sourceArchivePath, { force: true });
-    // Include only tracked installation files, never a checkout or its .env.
-    const files = await run(["git", "ls-files", "-z", "--", "ansible", "install.sh"], { cwd: this.config.repoRoot });
-    await run(["tar", "-cf", sourceTarPath, "--null", "-T", "-"], { cwd: this.config.repoRoot, stdin: files });
-    await run(
-      [
-        "tar",
-        "-rf",
-        sourceTarPath,
-        "-C",
-        this.linuxBundleDir,
-        "ansible-wheelhouse"
-      ],
-      { cwd: this.config.repoRoot }
-    );
-    await run(["gzip", "-f", sourceTarPath], { cwd: this.config.repoRoot });
+    this.logger.info("building Linux bundle for remote installation");
+    await run(["bun", "scripts/build.ts", "--metadata-only"], { cwd: this.config.repoRoot });
+    buildBundle(this.bundleDir, this.config.hcloudBinaryTarget);
   }
 
   domainBundle(prefix: string, ip: string): DomainBundle {

@@ -57,7 +57,7 @@ jobs:
       - name: Install integration dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y openssh-client tar
+          sudo apt-get install -y openssh-client zip unzip
           bun install --frozen-lockfile
           bunx playwright install --with-deps chromium
       - name: Generate integration SSH key
@@ -75,3 +75,12 @@ jobs:
           else
             bun run tests/integration/index.ts --suite smoke
           fi
+
+      - name: Upload smoke status reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-smoke-output-${{ matrix.ubuntu }}
+          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json
+          retention-days: 3
+          if-no-files-found: warn
