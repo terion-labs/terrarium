@@ -336,8 +336,10 @@ async function verifySharedCifsStorage(context: IntegrationContext, fileSsh: Ret
       );
     }
 
-    await fileSsh.exec(`lxc exec ${sharedContainer} -- cat ${shellArg(`${sharedContainerPath}/${sharedNoteName}`)}`);
+    await expectRemoteContains(fileSsh, `lxc exec ${sharedContainer} -- cat ${shellArg(`${sharedContainerPath}/${sharedNoteName}`)}`, "shared");
   } finally {
+    await fileSsh.execAllowFailure(`rm -f -- ${shellArg(`${sharedRunPath}/${sharedNoteName}`)}`);
+    if (sharedRelativePath) await fileSsh.execAllowFailure(`rmdir -- ${shellArg(sharedRunPath)}`);
     await fileSsh.execAllowFailure(`lxc delete ${sharedContainer} --force`);
     await fileSsh.execAllowFailure(`printf 'y\\n' | terrariumctl mount remove ${shellArg(sharedHostPath)}`);
     await fileSsh.execAllowFailure(`rm -f ${shellArg(cifsSecretPath)}`);
@@ -401,7 +403,8 @@ timeout 60s bash -lc ${shellArg(
 async function prepareFileHost(context: IntegrationContext, fileHost: ManagedHost) {
   const fileSsh = context.ssh(fileHost);
   const rootDomain = context.publicDns.rootDomain(fileHost.server.ipv4);
-  const composeRouteLabels = [`https://compose-${context.config.slug}.${rootDomain}@auth:agents,admins`];
+  const prefix = context.fixtureRolePrefix(context.config.slug + "-full");
+  const composeRouteLabels = [`https://compose-${context.config.slug}.${rootDomain}@auth:${prefix}agents,${prefix}admins`];
   const routeCallbackUris = expectedRouteAuthRedirectUris(composeRouteLabels);
   const externalFixture = await context.provisionExternalOidcFixture(
     `${context.config.slug}-full`,
@@ -495,6 +498,7 @@ async function verifyFileHost(
   await startLxdInstanceAndWait(fileSsh, restoredComposeInstance);
   await expectRemoteContains(fileSsh, `lxc exec ${shellArg(restoredComposeInstance)} -- cat /srv/www/index.html`, "compose-ok");
 
+  context.trackS3Writes();
   const s3SecretPath = "/root/terrarium-full-s3-secret";
   await uploadSecretFile(fileSsh, s3SecretPath, context.config.s3SecretKey);
   await fileSsh.exec(
@@ -509,7 +513,7 @@ async function verifyFileHost(
   );
   await fileSsh.exec("terrariumctl set s3 --enable");
   await verifyRejectedCredentials(fileSsh, "OIDC",
-    `terrariumctl set idp oidc --provider ${shellArg(context.config.idpProvider)} --oidc ${shellArg(context.externalOidcIssuer)} --oidc-client ${shellArg(externalFixture.clientId)} --oidc-secret bad --admin-group terrarium-admins`
+    `terrariumctl set idp oidc --provider ${shellArg(context.config.idpProvider)} --oidc ${shellArg(context.externalOidcIssuer)} --oidc-client ${shellArg(externalFixture.clientId)} --oidc-secret bad --admin-group ${shellArg(externalFixture.adminGroup)}`
   );
   await verifyManagementSurfaces(context, fileHost, externalFixture.adminUser);
 }

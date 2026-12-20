@@ -68,3 +68,10 @@ test("fresh install and previous-release upgrade stage the signed bundle and kee
     expect(command).toContain("TERRARIUM_RELEASE_DIR=/root/terrarium-bundle");
   }
 });
+
+test("integration diagnostics omit provider data even when command output is multiline", async () => {
+  const { failureLocation } = await import("../lifecycle");
+  const failed = new Error("HTTP 409: secret-provider-body\nprivate data");
+  failed.stack = "Error: private\n    at call (/repo/tests/integration/provider/logto-cloud.ts:99:4)\n    at other (/tmp/secret.ts:7:9)";
+  expect(failureLocation(failed)).toBe("status 409 / provider/logto-cloud.ts:99");
+});

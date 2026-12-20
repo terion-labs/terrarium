@@ -1,6 +1,6 @@
 import type { IntegrationConfig } from "../types";
 import { IntegrationLogger } from "../lib/logger";
-import { run, runAllowFailure } from "../lib/process";
+import { run } from "../lib/process";
 
 /** Wrapper around AWS CLI prefix-scoped operations used by the real S3 tests. */
 export class S3Provider {
@@ -32,9 +32,16 @@ export class S3Provider {
     await run([...this.baseArgs(), "s3api", "head-bucket", "--bucket", this.bucket], { env: this.env });
   }
 
-  async clearPrefix(prefix: string): Promise<void> {
-    this.logger.info(`clear S3 prefix s3://${this.bucket}/${prefix}`);
-    await runAllowFailure([...this.baseArgs(), "s3", "rm", `s3://${this.bucket}/${prefix}`, "--recursive"], { env: this.env });
+  async clearWorkflowPrefix(slug: string): Promise<void> {
+    const runId = process.env.GITHUB_RUN_ID;
+    const attempt = process.env.GITHUB_RUN_ATTEMPT;
+    if (!runId || !attempt || !/^\d+$/.test(runId) || !/^\d+$/.test(attempt) ||
+      !new RegExp("^gha-" + runId + "-" + attempt + "-(post-)?smoke-(24|26)-04$").test(slug)) {
+      throw new Error("Refusing to clear a prefix outside this workflow attempt");
+    }
+    this.logger.info("remove this workflow's S3 objects");
+    await run([...this.baseArgs(), "s3", "rm", `s3://${this.bucket}/terrarium/${slug}/`, "--recursive", "--only-show-errors"],
+      { env: this.env, timeoutMs: 300000 });
   }
 
   async listPrefix(prefix: string): Promise<string> {

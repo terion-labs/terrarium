@@ -26,7 +26,6 @@ import { expectHttpBodyContains, waitForHttpStatusResolved } from "../assertions
 /** Runs the high-signal real-infra smoke suite on one primary and one replica host. */
 export async function runSmokeSuite(context: IntegrationContext): Promise<void> {
   await context.externalOidcProvider.verifyManagementAccess();
-  await context.cleanupStaleExternalOidcFixtures();
   const sshKeyId = await context.registerHetznerKey(`terrarium-${context.config.slug}`);
   const syncoidTargetDataset = `terrarium/replicated-${context.config.slug}`;
   const replica = await provisionHost(context, { label: "replica", withVolume: false }, sshKeyId);
@@ -99,9 +98,10 @@ export async function runSmokeSuite(context: IntegrationContext): Promise<void> 
     await verifyS3BackupRestore(primarySsh, `proxy-${context.config.slug}`);
     await verifySyncoid(primarySsh, replicaSsh, syncoidTargetDataset);
 
+    const prefix = context.fixtureRolePrefix(context.config.slug);
     const externalRouteLabels = [
       `https://auth-${context.config.slug}.${rootDomain}:8080@auth`,
-      `https://group-${context.config.slug}.${rootDomain}:8080@auth:agents,admins`
+      `https://group-${context.config.slug}.${rootDomain}:8080@auth:${prefix}agents,${prefix}admins`
     ];
     const routeCallbackUris = expectedRouteAuthRedirectUris(externalRouteLabels);
     const externalFixture: ExternalOidcFixture = await context.provisionExternalOidcFixture(

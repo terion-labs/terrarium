@@ -247,7 +247,7 @@ describe("Logto Cloud provider", () => {
       { roleIds: ["role-bystanders"] }
     ]);
 
-    expect(progress.map((event) => event.type)).toEqual(["project", "app", "app", "user", "user", "user"]);
+    expect(progress.map((event) => event.type)).toEqual(["project", "role", "role", "role", "role", "app", "app", "user", "user", "user"]);
     expect(fixture).toMatchObject({
       projectId: "logto:run-d",
       projectName: "terrarium-run-d",

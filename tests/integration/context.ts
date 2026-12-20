@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./lib/process";
 import { IntegrationLogger } from "./lib/logger";
 import { loadIntegrationConfig } from "./config";
 import { attestationFile, buildBundle, bundleName, releaseMetadata, type Release } from "../../scripts/release";
-import { IntegrationInputError } from "./lifecycle";
+import { failureLocation, IntegrationInputError } from "./lifecycle";
 import type {
   DomainBundle,
   ExternalOidcFixture,
@@ -70,6 +71,13 @@ export class IntegrationContext {
   private readonly cleanupTasks: CleanupTask[] = [];
   private readonly sshKeyIdByName = new Map<string, number>();
   private cleanupPromise?: Promise<void>;
+  private cleanupS3 = false;
+
+  trackS3Writes() {
+    if (this.cleanupS3 || process.env.GITHUB_ACTIONS !== "true") return;
+    this.cleanupS3 = true;
+    this.registerCleanup(() => this.s3.clearWorkflowPrefix(this.config.slug));
+  }
   private resourceGuard?: IntegrationResourceGuard;
 
   constructor(options: IntegrationCliOptions) {
@@ -166,6 +174,10 @@ export class IntegrationContext {
     return volume;
   }
 
+  fixtureRolePrefix(slug: string): string {
+    return this.config.idpProvider === "logto" ? "trm-" + createHash("sha256").update(slug).digest("hex").slice(0, 16) + "-" : "";
+  }
+
   async provisionExternalOidcFixture(
     slug: string,
     domains: DomainBundle,
@@ -173,7 +185,8 @@ export class IntegrationContext {
     routeCallbackUris: string[] = [],
     extraDomains: DomainBundle[] = []
   ): Promise<ExternalOidcFixture> {
-    return await this.externalOidcProvider.provisionFixture(slug, domains, adminGroup, routeCallbackUris, { extraDomains }, (progress) => {
+    const rolePrefix = this.fixtureRolePrefix(slug);
+    return await this.externalOidcProvider.provisionFixture(slug, domains, rolePrefix + adminGroup, routeCallbackUris, { extraDomains, rolePrefix }, (progress) => {
       this.recordExternalOidcFixtureProgress(this.externalOidcProvider.provider, progress);
     });
   }
@@ -206,6 +219,10 @@ export class IntegrationContext {
         appId: progress.appId,
         appName: progress.appName
       });
+      return;
+    }
+    if (progress.type === "role") {
+      this.resources.recordExternalOidcFixtureRole(idpProvider, progress.fixtureSlug, progress.roleId, progress.roleName);
       return;
     }
     this.resources.recordExternalOidcFixtureUser({
@@ -245,6 +262,7 @@ export class IntegrationContext {
         });
         return;
       }
+      if (progress.type === "role") throw new Error("ZITADEL roles belong to the fixture project");
       this.resources.recordZitadelFixtureUser({
         slug: progress.fixtureSlug,
         kind: progress.kind,
@@ -438,7 +456,7 @@ export class IntegrationContext {
       await runScenario();
       result.success = true;
     } catch (error) {
-      this.logger.error(`scenario ${name} failed`);
+      this.logger.error(`scenario ${name} failed at ${failureLocation(error)}`);
       throw error;
     } finally {
       result.finishedAt = new Date().toISOString();

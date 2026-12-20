@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, randomBytes } from "node:crypto";
 import { attestationFile } from "../../../scripts/release";
 import { IntegrationContext } from "../context";
 import type { ExternalOidcFixture, IntegrationIdpProvider, ManagedHost, VolumeRecord } from "../types";
@@ -46,10 +46,6 @@ const LXD_API_VERIFY_TIMEOUT_MS = 2 * 60 * 1000;
 
 function baseEmail(ctx: IntegrationContext): string {
   return `terrarium+${ctx.config.slug}@${ctx.config.ipDnsDomain}`;
-}
-
-function localInstallRootPassword(ctx: IntegrationContext): string {
-  return `Terrarium!${ctx.config.slug}`;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -209,7 +205,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     `--storage-mode ${options.storageMode}`
   ];
   const rootPasswordPath = `/root/terrarium-install-${host.label}-root-password`;
-  await uploadSecretFile(ssh, rootPasswordPath, localInstallRootPassword(context));
+  await uploadSecretFile(ssh, rootPasswordPath, "Trm!" + randomBytes(30).toString("base64url"));
   secretFiles.push(rootPasswordPath);
   args.push(`--root-pwd-file ${shellArg(rootPasswordPath)}`);
 
@@ -246,6 +242,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     }
   }
   if (options.enableS3) {
+    context.trackS3Writes();
     args.push("--enable-s3");
     args.push(`--s3-endpoint ${shellArg(context.config.s3Endpoint)}`);
     args.push(`--s3-bucket ${shellArg(context.config.s3Bucket)}`);
