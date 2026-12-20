@@ -57,7 +57,7 @@ export async function stageLocal(storage: InstanceStorage, at: string, review?: 
       for (const snapshot of snapshots) {
         const target = components.find((part) => part.role === snapshot.role)!;
         await withIndependentFullStream(snapshot, storage.root, async (send) => {
-          await checkedCommand(["bash", "-c", `set -o pipefail; ${send.map(shellEscape).join(" ")} | zfs receive -u ${snapshot.role === "filesystem" ? "-o mountpoint=none " : ""}${shellEscape(target.dataset)}`]);
+          await checkedCommand(["bash", "-c", `set -o pipefail; ${send.map(shellEscape).join(" ")} | zfs receive -u ${snapshot.role === "filesystem" ? "-o mountpoint=none " : "-o volmode=none "}${shellEscape(target.dataset)}`]);
         });
         const guid = (await checkedCommand(["zfs", "get", "-H", "-p", "-o", "value", "guid", `${target.dataset}@${snapshot.snapshot.split("@")[1]}`])).trim();
         if (guid !== snapshot.guid) throw new Error(`${target.dataset}: local snapshot GUID mismatch`);

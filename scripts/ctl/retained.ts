@@ -5,7 +5,7 @@ import { rootPool, volumeIdentity } from "../lib/restore-target";
 import { withBackupLock } from "../lib/backup-job";
 
 async function retained(root: string) {
-  const rows = await checkedCommand(["zfs", "list", "-H", "-d", "1", "-o", "name,used,org.terrarium:retained", root]);
+  const rows = await checkedCommand(["zfs", "list", "-H", "-d", "1", "-t", "filesystem,volume", "-o", "name,used,org.terrarium:retained", root]);
   return rows
     .trim()
     .split("\n")
@@ -35,7 +35,7 @@ export async function retirePrevious(instance: string, path: string) {
       const item = (await retained(root)).find((row) => row.path === path);
       if (!item || item.instance !== instance || !item.uuid || item.uuid !== guest.config["volatile.uuid"])
         throw new Error("No matching retained disks for this instance");
-      const children = (await checkedCommand(["zfs", "list", "-H", "-d", "1", "-o", "name", path]))
+      const children = (await checkedCommand(["zfs", "list", "-H", "-d", "1", "-t", "filesystem,volume", "-o", "name", path]))
         .trim()
         .split("\n")
         .filter((name) => name !== path);

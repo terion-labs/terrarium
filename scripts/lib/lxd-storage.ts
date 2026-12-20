@@ -41,45 +41,56 @@ export async function instanceStorage(instance: LxdInstance, pools = new Map<str
     const type = (await checkedCommand(["zfs", "get", "-H", "-o", "value", "type", component.dataset])).trim();
     if (type !== (component.role === "block" ? "volume" : "filesystem")) throw new Error(`${component.dataset}: unexpected ZFS type ${type}`);
     if (instance.type === "virtual-machine") {
-      const datasets = (await checkedCommand(["zfs", "list", "-H", "-r", "-o", "name", component.dataset])).trim().split("\n");
+      const datasets = (await checkedCommand(["zfs", "list", "-H", "-r", "-t", "filesystem,volume", "-o", "name", component.dataset])).trim().split("\n");
       if (datasets.length !== 1) throw new Error(`${component.dataset}: unexpected child datasets in the LXD VM storage layout; refusing an incomplete backup`);
     }
   }
   return { pool: disk.pool, root, type: instance.type, components };
 }
 
-type IndexedSnapshot = Omit<SnapshotComponent, "role">;
+/** ZFS scripting mode separates columns with tabs. A dataset name can contain spaces. */
+export function zfsColumns(line: string) {
+  return line.includes("\t") ? line.split("\t") : line.trim().split(/\s+/);
+}
+
+type IndexedSnapshot = Omit<SnapshotComponent, "role"> & { received: boolean };
 export type SnapshotIndex = Map<string, Map<string, IndexedSnapshot>>;
 
 export function indexSnapshots(rows: string): SnapshotIndex {
   const index: SnapshotIndex = new Map();
   for (const line of rows.trim().split("\n")) {
     if (!line.trim()) continue;
-    const [snapshot, guid, localTxg, sourceTxg, seconds] = line.trim().split(/\s+/);
-    const txg = sourceTxg && sourceTxg !== "-" ? sourceTxg : localTxg;
+    const [snapshot, guid, localTxg, sourceTxg, seconds] = zfsColumns(line);
+    const received = !!sourceTxg && sourceTxg !== "-";
+    const txg = received ? sourceTxg : localTxg;
     const [dataset,suffix] = (snapshot ?? "").split("@");
     if (!dataset || !suffix || !guid || !txg || !/^\d+$/.test(guid) || !/^\d+$/.test(txg)) throw new Error("Invalid ZFS snapshot inventory");
     const points = index.get(dataset) ?? new Map<string, IndexedSnapshot>();
-    points.set(suffix, {dataset, snapshot:snapshot!, guid, txg, ...(seconds ? {created:new Date(Number(seconds)*1000).toISOString()} : {})});
+    points.set(suffix, {dataset, snapshot:snapshot!, guid, txg, received, ...(seconds ? {created:new Date(Number(seconds)*1000).toISOString()} : {})});
     index.set(dataset, points);
   }
   return index;
 }
 
 export async function snapshotInventory() {
-  return indexSnapshots(await checkedCommand(["zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid,createtxg,org.terrarium:source-txg,creation", "-s", "creation"]));
+  return indexSnapshots(await checkedCommand(["zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,guid,createtxg,org.terrarium:source-txg,creation", "-s", "creation", "-s", "createtxg"]));
 }
 
 export function snapshotSets(components: StorageComponent[], index: SnapshotIndex) {
   const suffixes = new Set(components.flatMap(part => [...(index.get(part.dataset)?.keys() ?? [])]));
   return [...suffixes].map(suffix => {
-    const parts:SnapshotComponent[] = [];
+    const parts: SnapshotComponent[] = [];
+    const transactions = new Set<string>();
     for (const {dataset,role} of components) {
       const item = index.get(dataset)?.get(suffix);
-      if (item) parts.push({...item,role});
+      if (!item) continue;
+      // A partially marked replica can have a local TXG equal to its sibling's original TXG.
+      const { received, ...part } = item;
+      transactions.add((received ? "source:" : "local:") + part.txg);
+      parts.push({ ...part, role });
     }
     const issue = parts.length !== components.length ? "missing sibling" :
-      new Set(parts.map(part => part.txg)).size !== 1 ? "transaction mismatch" : undefined;
+      transactions.size !== 1 ? "transaction mismatch" : undefined;
     return {suffix,parts,issue,created:parts[0]!.created};
   });
 }
@@ -100,7 +111,7 @@ export async function verifyHeldSnapshots(parts: Pick<SnapshotComponent,"snapsho
   for (let i=0; i<parts.length; i+=128) {
     const batch = parts.slice(i,i+128);
     const rows = await run(["zfs","get","-H","-p","-o","name,value","guid", ...batch.map(part => part.snapshot)]);
-    const guids = new Map(rows.trim().split("\n").map(line => line.split(/\s+/) as [string,string]));
+    const guids = new Map(rows.trim().split("\n").map(line => zfsColumns(line) as [string,string]));
     for (const part of batch) if (guids.get(part.snapshot) !== part.guid) throw new Error(`${part.snapshot} changed before the hold was acquired`);
   }
 }
@@ -113,7 +124,7 @@ export async function withIndependentFullStream<T>(snapshot: SnapshotComponent, 
   try {
     const rows = (await checkedCommand(["zfs", "list", "-H", "-r", "-t", "filesystem,volume", "-o", "name,type", snapshot.dataset])).trim().split("\n");
     for (const row of rows) {
-      const [dataset, type] = row.split(/\s+/) as [string, string];
+      const [dataset, type] = zfsColumns(row) as [string, string];
       const snapshots = (await checkedCommand(["zfs", "list", "-H", "-p", "-r", "-t", "snapshot", "-o", "name", "-s", "createtxg", dataset])).trim().split("\n").filter((name) => name.startsWith(`${dataset}@`));
       const selected = snapshots.indexOf(`${dataset}@${suffix}`);
       if (selected < 0) throw new Error(`${dataset}: full recursive backup is missing snapshot ${suffix}`);
