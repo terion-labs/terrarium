@@ -9,7 +9,9 @@ type HttpAssertionOptions = {
   insecure?: boolean;
 };
 
-type HttpsReadOptions = HttpAssertionOptions & {
+type HttpsProbeOptions = HttpAssertionOptions & { caCert?: string };
+
+type HttpsReadOptions = HttpsProbeOptions & {
   followRedirects?: boolean;
   headers?: string[];
 };
@@ -35,7 +37,13 @@ function curlResolveArgs(url: string, resolveIp?: string): string[] {
   return ["--resolve", `${parsed.hostname}:${port}:${resolveIp}`];
 }
 
-export function curlTlsVerificationArgs(options: Pick<HttpAssertionOptions, "resolveIp" | "insecure">): string[] {
+export function curlTlsVerificationArgs(options: HttpsProbeOptions): string[] {
+  if (options.caCert !== undefined) {
+    if (!options.caCert || !options.resolveIp || options.insecure) {
+      throw new Error("A fixture certificate requires an explicit destination with TLS verification enabled");
+    }
+    return ["--cacert", options.caCert];
+  }
   return options.insecure === true ? ["-k"] : [];
 }
 
@@ -148,11 +156,11 @@ export async function waitForHttpStatusInsecure(
 export async function waitForHttpStatusResolved(
   url: string,
   expectedStatuses: number[],
-  timeoutMsOrOptions: number | HttpAssertionOptions = 180000
+  timeoutMsOrOptions: number | HttpsProbeOptions = 180000
 ): Promise<number> {
-  const timeoutMs = typeof timeoutMsOrOptions === "number" ? timeoutMsOrOptions : timeoutMsOrOptions.timeoutMs ?? 180000;
-  const resolveIp = typeof timeoutMsOrOptions === "number" ? undefined : timeoutMsOrOptions.resolveIp;
-  const insecure = typeof timeoutMsOrOptions === "number" ? undefined : timeoutMsOrOptions.insecure;
+  const options = typeof timeoutMsOrOptions === "number" ? { timeoutMs: timeoutMsOrOptions } : timeoutMsOrOptions;
+  const { timeoutMs = 180000, resolveIp } = options;
+  const verification = curlTlsVerificationArgs(options);
   const deadline = Date.now() + timeoutMs;
   let lastStatus = "";
   let lastError = "";
@@ -173,7 +181,7 @@ export async function waitForHttpStatusResolved(
       "5",
       "--max-time",
       "20",
-      ...curlTlsVerificationArgs({ resolveIp, insecure }),
+      ...verification,
       ...curlResolveArgs(url, resolveIp),
       url
     ], { timeoutMs: CURL_PROCESS_TIMEOUT_MS });
