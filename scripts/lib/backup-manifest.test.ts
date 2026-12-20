@@ -85,3 +85,16 @@ describe("complete backup sets", () => {
     expect(selectBackup([base, other], "app", "", "uuid")).toBe(base);
   });
 });
+
+test("unrelated ZFS names containing spaces do not break inventory, partial replica markers are never paired", () => {
+  const parts = instanceComponents("tank", "virtual-machine", "vm");
+  const rows = [
+    "tank/Family Photos@nightly\t10\t40\t-\t1000",
+    "tank/virtual-machines/vm@done\t11\t60\t42\t1001",
+    "tank/virtual-machines/vm.block@done\t12\t61\t42\t1001",
+    "tank/virtual-machines/vm@partial\t13\t65\t63\t1002",
+    "tank/virtual-machines/vm.block@partial\t14\t63\t-\t1002"
+  ].join("\n");
+  expect(selectCompleteSnapshot(parts, rows).map((part) => part.guid)).toEqual(["11", "12"]);
+  expect(selectCompleteSnapshot(parts, rows, "@partial")).toEqual([]);
+});

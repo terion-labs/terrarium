@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { assertNewRestoreTargetIsUnused, checkRestoreTarget, withStagedRestore } from "./restore-target";
+import { assertNewRestoreTargetIsUnused, checkImportedCopy, checkRestoreTarget, withStagedRestore } from "./restore-target";
+import { rewriteRecoveredBackupMetadata } from "./recovery-metadata";
 import { parseInstance } from "./lxd-instance";
 import { indexSnapshots, instanceComponents, selectCompleteSnapshot, snapshotSets, verifyHeldSnapshots } from "./lxd-storage";
 import { promoteBackupSet } from "./s3-backup-sets";
@@ -100,3 +101,35 @@ for (const failRollback of [false, true]) {
     );
   });
 }
+
+test("a recovered copy cannot inherit the source lease or authorize changes to a same-name guest", () => {
+  const config = {
+    "volatile.uuid": "original",
+    "user.terrarium.lease_id": "lease",
+    "user.terrarium.expires_at": "2026-01-01T00:00:00Z",
+    "user.terrarium.preview": "pull-request",
+    "user.terrarium.backup-origin": "source",
+    "boot.autostart": "true"
+  };
+  const source = {
+    name: "preview",
+    type: "container",
+    config,
+    expanded_config: config,
+    devices: { root: { type: "disk", path: "/", pool: "tank" } }
+  };
+  const metadata = rewriteRecoveredBackupMetadata({ instance: source }, "preview", "copy", "operation");
+  const copy = parseInstance(metadata.instance);
+  expect(copy.config).toEqual({ "boot.autostart": "false", "user.terrarium.restore-id": "operation" });
+  expect(copy.expanded_config).toEqual(copy.config);
+  expect(config["boot.autostart"]).toBe("true");
+  const imported = {
+    ...copy, location: "here", status: "Stopped", config: { ...copy.config, "volatile.uuid": "fresh" }
+  };
+  const expected = { name: "copy", type: copy.type, pool: "tank", member: "here", restoreId: "operation" };
+  checkImportedCopy(imported, expected);
+  for (const change of [{ location: "elsewhere" }, { status: "Running" }, { config: { "volatile.uuid": "other" } }]) {
+    expect(() => checkImportedCopy({ ...imported, ...change }, expected)).toThrow("ownership");
+  }
+  expect(() => checkImportedCopy(imported, { ...expected, pool: "other" })).toThrow("ownership");
+});

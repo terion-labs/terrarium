@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { S3Catalog, s3Connection } from "./s3-catalog";
+import { readExportCheckpoint } from "./s3-backup-sets";
 import { publishSnapshotSet } from "./publish-snapshot";
 import { instanceComponents } from "./lxd-storage";
 import type { BackupManifest } from "./backup-manifest";
@@ -17,7 +18,7 @@ function fixture() {
   const work = mkdtempSync(join(tmpdir(), "mock-s3-"));
   directories.push(work);
   const objects = new Map<string, string>();
-  const settings = { interrupt: false, ignoreCondition: false, uploads: 0, downloads: [] as string[] };
+  const settings = { interrupt: false, ignoreCondition: false, alterManifest: false, uploads: 0, downloads: [] as string[] };
   const catalog = new S3Catalog(
     s3Connection({ terrarium_s3_bucket: "fixture" }),
     work,
@@ -31,7 +32,8 @@ function fixture() {
           expect(flag("--if-none-match")).toBe("*");
           if (settings.interrupt) return fail("simulated interruption");
           if (objects.has(key) && !settings.ignoreCondition) return fail("PreconditionFailed");
-          objects.set(key, readFileSync(flag("--body"), "utf8"));
+          const body = readFileSync(flag("--body"), "utf8");
+          objects.set(key, settings.alterManifest ? JSON.stringify({ ...JSON.parse(body), architecture: "wrong" }) : body);
           return ok();
         case "get-object":
           settings.downloads.push(key);
@@ -194,4 +196,33 @@ test("S3 errors redact provider output and never confuse an unrelated 404 with a
     stderr: "An error occurred (AccessDenied) when calling the GetObject operation: private request id 404"
   }));
   await expect(catalog.get("point")).rejects.toThrow(/^Cannot inspect terrarium\/manifests-v3\/point.json: AccessDenied$/);
+});
+
+test("readback must match the whole committed manifest even when the generation is intact", async () => {
+  const { save, settings } = fixture();
+  settings.alterManifest = true;
+  await expect(save("A")).rejects.toThrow("Could not verify published manifest");
+});
+
+test("an unreadable checkpoint uses the authoritative remote catalog for the next incremental", async () => {
+  const { save, catalog } = fixture();
+  const a = await save("A");
+  const path = join(catalog.work, "last.json");
+  writeFileSync(path, JSON.stringify(a));
+  expect(readExportCheckpoint(path)).toBe(a.id);
+  writeFileSync(path, '{"id":');
+  expect(readExportCheckpoint(path)).toBeUndefined();
+  expect((await save("B")).parent).toBe(a.id);
+});
+
+test("rejects mismatched parent identities before trying any other key", async () => {
+  const { save, catalog, objects, settings } = fixture();
+  const a = await save("A");
+  const key = "terrarium/manifests-v3/" + a.id + ".json";
+  for (const parent of ["", "../other", "install/default/another/uuid/Z"]) {
+    settings.downloads.length = 0;
+    objects.set(key, JSON.stringify({ ...a, parent }));
+    await expect(catalog.select("app", a.id)).rejects.toThrow("parent identity");
+    expect(settings.downloads).toEqual([key]);
+  }
 });

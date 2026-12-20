@@ -26,6 +26,7 @@ function fixture() {
   writeFileSync(fstab, other, { mode: 0o640 });
   const read = () => readFileSync(fstab, "utf8");
   const mounted = new Set<string>();
+  const sources = new Map<string, string>();
   const failures: string[] = [];
   const events: string[] = [];
   const legacy = (hostPath: string) => {
@@ -61,11 +62,17 @@ function fixture() {
       path = args.at(-1)!;
     const failed = fail(command);
     if (!failed) {
-      if (command === "findmnt")
-        return { exitCode: 0, stdout: JSON.stringify({ filesystems: [{ source: address, fstype: "cifs" }] }), stderr: "" };
-      if (command === "mount") mounted.add(path);
-      else if (command === "umount") mounted.delete(path);
-      else if (command !== "mountpoint") throw new Error("Unexpected command " + command);
+      if (command === "findmnt") {
+        const row = { source: sources.get(path) ?? address, fstype: "cifs", target: path };
+        return { exitCode: 0, stdout: JSON.stringify({ filesystems: [row] }), stderr: "" };
+      }
+      if (command === "mount") {
+        mounted.add(path);
+        sources.set(path, parseManagedMounts(read()).find((mount) => mount.hostPath === path)!.address);
+      } else if (command === "umount") {
+        sources.delete(path);
+        mounted.delete(path);
+      } else if (command !== "mountpoint") throw new Error("Unexpected command " + command);
     }
     return {
       exitCode: failed ? 1 : command === "mountpoint" && !mounted.has(path) ? 32 : 0,
@@ -78,7 +85,7 @@ function fixture() {
       if (fail(secret ? "credentials" : "fstab")) throw new Error("simulated write failure");
       atomicMountFile(path, content, secret);
     });
-  return { table, read, events, failures, mounted, fstab, directory, legacy };
+  return { table, read, events, failures, mounted, sources, fstab, directory, legacy };
 }
 
 test("same share with formerly colliding paths gets independent markers, private credentials and precise removal", async () => {
@@ -273,4 +280,30 @@ test("CIFS defaults enforce host permission checks and root ownership unless map
   expect(defaults).not.toContain("noperm");
   expect(cifsOptions({ uid: "42" }, { uid: "100", gid: "101" })).toEqual(expect.arrayContaining(["uid=42", "gid=101"]));
   expect(() => cifsOptions({ uid: "100,noperm" })).toThrow("numeric");
+});
+
+test("refuses submounts, foreign filesystems and a replacement mounted during a failed attachment", async () => {
+  const { table, read, sources, events } = fixture();
+  await table().change(first, change);
+  const original = read();
+  const managed = table().mounts[0]!;
+  await table().assertShare(managed);
+  await expect(table().assertShare(managed, first + "/submount")).rejects.toThrow("does not match");
+  sources.set(first, "//other/private");
+  await expect(table().assertShare(managed)).rejects.toThrow("does not match");
+  await expect(table().change(first)).rejects.toThrow("does not match");
+  expect(events).not.toContain("umount");
+  sources.set(first, address);
+  await expect(
+    table().change(first, {
+      ...change,
+      attach: async () => {
+        sources.set(first, "//other/private");
+        throw new Error("attachment failed");
+      }
+    })
+  ).rejects.toThrow(/Rollback needs attention.*does not match/);
+  expect(events.filter((event) => event === "umount")).toHaveLength(1);
+  expect(sources.get(first)).toBe("//other/private");
+  expect(read()).toBe(original);
 });

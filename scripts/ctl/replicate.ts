@@ -1,5 +1,5 @@
 import { configString, shellEscape, runAllowFailure } from "../lib/common";
-import { checkedCommand, verifyHeldSnapshots, withSnapshotHolds, type SnapshotComponent } from "../lib/lxd-storage";
+import { checkedCommand, zfsColumns, verifyHeldSnapshots, withSnapshotHolds, type SnapshotComponent } from "../lib/lxd-storage";
 import { runBackupJobs, withBackupLock } from "../lib/backup-job";
 
 type Remote = (args: string[]) => Promise<string>;
@@ -25,7 +25,7 @@ export async function markReplica(sets: SnapshotComponent[][], destination: stri
         .trim()
         .split("\n")
         .map((row) => {
-          const [snapshot, guid, txg] = row.split(/\s+/);
+          const [snapshot, guid, txg] = zfsColumns(row);
           return [snapshot, { guid, txg }];
         })
     );

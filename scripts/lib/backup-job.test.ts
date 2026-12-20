@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withBackupLock } from "./backup-job";
-import { readBackupCoverage, recordBackup } from "./backup-coverage";
+import { freshBackup, readBackupCoverage, recordBackup } from "./backup-coverage";
 import { parseInstance } from "./lxd-instance";
 import { markReplica } from "../ctl/replicate";
 import { instanceComponents } from "./lxd-storage";
@@ -136,4 +136,30 @@ test("coverage alerts for missing local destinations and refuses an ambiguous cl
   expect(await checkBackupCoverage({}, local)).toEqual([]);
   guests[1]!.location = "";
   await expect(local()).rejects.toThrow("ownership");
+});
+
+test("invalid coverage alerts once and a verified transfer can repair it", async () => {
+  const root = mkdtempSync(join(tmpdir(), "damaged-coverage-"));
+  const guest = parseInstance({ name: "app", type: "container", config: { "volatile.uuid": "one" } });
+  const config = { terrarium_enable_s3: true };
+  const now = Date.now();
+  const rows = () => readBackupCoverage(config, [guest], now, root);
+  const verify = () => recordBackup(config, guest, "s3", async () => ({ point: "app@a", created: new Date(now).toISOString() }), root);
+  try {
+    await verify();
+    const directory = join(root, "backup-coverage", "s3");
+    const file = join(directory, readdirSync(directory)[0]!);
+    for (const bad of ["{", JSON.stringify({ ...rows()[0], instance: "different" })]) {
+      writeFileSync(file, bad);
+      expect(rows()[0]!.status).toBe("failed");
+      await verify();
+      expect(rows()[0]!.status).toBe("ok");
+    }
+    const hours = 3600_000;
+    expect(freshBackup(new Date(now - 3 * hours).toISOString(), 3 * hours, now)).toBeTrue();
+    expect(freshBackup(new Date(now + hours).toISOString(), 3 * hours, now)).toBeFalse();
+    expect(freshBackup("unknown", 3 * hours, now)).toBeFalse();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

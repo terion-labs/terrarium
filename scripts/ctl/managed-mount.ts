@@ -128,6 +128,18 @@ export class MountTable {
     return true;
   }
 
+  /** A configured path may have been overmounted, including below a managed share. */
+  async assertShare({ hostPath, address }: Pick<ManagedMount, "hostPath" | "address">, path = hostPath) {
+    const actual = await this.run(["findmnt", "--json", "--output", "SOURCE,FSTYPE,TARGET", "--target", path], {
+      timeoutMs: 15_000
+    });
+    const rows = actual.exitCode ? [] : JSON.parse(actual.stdout).filesystems;
+    const source = rows?.[0]?.source?.replace(/\[(\/.*)\]$/, "$1").replace(/\/+$/, "");
+    if (rows?.length !== 1 || rows[0].target !== hostPath || rows[0].fstype !== "cifs" || source !== address.replace(/\/+$/, "")) {
+      throw new Error("Mounted filesystem does not match the managed share at " + path);
+    }
+  }
+
   private async command(action: "mount" | "umount", hostPath: string) {
     const result = await this.run([action, hostPath], { timeoutMs: 60_000 });
     if (result.exitCode) throw new Error(action + " failed for " + hostPath + ": " + (result.stderr.trim() || result.stdout.trim()));
@@ -170,16 +182,7 @@ export class MountTable {
     const next = lines.join("\n") + (lines.at(-1) === "" ? "" : "\n");
     const mounted = await this.mounted(hostPath);
     if (mounted && !previous) throw new Error(hostPath + " is already mounted outside Terrarium");
-    if (mounted && previous) {
-      const actual = await this.run(["findmnt", "--json", "--output", "SOURCE,FSTYPE", "--mountpoint", hostPath], {
-        timeoutMs: 15_000
-      });
-      const rows = actual.exitCode ? [] : JSON.parse(actual.stdout).filesystems;
-      const source = rows?.[0]?.source?.replace(/\[(\/.*)\]$/, "$1").replace(/\/+$/, "");
-      if (rows?.length !== 1 || rows[0].fstype !== "cifs" || source !== previous.address.replace(/\/+$/, "")) {
-        throw new Error("Mounted filesystem does not match the managed share at " + hostPath);
-      }
-    }
+    if (mounted && previous) await this.assertShare(previous);
     const previousSecret = change && regularFile(credentialsPath) ? readFileSync(credentialsPath) : undefined;
     let secret: string | Buffer | undefined = change?.credentials;
     if (change) {
@@ -194,14 +197,12 @@ export class MountTable {
     }
 
     if (readFileSync(this.fstab, "utf8") !== this.content) throw new Error("fstab changed outside Terrarium. Inspect it and retry");
-    let unmounted = false,
-      attempted = false,
+    let attempted = false,
       changed = false,
       wroteCredentials = false;
     try {
       if (mounted) {
         await this.command("umount", hostPath);
-        unmounted = true;
       }
       if (secret !== undefined) {
         mkdirSync(this.directory, { recursive: true, mode: 0o700 });
@@ -213,6 +214,7 @@ export class MountTable {
       if (change) {
         attempted = true;
         await this.command("mount", hostPath);
+        await this.assertShare({ hostPath, address: change.address });
         await change.attach?.();
       }
     } catch (error) {
@@ -224,9 +226,12 @@ export class MountTable {
           errors.push(String(failure));
         }
       };
-      if (attempted)
+      if (attempted && change)
         await rollback(async () => {
-          if (await this.mounted(hostPath)) await this.command("umount", hostPath);
+          if (await this.mounted(hostPath)) {
+            await this.assertShare({ hostPath, address: change.address });
+            await this.command("umount", hostPath);
+          }
         });
       if (changed) await rollback(() => this.replace(next, this.content));
       if (wroteCredentials)
@@ -234,10 +239,11 @@ export class MountTable {
           if (previousSecret) this.write(credentialsPath, previousSecret, true);
           else unlinkSync(credentialsPath);
         });
-      if (mounted && !errors.length)
+      if (mounted && previous && !errors.length)
         await rollback(async () => {
           // A timeout can arrive after a successful unmount.
-          if (unmounted || !(await this.mounted(hostPath))) await this.command("mount", hostPath);
+          if (!(await this.mounted(hostPath))) await this.command("mount", hostPath);
+          await this.assertShare(previous);
         });
       if (errors.length) throw new Error(String(error) + ". Rollback needs attention at " + hostPath + ". " + errors.join(". "));
       throw error;

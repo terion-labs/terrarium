@@ -20,6 +20,25 @@ export function rootPool(instance: LxdInstance) {
   return pool;
 }
 
+/** The recovery dialog can be left open while an unrelated guest takes the target name. */
+export function checkImportedCopy(
+  guest: LxdInstance,
+  expected: { name: string; type: LxdInstance["type"]; pool: string; member?: string; restoreId?: string }
+) {
+  if (
+    !expected.restoreId ||
+    guest.name !== expected.name ||
+    guest.type !== expected.type ||
+    guest.config["user.terrarium.restore-id"] !== expected.restoreId ||
+    guest.status.toLowerCase() !== "stopped" ||
+    guest.expanded_config["boot.autostart"] !== "false" ||
+    (expected.member !== undefined && guest.location !== expected.member) ||
+    rootPool(guest) !== expected.pool
+  ) {
+    throw new Error("Cannot confirm ownership of the recovered copy " + expected.name + ". Inspect the imported guest before retrying");
+  }
+}
+
 export function checkRestoreTarget(expected: LxdInstance, current: LxdInstance, stopped = false) {
   const uuid = expected.config["volatile.uuid"];
   if (

@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkedCommand, instanceComponents, snapshotInventory, snapshotSets } from "../../../scripts/lib/lxd-storage";
 import { exportBackupSets, selectS3Chain, stageBackupSet, loadBackupManifests } from "../../../scripts/lib/s3-backup-sets";
+import { withBackupLock } from "../../../scripts/lib/backup-job";
 import { withStagedRestore } from "../../../scripts/lib/restore-target";
 
 const pool = process.env.TRM_RECOVERY_POOL!;
@@ -16,6 +17,11 @@ assert.equal(process.env.TERRARIUM_LXC_BIN, join(work, "bin", "lxc"));
 assert.equal(process.env.TERRARIUM_STATE_DIR, join(work, "state"));
 assert.equal((await checkedCommand(["zpool", "get", "-H", "-o", "value", "guid", pool])).trim(), process.env.TRM_RECOVERY_GUID);
 
+// Exercise real kernel exclusion and release with the same CLI helper used by scheduled jobs.
+await withBackupLock(async () => {
+  await assert.rejects(withBackupLock(async () => assert.fail("second writer entered")), /already|running/);
+});
+
 const zfs = (...args: string[]) => checkedCommand(["zfs", ...args]);
 const config = { terrarium_enable_s3: true, terrarium_s3_bucket: "recovery-fixture" };
 const guest = "demo";
@@ -25,6 +31,8 @@ const volume = parts[1]!.dataset;
 const source = join(work, "source");
 const restore = join(work, "restore");
 mkdirSync(source);
+// Recursive dataset listings must work even when pools expose snapshots by default.
+await checkedCommand(["zpool", "set", "listsnapshots=on", pool]);
 await zfs("create", pool + "/virtual-machines");
 await zfs("create", "-o", "mountpoint=" + source, metadata);
 // The sibling is a native ZVOL, never exposed as a host block device.
@@ -52,6 +60,11 @@ async function recover(name: string) {
   const staged = await stageBackupSet(config, chain, chain.at(-1)!, pool);
   await withStagedRestore(staged.stagingRoot, async () => {
     const filesystem = staged.components.find((item) => item.role === "filesystem")!.dataset;
+    const block = staged.components.find((item) => item.role === "block")!.dataset;
+    assert.equal((await zfs("get", "-H", "-o", "value", "volmode", block)).trim(), "none");
+    const recovered = snapshotSets(staged.components, await snapshotInventory()).find((item) => item.suffix === name);
+    assert.ok(recovered);
+    assert.equal(recovered.issue, undefined);
     await zfs("set", "mountpoint=legacy", filesystem);
     await checkedCommand(["mount", "-t", "zfs", "-o", "ro", filesystem, restore]);
     try {
@@ -64,14 +77,11 @@ async function recover(name: string) {
 
 const a = await snapshot("A");
 assert.equal(a.length, 1);
-// Separate creation seconds even on coarse clocks.
-await Bun.sleep(1100);
 const b = await snapshot("B");
 assert.deepEqual(
   b.map((item) => item.snapshot),
   ["A", "B"]
 );
-await Bun.sleep(1100);
 const c = await snapshot("C");
 assert.deepEqual(
   c.map((item) => item.snapshot),
