@@ -38,7 +38,7 @@ Useful flags:
 ```bash
 bun run tests/integration/index.ts --suite full --only full
 bun run tests/integration/index.ts --suite smoke --keep-on-failure
-bun run tests/integration/index.ts --cleanup-only
+TERRARIUM_INTEGRATION_OUTPUT_DIR=tests/integration/output/my-run bun run tests/integration/index.ts --cleanup-only
 ```
 
 Flags:
@@ -46,13 +46,17 @@ Flags:
 - `--suite smoke|full` selects the smoke or full suite.
 - `--only <scenario>` narrows execution to the named scenario. The full suite
   registers `smoke` first and `full` second, so `--suite full --only full`
-  runs only the slower after-smoke coverage.
+  runs only the slower after-smoke coverage. Invalid names fail before any cloud calls.
 - `--keep-on-failure` leaves infrastructure in place after a failure so you can
   inspect the host directly.
 - `--reuse-infra` enables reuse hooks where a provider supports them.
 - `--release-preflight` marks the run as a release-preflight invocation.
 - `--cleanup-only` reads the existing output manifest and tears down resources
-  without provisioning a new run.
+  without provisioning a new run. Failed deletes return a nonzero exit status
+  and remain in the manifest. Retry with the same output directory.
+
+Pinned IP addresses only change DNS resolution. The HTTP and browser checks
+still require a valid TLS certificate for each public name.
 
 ## Smoke vs Full
 

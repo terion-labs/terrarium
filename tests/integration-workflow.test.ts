@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import YAML from "yaml";
+import { spawnSync } from "node:child_process";
 
 const repoRoot = join(import.meta.dir, "..");
 
@@ -17,8 +18,12 @@ describe("integration workflows", () => {
 
     expect(smoke).toBeDefined();
     expect(postSmoke).toBeDefined();
-    expect(smoke.needs).toBeUndefined();
-    expect(postSmoke.needs).toBeUndefined();
+    expect(smoke.needs).toBe("validate");
+    expect(postSmoke.needs).toBe("validate");
+    const validate = full.jobs.validate.steps[0].run;
+    for (const only of ["", "smoke", "full", "typo"]) {
+      expect(spawnSync("bash", ["-c", validate], { env: { ONLY: only } }).status).toBe(only === "typo" ? 1 : 0);
+    }
     expect(smoke.if).toBe("${{ inputs.only == '' || inputs.only == 'smoke' }}");
     expect(postSmoke.if).toBe("${{ inputs.only == '' || inputs.only == 'full' }}");
     expect(smoke.steps.find((step: { name: string }) => step.name === "Run smoke suite").run).toContain("bun run tests/integration/index.ts --suite smoke");

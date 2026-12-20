@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { IntegrationLogger } from "./lib/logger";
@@ -25,10 +25,27 @@ function createStore(): { dir: string; store: CleanupManifestStore } {
 }
 
 describe("integration resource guard", () => {
-  test("does not keep successful keep-on-failure runs alive by itself", () => {
-    const source = readFileSync(join(import.meta.dir, "resource-guard.ts"), "utf8");
-
-    expect(source).toContain(".unref?.()");
+  test.each(["release", "stop"])("ignores late probe results after %s", async operation => {
+    const { dir, store } = createStore();
+    try {
+      store.recordHetznerServer({ id: 42, name: "primary", label: "primary", ipv4: "192.0.2.42" });
+      const errors: Error[] = [];
+      const probe = Promise.withResolvers<boolean>();
+      const guard = new IntegrationResourceGuard({
+        resources: store,
+        logger,
+        hetzner: { serverExists: () => probe.promise },
+        onFatal: error => { errors.push(error); }
+      });
+      const check = guard.checkOnce();
+      if (operation === "stop") guard.stop();
+      else await guard.allowExpectedServerDeletion(42, async () => store.removeHetznerServer(42));
+      probe.resolve(false);
+      await check;
+      expect(errors).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("fails fast when a tracked Hetzner server disappears", async () => {

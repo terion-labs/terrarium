@@ -36,7 +36,7 @@ function curlResolveArgs(url: string, resolveIp?: string): string[] {
 }
 
 export function curlTlsVerificationArgs(options: Pick<HttpAssertionOptions, "resolveIp" | "insecure">): string[] {
-  return options.insecure ?? Boolean(options.resolveIp) ? ["-k"] : [];
+  return options.insecure === true ? ["-k"] : [];
 }
 
 export function parseCurlHttpBodyResult(stdout: string, body: string): { status: number; body: string } {
@@ -96,6 +96,7 @@ export async function readHttpsResponse(url: string, options: HttpsReadOptions =
   try {
     const result = await runAllowFailure([
       "curl",
+      "--disable",
       "-4",
       "-sS",
       "--noproxy",
@@ -159,6 +160,7 @@ export async function waitForHttpStatusResolved(
   while (Date.now() < deadline) {
     const result = await runAllowFailure([
       "curl",
+      "--disable",
       "-4",
       "-sS",
       "--noproxy",
@@ -215,14 +217,14 @@ export async function expectHttpBodyContains(
         const { status, body } = await readHttpsBody(url, { resolveIp, insecure, followRedirects: true });
         lastStatus = String(status || 0);
         lastBody = body;
-        if (body.includes(needle)) {
+        if (status >= 200 && status < 300 && body.includes(needle)) {
           return;
         }
       } else {
         const { response, body } = await fetchTextWithTimeout(url, { redirect: "follow" });
         lastStatus = String(response.status);
         lastBody = body;
-        if (body.includes(needle)) {
+        if (response.ok && body.includes(needle)) {
           return;
         }
       }

@@ -12,7 +12,8 @@ on:
         description: Optional scenario filter (smoke or full)
         required: false
         default: ""
-        type: string
+        type: choice
+        options: ["", smoke, full]
   workflow_call:
     inputs:
       keep_on_failure:
@@ -75,7 +76,20 @@ permissions:
   contents: read
 
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Validate selected scenarios
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          case "$ONLY" in
+            ""|smoke|full) ;;
+            *) echo "Expected smoke, full or no filter" >&2; exit 1 ;;
+          esac
+
   smoke:
+    needs: validate
     name: smoke
     runs-on: ubuntu-24.04
     strategy:
@@ -86,7 +100,7 @@ jobs:
     if: ${{ inputs.only == '' || inputs.only == 'smoke' }}
     concurrency:
       group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-smoke-${{ matrix.ubuntu }}
-      cancel-in-progress: ${{ inputs.release_preflight == true }}
+      cancel-in-progress: false
     env:
       HCLOUD_IMAGE: ubuntu-${{ matrix.ubuntu }}
       HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
@@ -150,6 +164,7 @@ jobs:
           if-no-files-found: warn
 
   post_smoke:
+    needs: validate
     name: post-smoke
     runs-on: ubuntu-24.04
     strategy:
@@ -162,7 +177,7 @@ jobs:
     if: ${{ inputs.only == '' || inputs.only == 'full' }}
     concurrency:
       group: terrarium-integration-${{ github.workflow }}-${{ github.ref }}-post-smoke-${{ matrix.ubuntu }}
-      cancel-in-progress: ${{ inputs.release_preflight == true }}
+      cancel-in-progress: false
     env:
       HCLOUD_IMAGE: ubuntu-${{ matrix.ubuntu }}
       HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}

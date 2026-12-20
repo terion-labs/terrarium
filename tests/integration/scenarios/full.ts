@@ -9,7 +9,8 @@ import {
   installTerrarium,
   preparePartitionTarget,
   provisionHost,
-  uploadSecretFile
+  uploadSecretFile,
+  verifyManagementSurfaces
 } from "./common";
 
 function shellArg(value: string): string {
@@ -396,115 +397,141 @@ timeout 60s bash -lc ${shellArg(
   await host.exec(`bash -lc ${shellArg(script)}`);
 }
 
-/** Runs the exhaustive manual/release-preflight coverage beyond the smoke baseline. */
-export async function runFullSuite(context: IntegrationContext): Promise<void> {
-  const sshKeyId = await context.registerHetznerKey(`terrarium-full-${context.config.slug}`);
-  const fileHost = await provisionHost(context, { label: "full-file", withVolume: false }, sshKeyId);
+async function prepareFileHost(context: IntegrationContext, fileHost: ManagedHost) {
   const fileSsh = context.ssh(fileHost);
   const rootDomain = context.publicDns.rootDomain(fileHost.server.ipv4);
-  let partitionHost: ManagedHost | undefined;
-  let releasedFullHosts = false;
+  const composeRouteLabels = [`https://compose-${context.config.slug}.${rootDomain}@auth:agents,admins`];
+  const routeCallbackUris = expectedRouteAuthRedirectUris(composeRouteLabels);
+  const externalFixture = await context.provisionExternalOidcFixture(
+    `${context.config.slug}-full`,
+    fileHost.domains,
+    "terrarium-admins",
+    routeCallbackUris
+  );
 
+  await context.publicDns.waitForHosts(
+    [fileHost.domains.manage, fileHost.domains.proxy, fileHost.domains.lxd, fileHost.domains.auth],
+    fileHost.server.ipv4
+  );
+
+  await installTerrarium(context, fileHost, {
+    idpMode: "oidc",
+    storageMode: "file",
+    storageSize: "32G",
+    oidcIssuer: context.externalOidcIssuer,
+    oidcClientId: externalFixture.clientId,
+    oidcClientSecret: externalFixture.clientSecret,
+    lxdOidcClientId: externalFixture.lxdClientId,
+    lxdOidcClientSecret: externalFixture.lxdClientSecret,
+    adminGroup: externalFixture.adminGroup
+  });
+
+  await verifySharedCifsStorage(context, fileSsh);
+
+  return { externalFixture, composeRouteLabels };
+}
+
+async function installPartitionHost(context: IntegrationContext, partitionHost: ManagedHost) {
+  const partitionSsh = context.ssh(partitionHost);
+  await context.publicDns.waitForHosts(
+    [partitionHost.domains.manage, partitionHost.domains.proxy, partitionHost.domains.lxd, partitionHost.domains.auth],
+    partitionHost.server.ipv4
+  );
+
+  await preparePartitionTarget(partitionSsh, partitionHost.volume?.linuxDevice || "/dev/sdb");
+  await installTerrarium(context, partitionHost, {
+    idpMode: "local",
+    storageMode: "partition",
+    storageSource: "auto",
+    storageSize: "32G"
+  });
+}
+
+export async function verifyRejectedCredentials(
+  ssh: Pick<ReturnType<IntegrationContext["ssh"]>, "exec" | "execAllowFailure">,
+  provider: "S3" | "OIDC",
+  command: string
+): Promise<void> {
+  const fingerprint = "set -e; terrariumctl config export >/dev/null; trap 'rm -f /etc/terrarium/config.yaml' EXIT; sha256sum /etc/terrarium/config.yaml";
+  const before = await ssh.exec(fingerprint);
+  const { exitCode, stdout, stderr } = await ssh.execAllowFailure(command);
+  const rejection = provider === "S3"
+    ? /InvalidAccessKeyId|SignatureDoesNotMatch|AccessDenied|Forbidden|\(403\)/i
+    : /invalid_client|client authentication failed|invalid client|client secret|unauthorized client|OIDC token probe failed with HTTP (401|403)/i;
+  if (exitCode !== 1 || !rejection.test(`${stdout}\n${stderr}`)) {
+    throw new Error(`expected an explicit ${provider} credential rejection, received exit ${exitCode}`);
+  }
+  if (!before.trim() || before !== await ssh.exec(fingerprint)) {
+    throw new Error(`${provider} credential rejection changed the saved configuration`);
+  }
+}
+
+async function verifyFileHost(
+  context: IntegrationContext,
+  fileHost: ManagedHost,
+  { externalFixture, composeRouteLabels }: Awaited<ReturnType<typeof prepareFileHost>>
+) {
+  const fileSsh = context.ssh(fileHost);
+  await context.publicDns.waitForHosts(
+    [fileHost.domains.manage, fileHost.domains.proxy, fileHost.domains.lxd, fileHost.domains.auth],
+    fileHost.server.ipv4
+  );
+
+  await createHttpFixtureContainer(
+    fileSsh,
+    `compose-${context.config.slug}`,
+    composeRouteLabels,
+    "compose-ok"
+  );
+
+  const composeInstance = `compose-${context.config.slug}`;
+  const restoredComposeInstance = `${composeInstance}-restored`;
+  const restoreSnapshotName = `full-as-new-${Date.now()}`;
+  await fileSsh.exec(`zfs snapshot -r ${shellArg(`terrarium/containers/${composeInstance}@${restoreSnapshotName}`)}`);
+  await fileSsh.exec("apt-get update && apt-get install -y expect");
+  await restoreAsNewAndWait(fileSsh, composeInstance, restoredComposeInstance, restoreSnapshotName);
+  await startLxdInstanceAndWait(fileSsh, restoredComposeInstance);
+  await expectRemoteContains(fileSsh, `lxc exec ${shellArg(restoredComposeInstance)} -- cat /srv/www/index.html`, "compose-ok");
+
+  const s3SecretPath = "/root/terrarium-full-s3-secret";
+  await uploadSecretFile(fileSsh, s3SecretPath, context.config.s3SecretKey);
+  await fileSsh.exec(
+    `trap "rm -f ${shellArg(s3SecretPath)}" EXIT && terrariumctl set s3 --enable --s3-endpoint ${shellArg(context.config.s3Endpoint)} --s3-bucket ${shellArg(
+      context.config.s3Bucket
+    )} --s3-region ${shellArg(context.config.s3Region)} --s3-prefix ${shellArg(
+      `terrarium/${context.config.slug}/full`
+    )} --s3-access-key ${shellArg(context.config.s3AccessKey)} --s3-secret-key-file ${shellArg(s3SecretPath)}`
+  );
+  await verifyRejectedCredentials(fileSsh, "S3",
+    "terrariumctl set s3 --enable --s3-access-key bad --s3-secret-key bad"
+  );
+  await fileSsh.exec("terrariumctl set s3 --enable");
+  await verifyRejectedCredentials(fileSsh, "OIDC",
+    `terrariumctl set idp oidc --provider ${shellArg(context.config.idpProvider)} --oidc ${shellArg(context.externalOidcIssuer)} --oidc-client ${shellArg(externalFixture.clientId)} --oidc-secret bad --admin-group terrarium-admins`
+  );
+  await verifyManagementSurfaces(context, fileHost, externalFixture.adminUser);
+}
+
+/** Only start the cluster after both storage hosts have been released. */
+export async function runFullSuite(context: IntegrationContext, phases = {
+  provisionHost, prepareFileHost, installPartitionHost, verifyFileHost, verifyTerrariumCluster
+}): Promise<void> {
+  const key = await context.registerHetznerKey(`terrarium-full-${context.config.slug}`);
+  const file = await phases.provisionHost(context, { label: "full-file", withVolume: false }, key);
+  const active = [file];
   try {
-    const composeRouteLabels = [`https://compose-${context.config.slug}.${rootDomain}@auth:agents,admins`];
-    const routeCallbackUris = expectedRouteAuthRedirectUris(composeRouteLabels);
-    const externalFixture = await context.provisionExternalOidcFixture(
-      `${context.config.slug}-full`,
-      fileHost.domains,
-      "terrarium-admins",
-      routeCallbackUris
-    );
-
-    await context.publicDns.waitForHosts(
-      [fileHost.domains.manage, fileHost.domains.proxy, fileHost.domains.lxd, fileHost.domains.auth],
-      fileHost.server.ipv4
-    );
-
-    await installTerrarium(context, fileHost, {
-      idpMode: "oidc",
-      storageMode: "file",
-      storageSize: "32G",
-      oidcIssuer: context.externalOidcIssuer,
-      oidcClientId: externalFixture.clientId,
-      oidcClientSecret: externalFixture.clientSecret,
-      lxdOidcClientId: externalFixture.lxdClientId,
-      lxdOidcClientSecret: externalFixture.lxdClientSecret,
-      adminGroup: externalFixture.adminGroup
-    });
-
-    await verifySharedCifsStorage(context, fileSsh);
-
-    partitionHost = await provisionHost(context, { label: "full-partition", withVolume: true }, sshKeyId);
-    const partitionSsh = context.ssh(partitionHost);
-    await context.publicDns.waitForHosts(
-      [partitionHost.domains.manage, partitionHost.domains.proxy, partitionHost.domains.lxd, partitionHost.domains.auth],
-      partitionHost.server.ipv4
-    );
-
-    await preparePartitionTarget(partitionSsh, partitionHost.volume?.linuxDevice || "/dev/sdb");
-    await installTerrarium(context, partitionHost, {
-      idpMode: "local",
-      storageMode: "partition",
-      storageSource: "auto",
-      storageSize: "32G"
-    });
-
-    await context.publicDns.waitForHosts(
-      [fileHost.domains.manage, fileHost.domains.proxy, fileHost.domains.lxd, fileHost.domains.auth],
-      fileHost.server.ipv4
-    );
-
-    await createHttpFixtureContainer(
-      fileSsh,
-      `compose-${context.config.slug}`,
-      composeRouteLabels,
-      "compose-ok"
-    );
-
-    const composeInstance = `compose-${context.config.slug}`;
-    const restoredComposeInstance = `${composeInstance}-restored`;
-    const restoreSnapshotName = `full-as-new-${Date.now()}`;
-    await fileSsh.exec(`zfs snapshot -r ${shellArg(`terrarium/containers/${composeInstance}@${restoreSnapshotName}`)}`);
-    await fileSsh.exec("apt-get update && apt-get install -y expect");
-    await restoreAsNewAndWait(fileSsh, composeInstance, restoredComposeInstance, restoreSnapshotName);
-    await startLxdInstanceAndWait(fileSsh, restoredComposeInstance);
-    await expectRemoteContains(fileSsh, `lxc exec ${shellArg(restoredComposeInstance)} -- cat /srv/www/index.html`, "compose-ok");
-
-    const s3SecretPath = "/root/terrarium-full-s3-secret";
-    await uploadSecretFile(fileSsh, s3SecretPath, context.config.s3SecretKey);
-    await fileSsh.exec(
-      `trap "rm -f ${shellArg(s3SecretPath)}" EXIT && terrariumctl set s3 --enable --s3-endpoint ${shellArg(context.config.s3Endpoint)} --s3-bucket ${shellArg(
-        context.config.s3Bucket
-      )} --s3-region ${shellArg(context.config.s3Region)} --s3-prefix ${shellArg(
-        `terrarium/${context.config.slug}/full`
-      )} --s3-access-key ${shellArg(context.config.s3AccessKey)} --s3-secret-key-file ${shellArg(s3SecretPath)}`
-    );
-    const badS3 = await fileSsh.execAllowFailure(
-      `terrariumctl set s3 --enable --s3-endpoint ${shellArg(context.config.s3Endpoint)} --s3-bucket ${shellArg(
-        context.config.s3Bucket
-      )} --s3-region ${shellArg(context.config.s3Region)} --s3-prefix ${shellArg(`terrarium/${context.config.slug}/full`)} --s3-access-key bad --s3-secret-key bad`
-    );
-    if (badS3.exitCode === 0) {
-      throw new Error("expected bad S3 credentials to fail");
+    const fixture = await phases.prepareFileHost(context, file);
+    const partition = await phases.provisionHost(context, { label: "full-partition", withVolume: true }, key);
+    active.push(partition);
+    await phases.installPartitionHost(context, partition);
+    await phases.verifyFileHost(context, file, fixture);
+    while (active.length) {
+      await context.releaseHetznerHost(active[0]!);
+      active.shift();
     }
-    const badOidc = await fileSsh.execAllowFailure(
-      `terrariumctl set idp oidc --provider ${shellArg(context.config.idpProvider)} --oidc ${shellArg(context.externalOidcIssuer)} --oidc-client bad --oidc-secret bad --admin-group terrarium-admins`
-    );
-    if (badOidc.exitCode === 0) {
-      throw new Error("expected bad OIDC credentials to fail");
-    }
-
-    await context.releaseHetznerHost(fileHost);
-    if (partitionHost) {
-      await context.releaseHetznerHost(partitionHost);
-    }
-    releasedFullHosts = true;
-
-    await verifyTerrariumCluster(context, sshKeyId);
   } catch (error) {
-    if (!releasedFullHosts) {
-      await captureFailureArtifacts(context, [fileHost, partitionHost].filter((host): host is ManagedHost => Boolean(host)));
-    }
+    await captureFailureArtifacts(context, active);
     throw error;
   }
+  await phases.verifyTerrariumCluster(context, key);
 }

@@ -378,7 +378,7 @@ export class IntegrationContext {
       try {
         await this.runCleanupStep(step);
         this.removeCleanupStep(step);
-      } catch (error) {
+      } catch {
         failures.push(describeCleanupStep(step));
       }
     }
@@ -386,18 +386,21 @@ export class IntegrationContext {
     for (const task of this.cleanupTasks) {
       try {
         await task();
-      } catch (error) {
+      } catch {
         failures.push("custom cleanup task");
       }
     }
     if (failures.length > 0) {
-      this.logger.warn(`cleanup completed with ${failures.length} failures:\n${failures.join("\n")}`);
+      const message = `cleanup failed for ${failures.length} resources or tasks:\n${failures.join("\n")}`;
+      this.logger.error(message);
+      throw new Error(message);
     }
   }
 
   private async runCleanupStep(step: CleanupStep): Promise<void> {
     if (step.provider === "hetzner" && step.resourceType === "server") {
       await this.hetzner.deleteServer(step.resource.id);
+      await this.hetzner.waitForServerDeleted(step.resource.id);
       return;
     }
     if (step.provider === "hetzner" && step.resourceType === "volume") {
@@ -471,11 +474,6 @@ export class IntegrationContext {
   }
 
   async withScenario(name: string, runScenario: () => Promise<void>): Promise<void> {
-    if (this.config.only.size > 0 && !this.config.only.has(name)) {
-      this.logger.info(`skip scenario ${name} because it is not in --only`);
-      return;
-    }
-
     const result: ScenarioResult = {
       name,
       startedAt: new Date().toISOString(),
@@ -484,6 +482,7 @@ export class IntegrationContext {
       notes: []
     };
     this.results.push(result);
+    this.logger.info(`scenario ${name} started`);
     try {
       await runScenario();
       result.success = true;
