@@ -23,7 +23,11 @@ await withBackupLock(async () => {
 });
 
 const zfs = (...args: string[]) => checkedCommand(["zfs", ...args]);
-const config = { terrarium_enable_s3: true, terrarium_s3_bucket: "recovery-fixture" };
+const config = {
+  terrarium_enable_s3: true,
+  terrarium_s3_endpoint: "http://127.0.0.1:1",
+  terrarium_s3_bucket: "recovery-fixture"
+};
 const guest = "demo";
 const parts = instanceComponents(pool, "virtual-machine", guest);
 const metadata = parts[0]!.dataset;

@@ -44,7 +44,8 @@ export class MissingBackup extends Error {}
 // Recognize only the error-code field, never a number elsewhere in the message.
 function s3Code(result: { stderr: string; exitCode: number }) {
   const raw = result.stderr.trim();
-  const code = /^An error occurred \(([^)]+)\) when calling /m.exec(raw)?.[1] ?? raw;
+  // The pinned v2 CLI prefixes service errors. Older releases print only the diagnostic.
+  const code = /^(?:aws: \[ERROR\]: )?An error occurred \(([A-Za-z0-9]+)\) when calling /m.exec(raw)?.[1] ?? "";
   return [
     "NoSuchKey",
     "NotFound",
@@ -53,6 +54,10 @@ function s3Code(result: { stderr: string; exitCode: number }) {
     "412",
     "AccessDenied",
     "NoSuchBucket",
+    "InvalidAccessKeyId",
+    "NotImplemented",
+    "InvalidRequest",
+    "ConditionalRequestConflict",
     "ExpiredToken",
     "SlowDown",
     "SignatureDoesNotMatch",
