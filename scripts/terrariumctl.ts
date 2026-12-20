@@ -96,8 +96,10 @@ cli
     });
   });
 
-cli.command("reconfigure", "Re-run the Ansible reconciliation with the installed binary").action(async () => {
-  await reconfigureCmd();
+cli.command("reconfigure", "Re-run the Ansible reconciliation with the installed binary")
+  .option("--skip-hardening", "Keep the current SSH and host hardening settings")
+  .action(async (options) => {
+  await reconfigureCmd({ applyHardening: !options.skipHardening });
 });
 
 cli
@@ -582,8 +584,9 @@ async function main(): Promise<void> {
     cli.parse(argv, { run: false });
     await cli.runMatchedCommand();
   } catch (error) {
-    console.error(chalk.red(`${PREFIX}: ${String(error).replace(/^Error: /, "")}`));
-    process.exit(1);
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(chalk.red(message.startsWith(PREFIX + ":") ? message : `${PREFIX}: ${message}`));
+    process.exitCode = 1;
   }
 }
 

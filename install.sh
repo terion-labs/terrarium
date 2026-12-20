@@ -201,8 +201,10 @@ build_from_source() {
   ensure_bun
   (
     cd "${build_dir}/repo"
-    /opt/bun/bin/bun install --frozen-lockfile || /opt/bun/bin/bun install --no-progress
+    /opt/bun/bin/bun install --frozen-lockfile
     /opt/bun/bin/bun scripts/build.ts
+    apt-get -o DPkg::Lock::Timeout=900 install -y python3-venv
+    /opt/bun/bin/bun scripts/wheelhouse.ts
   )
   run_terrariumctl_install "${build_dir}/repo" "${build_dir}/repo/dist/terrariumctl" "${source_ref}" "${FORWARD_ARGS[@]}"
 }

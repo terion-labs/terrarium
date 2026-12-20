@@ -18,6 +18,14 @@ terrariumctl update
 
 That refreshes the installed Terrarium release under `/opt/terrarium`, installs any updated Ansible collection requirements, and reapplies the saved configuration without asking the initial install questions again. If you run the interactive installer on a host that already has `/etc/terrarium/config.yaml`, it will ask whether you want to update the existing installation or intentionally reinstall from scratch.
 
+## Upgrade recovery
+
+Use the new release's verified `install.sh --update` when upgrading from 0.0.40. Its older installed updater replaces files before checking the runtime. The new updater prepares a sibling directory, checks the executable and offline Python dependencies, installs collections, then checks the playbook with your saved configuration. The switch requires a filesystem that supports Linux atomic exchange.
+
+The updater retains the previous tree and CLI in the release directory printed after the switch. Budget space for both versions. Keep directories referenced by the active or previous symlinks. A failed reconciliation restores the previous code. Check service, database and configuration changes separately before retrying. Keep a tested off-host backup.
+
+An interrupted update blocks the next run. Inspect `/opt/.terrarium-updates/pending/activation.json` and confirm the recorded process has exited. Compare `readlink -f /opt/terrarium` with the recorded candidate. During preparation the installed tree stays active. After a switch, verify the CLI against the active tree and check for partial database migrations before reconfiguring. Preserve the entire release directory. Move the pending directory aside only after confirming the installation and its CLI are consistent.
+
 ## The Main Reconfiguration Commands
 
 Here are the commands you'll use to change how Terrarium behaves:

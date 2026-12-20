@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
-  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -9,23 +8,18 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  readlinkSync,
-  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { runText } from "../lib/common";
-import {
-  TERRARIUM_ANSIBLE_GALAXY,
-  TERRARIUM_ANSIBLE_PIP_PACKAGES,
-  TERRARIUM_ANSIBLE_PYTHON,
-  TERRARIUM_ANSIBLE_VENV,
-  TERRARIUM_ANSIBLE_WHEELHOUSE
-} from "./ansible-runtime";
-import { reconfigureCmd } from "./system";
+import { runText, runInteractive } from "../lib/common";
+import { TERRARIUM_ANSIBLE_PIP_PACKAGES } from "./ansible-runtime";
+import { activateRelease } from "./activation";
+import { readConfigDocument } from "../lib/config-store";
+import { CONFIG_PATH } from "./context";
+import { parse } from "yaml";
 
 const PREFIX = "terrariumctl update";
 const REPO_DIR = process.env.TERRARIUM_REPO_DIR ?? "/opt/terrarium";
@@ -87,16 +81,15 @@ function syncTree(sourceDir: string, targetDir: string): void {
     throw new Error(`Terrarium bundle is missing dist/terrariumctl: ${sourceDir}`);
   }
 
-  rmSync(targetDir, { recursive: true, force: true });
+  if (existsSync(targetDir)) throw new Error("Candidate path already exists");
   mkdirSync(targetDir, { recursive: true });
-  cpSync(sourceDir, targetDir, {
-    recursive: true,
-    force: true,
-    filter: (source) => {
-      const base = source.split("/").at(-1) ?? "";
-      return ![".git", "node_modules"].includes(base);
-    }
-  });
+  for (const item of ["ansible", "dist", "ansible-wheelhouse", "runtime.json"]) {
+    if (!existsSync(join(sourceDir, item))) continue;
+    cpSync(join(sourceDir, item), join(targetDir, item), {
+      recursive: true,
+      filter: source => source.split("/").at(-1) !== ".ansible"
+    });
+  }
   chmodSync(join(targetDir, "dist", "terrariumctl"), 0o755);
 }
 
@@ -186,24 +179,21 @@ async function downloadReleaseBundle(ref: string): Promise<string> {
   }
 }
 
-async function syncSourceCheckout(ref: string): Promise<void> {
-  if (!existsSync(join(REPO_DIR, ".git"))) {
-    throw new Error("source update requires an existing git checkout in /opt/terrarium; use install.sh --update for release-bundle installs");
-  }
-  await runText(["git", "-C", REPO_DIR, "fetch", "--tags", "origin"], PREFIX);
-  await runText(["git", "-C", REPO_DIR, "checkout", ref], PREFIX);
-  await runText(["git", "-C", REPO_DIR, "pull", "--ff-only", "origin", ref], PREFIX);
+async function buildSourceCheckout(ref: string, target: string) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(ref)) throw new Error("Invalid source branch");
+  await runText(["git", "clone", "--depth", "1", "--branch", ref, "--", REPO_URL, target], PREFIX);
   const bun = existsSync("/opt/bun/bin/bun") ? "/opt/bun/bin/bun" : "bun";
-  await runText([bun, "install", "--frozen-lockfile"], PREFIX, { cwd: REPO_DIR });
-  await runText([bun, "scripts/build.ts"], PREFIX, { cwd: REPO_DIR });
+  await runText([bun, "install", "--frozen-lockfile"], PREFIX, { cwd: target });
+  await runText([bun, "scripts/build.ts"], PREFIX, { cwd: target });
+  await runText([bun, "scripts/wheelhouse.ts"], PREFIX, { cwd: target });
 }
 
-async function installAnsibleCollections(): Promise<void> {
+async function installAnsibleCollections(root: string): Promise<void> {
   let lastOutput = "";
   for (let attempt = 1; attempt <= ANSIBLE_GALAXY_ATTEMPTS; attempt += 1) {
     const result = Bun.spawn({
-      cmd: [TERRARIUM_ANSIBLE_GALAXY, "collection", "install", "-r", "requirements.yml"],
-      cwd: join(REPO_DIR, "ansible"),
+      cmd: [join(root, "ansible-venv/bin/ansible-galaxy"), "collection", "install", "-p", ".ansible/collections", "-r", "requirements.yml"],
+      cwd: join(root, "ansible"),
       stdout: "pipe",
       stderr: "pipe"
     });
@@ -242,75 +232,77 @@ async function ensureUpdateDependencies(): Promise<void> {
   await runText(["gh", "attestation", "verify", "--help"], PREFIX);
 }
 
-async function ensureAnsibleRuntime(): Promise<void> {
-  if (!existsSync(TERRARIUM_ANSIBLE_WHEELHOUSE) || !readdirSync(TERRARIUM_ANSIBLE_WHEELHOUSE).some((name) => name.endsWith(".whl"))) {
-    throw new Error(`Terrarium release bundle is missing the vendored Ansible wheelhouse: ${TERRARIUM_ANSIBLE_WHEELHOUSE}`);
+export async function prepareCandidate(source: string, target: string, config: string, run = runText, collections = installAnsibleCollections) {
+  syncTree(source, target);
+  const wheels = join(target, "ansible-wheelhouse");
+  const venv = join(target, "ansible-venv");
+  const python = join(venv, "bin/python");
+  const cwd = join(target, "ansible");
+  if (!existsSync(wheels) || !readdirSync(wheels).some(name => name.endsWith(".whl"))) {
+    throw new Error("Missing vendored Ansible wheelhouse. Rebuild the bundle before updating.");
   }
-  await runText(["python3", "-m", "venv", TERRARIUM_ANSIBLE_VENV], PREFIX);
-  await runText(
-    [TERRARIUM_ANSIBLE_PYTHON, "-m", "pip", "install", "--no-index", "--find-links", TERRARIUM_ANSIBLE_WHEELHOUSE, ...TERRARIUM_ANSIBLE_PIP_PACKAGES],
-    PREFIX
-  );
-}
-
-function trmAliasIsManaged(): boolean {
-  if (!existsSync(TRM_ALIAS)) {
-    return true;
+  const parsed = parse(config);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid saved configuration");
+  const manifest = join(target, "runtime.json");
+  let packages = TERRARIUM_ANSIBLE_PIP_PACKAGES;
+  if (existsSync(manifest)) {
+    const metadata = JSON.parse(readFileSync(manifest, "utf8"));
+    if (metadata.arch !== process.arch || !Array.isArray(metadata.packages) ||
+        metadata.packages.length !== 2 ||
+        !/^ansible==[0-9]+[.][0-9]+[.][0-9]+$/.test(metadata.packages[0]) ||
+        !/^passlib==[0-9]+[.][0-9]+[.][0-9]+$/.test(metadata.packages[1])) {
+      throw new Error("Invalid runtime metadata or wrong architecture");
+    }
+    packages = metadata.packages;
   }
+  await run([join(target, "dist/terrariumctl"), "--version"], PREFIX);
+  await run(["python3", "-m", "venv", venv], PREFIX);
+  await run([python, "-m", "pip", "install", "--no-index", "--find-links", wheels, ...packages], PREFIX);
+  await run([python, "-m", "pip", "check"], PREFIX);
+  await collections(target);
+  const vars = join(target, ".saved-vars.yaml");
   try {
-    return lstatSync(TRM_ALIAS).isSymbolicLink() && readlinkSync(TRM_ALIAS) === INSTALLED_CLI;
-  } catch {
-    return false;
-  }
-}
-
-function installCompiledCli(): void {
-  const source = join(REPO_DIR, "dist", "terrariumctl");
-  const staged = `${INSTALLED_CLI}.new-${process.pid}`;
-  copyFileSync(source, staged);
-  chmodSync(staged, 0o755);
-  renameSync(staged, INSTALLED_CLI);
-  if (trmAliasIsManaged()) {
-    rmSync(TRM_ALIAS, { force: true });
-    symlinkSync(INSTALLED_CLI, TRM_ALIAS);
-  }
+    writeFileSync(vars, config, { flag: "wx", mode: 0o600 });
+    await run([join(venv, "bin/ansible-playbook"), "-i", "inventory.ini", "site.yml", "--syntax-check", "-e", "@" + vars], PREFIX, { cwd });
+  } finally { rmSync(vars, { force: true }); }
 }
 
 export async function updateCmd(options: UpdateOptions = {}): Promise<void> {
   requireRoot();
-  await ensureUpdateDependencies();
-
+  const config = readConfigDocument(CONFIG_PATH, PREFIX);
   const requestedRef = options.ref ?? "";
-  const sourcePath = localSourcePath(REPO_URL);
-  let downloadedBundle = "";
-
+  let temporary = "";
   try {
-    if (BUNDLE_DIR && existsSync(join(BUNDLE_DIR, "ansible", "site.yml"))) {
-      console.log(`${PREFIX}: installing Terrarium release bundle into ${REPO_DIR}`);
-      syncTree(BUNDLE_DIR, REPO_DIR);
-    } else if (sourcePath && existsSync(join(sourcePath, "ansible", "site.yml"))) {
-      console.log(`${PREFIX}: syncing local Terrarium source from ${sourcePath}`);
-      syncTree(sourcePath, REPO_DIR);
-    } else if (requestedRef && !isReleaseRef(requestedRef)) {
-      await syncSourceCheckout(requestedRef);
-    } else {
-      downloadedBundle = await downloadReleaseBundle(requestedRef);
-      console.log(`${PREFIX}: installing Terrarium release bundle into ${REPO_DIR}`);
-      syncTree(downloadedBundle, REPO_DIR);
+    let source = BUNDLE_DIR || localSourcePath(REPO_URL);
+    await ensureUpdateDependencies();
+    if (!source && requestedRef && !isReleaseRef(requestedRef)) {
+      temporary = mkdtempSync(join(tmpdir(), "terrarium-build-"));
+      source = join(temporary, "repo");
+      await buildSourceCheckout(requestedRef, source);
+    } else if (!source) {
+      source = temporary = await downloadReleaseBundle(requestedRef);
     }
-
-    await ensureAnsibleRuntime();
-    await installAnsibleCollections();
-
-    if (options.reconfigure !== false) {
-      await reconfigureCmd({ applyHardening: false });
-    } else {
-      installCompiledCli();
-      await runText([INSTALLED_CLI, "completion", "all", "install"], PREFIX);
-    }
+    const previous = await activateRelease({
+      root: REPO_DIR, cli: INSTALLED_CLI,
+      prepare: async (candidate) => {
+        await prepareCandidate(source, candidate, config);
+        if (readConfigDocument(CONFIG_PATH, PREFIX) !== config) {
+          throw new Error("Configuration changed during preparation. Restart the update.");
+        }
+      },
+      apply: async () => {
+        if (options.reconfigure !== false) {
+          await runInteractive([INSTALLED_CLI, "reconfigure", "--skip-hardening"], PREFIX);
+        } else {
+          await runText([INSTALLED_CLI, "completion", "all", "install"], PREFIX);
+        }
+        if (!existsSync(TRM_ALIAS) && !lstatSync(TRM_ALIAS, { throwIfNoEntry: false })) {
+          symlinkSync(INSTALLED_CLI, TRM_ALIAS);
+        }
+      }
+    });
+    console.log(`${PREFIX}: previous installation retained at ${previous}`);
   } finally {
-    if (downloadedBundle) {
-      rmSync(downloadedBundle, { recursive: true, force: true });
-    }
+    if (temporary) rmSync(temporary, { recursive: true, force: true });
   }
 }

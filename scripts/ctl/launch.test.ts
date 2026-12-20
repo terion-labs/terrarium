@@ -249,8 +249,8 @@ describe("terrariumctl launch", () => {
 
       const stderr = new TextDecoder().decode(result.stderr);
       expect(result.exitCode).toBe(1);
-      expect(stderr).toContain("command failed");
-      expect(stderr).toContain("lxc --project default init ubuntu:24.04 secret-fail");
+      expect(stderr).toContain("lxc failed (exit 42)");
+      expect(stderr).not.toContain("--project default init");
       expect(stderr).not.toContain(secret);
       expect(stderr).not.toContain("cloud-init.user-data");
     } finally {
