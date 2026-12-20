@@ -89,6 +89,7 @@ export default defineConfig({
           { text: "Reconfiguration", link: "/operations/reconfiguration" },
           { text: "Clustering", link: "/operations/clustering" },
           { text: "Backups and Restore", link: "/operations/backups-and-restore" },
+          { text: "Temporary Workloads and Previews", link: "/operations/workloads" },
           { text: "Golden Images", link: "/operations/golden-images" }
         ]
       },

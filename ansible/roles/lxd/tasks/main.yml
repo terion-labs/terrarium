@@ -728,3 +728,17 @@
   args:
     executable: /bin/bash
   when: terrarium_lxd_kvm_device.stat.exists
+
+- name: Install member-local workload expiry checks
+  ansible.builtin.copy:
+    src: "terrarium-workload-expiry.{{ item }}"
+    dest: "/etc/systemd/system/terrarium-workload-expiry.{{ item }}"
+    mode: "0644"
+  loop: [service, timer]
+
+- name: Check workload expiry after restart and every minute
+  ansible.builtin.systemd:
+    name: terrarium-workload-expiry.timer
+    enabled: true
+    state: started
+    daemon_reload: true
