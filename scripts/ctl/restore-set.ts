@@ -12,9 +12,9 @@ import { checkedCommand, completeSnapshot, verifyHeldSnapshots, instanceComponen
 import { selectS3Chain, promoteBackupSet, stageBackupSet } from "../lib/s3-backup-sets";
 import { withBackupLock } from "../lib/backup-job";
 import { stageLegacyBackup } from "../terrarium-zfs-reconstruct";
-import { assertNewRestoreTargetIsUnused, checkRestoreTarget, rootPool, volumeIdentity, withStagedRestore } from "../lib/restore-target";
+import { assertNewRestoreTargetIsUnused, checkImportedCopy, checkRestoreTarget, rootPool, volumeIdentity, withStagedRestore } from "../lib/restore-target";
 import { prepareVmGuestIdentity, quarantineVm, sanitizeInstanceHostState, ensureQuarantineAcl } from "../lib/guest-identity";
-import { rewriteBackupYaml, relocateRecoveredStorage } from "../lib/recovery-metadata";
+import { rewriteRecoveredBackupMetadata, relocateRecoveredStorage } from "../lib/recovery-metadata";
 import { prepareRootfsDirectoryForLxdRecover, mountRootfsDatasetForLxdRecover } from "../lib/recovery-rootfs";
 
 type RestoreSet = { components: StorageComponent[]; stagingRoot: string; point: string };
@@ -77,7 +77,7 @@ function storageMountPath(pool: string, type: InstanceType, name: string): strin
   return join(root, pool, type === "virtual-machine" ? "virtual-machines" : "containers", name);
 }
 
-export async function inspectStagedMetadata(staged: RestoreSet, type: InstanceType, source: string, target: string, pool: string, asNew:boolean, drill?:string): Promise<{ architecture: string }> {
+export async function inspectStagedMetadata(staged: RestoreSet, type: InstanceType, source: string, target: string, pool: string, asNew:boolean, drill?:string): Promise<{ architecture: string; restoreId?: string }> {
   const path = join(process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium", "restore", randomUUID());
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const filesystem = staged.components.find((part) => part.role === "filesystem")!.dataset;
@@ -93,15 +93,14 @@ export async function inspectStagedMetadata(staged: RestoreSet, type: InstanceTy
     if (type === "container" && (await runAllowFailure(["zfs", "list", "-H", `${filesystem}/rootfs`])).exitCode !== 0) prepareRootfsDirectoryForLxdRecover(path);
     const host = await vmCapability();
     const destinationPool = record(JSON.parse(await lxcCommand(["query", `/1.0/storage-pools/${encodeURIComponent(pool)}${host.clustered ? `?target=${encodeURIComponent(host.member)}` : ""}`])), "destination pool");
-    writeFileSync(join(path, "backup.yaml"), stringify(relocateRecoveredStorage(metadata, destinationPool, host.member)));
+    const restoreId = asNew && !drill ? randomUUID() : undefined;
+    let rewritten = relocateRecoveredStorage(metadata, destinationPool, host.member);
     if (asNew) {
-      rewriteBackupYaml(path, source, target);
+      rewritten = rewriteRecoveredBackupMetadata(rewritten, source, target, restoreId);
       if (drill) {
-        const rewritten = record(parse(readFileSync(join(path,"backup.yaml"),"utf8")), "drill recovery metadata");
-        writeFileSync(join(path,"backup.yaml"),stringify(isolateDrillMetadata(rewritten,drill)));
+        isolateDrillMetadata(rewritten, drill);
       } else if (type === "virtual-machine") {
         await ensureQuarantineAcl();
-        const rewritten = record(parse(readFileSync(join(path, "backup.yaml"), "utf8")), "recovery metadata");
         const guest = record(rewritten.instance, "recovery instance");
         const config = record(guest.config, "recovery config");
         const devices = record(guest.devices, "recovery devices");
@@ -116,14 +115,13 @@ export async function inspectStagedMetadata(staged: RestoreSet, type: InstanceTy
           saved.push({ name, original: device });
           devices[name] = { ...device, "security.acls": "terrarium-clone-quarantine", "security.acls.default.ingress.action": "drop", "security.acls.default.egress.action": "drop" };
         }
-        config["boot.autostart"] = "false";
         config["user.terrarium.quarantined-nics"] = JSON.stringify(saved);
         guest.config = config;
         guest.devices = devices;
-        writeFileSync(join(path, "backup.yaml"), stringify(rewritten));
       }
     }
-    return { architecture: String(instance.architecture ?? "") };
+    writeFileSync(join(path, "backup.yaml"), stringify(rewritten));
+    return { architecture: String(instance.architecture ?? ""), restoreId };
   } finally {
     await checkedCommand(["umount", path]);
     rmSync(path, { recursive: true });
@@ -185,12 +183,18 @@ async function executeRestore(source:string, target:string, storage:InstanceStor
       console.log(`Prepared ${target} (${type}) from ${staged.point} in LXD pool ${pool}. Select this pool and import the instance in the following LXD recovery dialog.`);
       await runInteractiveChecked([process.env.TERRARIUM_LXD_BIN ?? "/snap/bin/lxd", "recover"]);
       const imported = await readInstance(target);
-      if (imported.type !== type) throw new Error(`Recovered ${target} has the wrong instance type`);
+      const expected = { name: target, type, pool, restoreId: metadata.restoreId, member: host.clustered ? host.member : undefined };
+      checkImportedCopy(imported, expected);
       await sanitizeInstanceHostState(target);
       if (type === "virtual-machine") {
         const saved = await quarantineVm(await readInstance(target));
         await prepareVmGuestIdentity(target,false,saved);
       }
+      const prepared = await readInstance(target);
+      checkImportedCopy(prepared, expected);
+      const uuid = imported.config["volatile.uuid"];
+      if (uuid && prepared.config["volatile.uuid"] !== uuid) throw new Error("Recovered instance changed during preparation");
+      await lxcCommand(["config", "unset", target, "user.terrarium.restore-id"]);
     } else {
       await checkedCommand(["zfs","set",`org.terrarium:retained=${target}:${existing.config["volatile.uuid"]}:${before}`,staged.stagingRoot]);
     }

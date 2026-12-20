@@ -37,7 +37,7 @@ Cancelled and failed preflight checks clean unpromoted staging. Once a swap star
 
 A restore-as-new leaves the source intact. Terrarium prepares recovery metadata, opens the native `lxd recover` dialog, and verifies that the selected instance was imported. Select the indicated pool and import the recovered instance. LXD's recovery dialog remains interactive.
 
-Copies lose route labels, static NIC identities, proxies, and host-bound data disks. VM copies boot under an OVN deny-all policy while machine and SSH identities are replaced. Completed cloud-init provisioning is preserved. If identity preparation fails, the copy remains quarantined for inspection. Successful recovery leaves the guest stopped; start it with `lxc start NAME`.
+Terrarium checks a unique restore marker, pool, instance type and stopped state before changing the imported guest. Copies lose route labels, static NIC identities, proxies, host-bound data disks, preview IDs and expiration leases. They have automatic startup disabled. VM copies boot under an OVN deny-all policy while machine and SSH identities are replaced. Completed cloud-init provisioning is preserved. If identity preparation fails, the copy remains quarantined for inspection. Successful recovery leaves the guest stopped; start it with `lxc start NAME`.
 
 Run a local restore on the cluster member that owns the source datasets. Terrarium discovers the physical ZFS root from LXD; the LXD pool label and ZFS pool name may differ.
 
