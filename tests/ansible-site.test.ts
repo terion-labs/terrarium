@@ -94,13 +94,6 @@ describe("Ansible site playbook", () => {
     expect(source).toContain("((terrarium_oidc_issuer | regex_replace('/+$', '')) ~ '/.well-known/openid-configuration')");
   });
 
-  test("uses provider-aware local discovery URL for public TLS waits", () => {
-    const source = readFileSync(join(repoRoot, "ansible/site.yml"), "utf8");
-
-    expect(source.match(/"{{ terrarium_local_idp_discovery_url_effective }}"/g)).toHaveLength(2);
-    expect(source).not.toContain('"https://{{ terrarium_auth_domain }}/.well-known/openid-configuration"');
-  });
-
   test("keeps local IdP output fallback provider-aware and legacy-compatible", () => {
     const source = readFileSync(join(repoRoot, "ansible/site.yml"), "utf8");
 

@@ -13,9 +13,7 @@ import {
   collectExistingProxyBackendDevices,
   findStaleExistingProxyBackendDevices,
   formatRouteAuthReadinessError,
-  isZitadelNoChangesResponse,
   parseProxyListenPort,
-  parseZitadelHttpOutput,
   planProxyBackendEntries,
   validateProxyLabel
 } from "../scripts/terrarium-traefik-sync";
@@ -68,13 +66,6 @@ function profileByGroups(profiles: ReturnType<typeof buildRouteAuthProfiles>["pr
 }
 
 describe("terrarium route auth generation", () => {
-  test("parses ZITADEL API bodies separately from curl's status trailer", () => {
-    expect(parseZitadelHttpOutput('{"error":"bad request"}\n__terrarium_http_status__:400')).toEqual({
-      status: 400,
-      body: '{"error":"bad request"}'
-    });
-  });
-
   test("reads local ZITADEL bootstrap material from the managed LXD instance", () => {
     const source = readFileSync(join(repoRoot, "scripts/terrarium-traefik-sync.ts"), "utf8");
 
@@ -93,16 +84,6 @@ describe("terrarium route auth generation", () => {
     expect(acme(dns).httpChallenge).toBeUndefined();
     expect(dns.entryPoints["tcp-9000"].address).toBe(":9000/tcp");
     expect(dns.entryPoints.bootstrapweb.address).toBe("127.0.0.1:18080");
-  });
-
-  test("treats ZITADEL no-op updates as successful idempotent responses", () => {
-    expect(
-      isZitadelNoChangesResponse(
-        400,
-        '{"code":9,"message":"No changes (COMMAND-1m88i)","details":[{"id":"COMMAND-1m88i","message":"No changes"}]}'
-      )
-    ).toBe(true);
-    expect(isZitadelNoChangesResponse(400, '{"code":3,"message":"invalid argument"}')).toBe(false);
   });
 
   test("creates path-aware oauth2-proxy profiles and rejects conflicting path policies", () => {
@@ -213,6 +194,19 @@ describe("terrarium route auth generation", () => {
     expect(profileConfigs[adminProfile.containerName]).not.toContain(`cookie_name = "__Host-terrarium_route_${signedInProfile.containerName.replace(/^route-/, "")}"`);
   });
 
+  test("bind-mounted credentials and trust revisions drive idempotent Compose retries", () => {
+    const config = { ...routeAuthConfig, terrarium_idp_mode: "local" };
+    const { profiles } = buildRouteAuthProfiles([container("app", "https://app.example.test:8080@auth")], config);
+    const render = (secret: string, trust: string) =>
+      buildRouteAuthComposeArtifacts(config, profiles, "routes-client", secret, "0123456789abcdef", trust).composeYaml;
+    const first = render("private-secret", "bootstrap");
+    expect(first).not.toContain("private-secret");
+    expect(first).toContain("auth.example.test:127.0.0.1");
+    expect(render("private-secret", "bootstrap")).toBe(first);
+    expect(render("rotated-secret", "bootstrap")).not.toBe(first);
+    expect(render("private-secret", "public")).not.toBe(first);
+  });
+
   test("uses a provisioned host group gid for route-auth oauth2-proxy config access", () => {
     const { profiles } = buildRouteAuthProfiles([container("admin", "https://app.example.test:8080/admin@auth:admins")], routeAuthConfig);
     const { composeYaml } = buildRouteAuthComposeArtifacts(
@@ -276,7 +270,7 @@ describe("terrarium route auth generation", () => {
   test("skips ZITADEL-only local route client sync for local Logto", () => {
     const source = readFileSync(join(repoRoot, "scripts/terrarium-traefik-sync.ts"), "utf8");
     const syncStart = source.indexOf("async function syncLocalRoutesClient");
-    const providerGuard = source.indexOf('if (idpProvider !== "zitadel")', syncStart);
+    const providerGuard = source.indexOf("await syncLogtoRouteCallbacks(", syncStart);
     const patRead = source.indexOf("readLocalZitadelPat(config)", syncStart);
 
     expect(providerGuard).toBeGreaterThan(syncStart);

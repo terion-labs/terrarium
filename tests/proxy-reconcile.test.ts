@@ -193,3 +193,10 @@ test("one partial device map gets one read for multiple backends, and missing da
   await expect(planProxySync([partial()], local, config, initial.entries, [], async () =>
     ({ ...ok, stdout: JSON.stringify(partial()) }))).rejects.toThrow("incomplete LXD device inventory");
 });
+
+test("blocks overlaps with management and local provider listeners before firewall publication", async () => {
+  for (const port of [22, 8443, 9090, 3001, 3002, 8082, 8083]) {
+    const guest = instance("app", `tcp://${port}:80`);
+    await expect(planProxySync([guest], local, { ...config, terrarium_idp_mode: "local" }, [], [], unexpected)).rejects.toThrow();
+  }
+});

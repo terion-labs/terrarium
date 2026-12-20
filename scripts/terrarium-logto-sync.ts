@@ -2,6 +2,8 @@ import { chmodSync, existsSync as nodeExistsSync, mkdtempSync, rmSync, writeFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configString, loadConfig, readJsonFile, runAllowFailure, runText, writeIfChanged } from "./lib/common";
+import { resolveLocalIdpOutputsPath, resolveLxdOidcGroupsClaim, resolveLxdOidcScopes, resolveEffectiveIdpProvider } from "./lib/idp-provider";
+import { waitForTrustedHttpsDiscovery } from "./lib/idp-discovery";
 
 const PREFIX = "terrariumctl idp sync";
 const DEFAULT_CONFIG_PATH = process.env.TERRARIUM_CONFIG_PATH ?? "/etc/terrarium/config.yaml";
@@ -93,53 +95,6 @@ $terrarium$;
 
 select app_id, secret from pg_temp.terrarium_logto_management_app_candidates();
 `.trim();
-
-type EffectiveIdpProvider = "zitadel" | "logto" | "generic";
-
-function nonEmptyConfigValue(config: Record<string, unknown>, key: string): string {
-  const value = config[key];
-  if (typeof value === "string") {
-    return value.trim();
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  return "";
-}
-
-function resolveEffectiveIdpProvider(mode: string, explicitProvider = ""): EffectiveIdpProvider {
-  const provider = explicitProvider.trim().toLowerCase();
-  if (provider === "zitadel" || provider === "logto") {
-    return provider;
-  }
-  if (provider) {
-    throw new Error(`invalid IDP provider ${JSON.stringify(explicitProvider)}; expected one of: zitadel, logto`);
-  }
-  return mode.trim().toLowerCase() === "local" ? "zitadel" : "generic";
-}
-
-function resolveLocalIdpOutputsPath(config: Record<string, unknown>): string {
-  return (
-    nonEmptyConfigValue(config, "terrarium_local_idp_outputs_path") ||
-    nonEmptyConfigValue(config, "terrarium_zitadel_outputs_path") ||
-    "/etc/terrarium/zitadel-apps.json"
-  );
-}
-
-function defaultIdpProviderValues(provider: EffectiveIdpProvider): { groupsClaim: string; scopes: string } {
-  if (provider === "logto") {
-    return { groupsClaim: "roles", scopes: "openid profile email roles" };
-  }
-  return { groupsClaim: "groups", scopes: "openid profile email" };
-}
-
-function resolveLxdOidcGroupsClaim(config: Record<string, unknown>, provider: EffectiveIdpProvider): string {
-  return nonEmptyConfigValue(config, "terrarium_lxd_oidc_groups_claim") || defaultIdpProviderValues(provider).groupsClaim;
-}
-
-function resolveLxdOidcScopes(config: Record<string, unknown>, provider: EffectiveIdpProvider): string {
-  return nonEmptyConfigValue(config, "terrarium_lxd_oidc_scopes") || defaultIdpProviderValues(provider).scopes;
-}
 
 type CommandOptions = { cwd?: string; stdin?: string | Uint8Array };
 type CommandResult = { exitCode: number; stdout: string; stderr: string };
@@ -377,6 +332,7 @@ export function buildLogtoCurlCommand(
 ): string[] {
   const cmd = [
     "curl",
+    "--disable",
     "-sS",
     "--noproxy",
     "*",
@@ -540,44 +496,6 @@ export function resolveLocalLogtoIssuer(authDomainOrIssuer: string): string {
   }
   const issuer = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `https://${trimmed}`;
   return issuer.endsWith("/oidc") ? issuer : `${issuer}/oidc`;
-}
-
-async function waitForTrustedHttpsDiscovery(authDomain: string, expectedIssuer: string, dependencies: LogtoSyncDependencies): Promise<void> {
-  let lastError = "";
-  for (let attempt = 0; attempt < WAIT_ATTEMPTS; attempt += 1) {
-    const result = await dependencies.runAllowFailure([
-      "curl",
-      "-fsS",
-      "--noproxy",
-      "*",
-      ...trustedCaArgs(dependencies.existsSync),
-      "--resolve",
-      `${authDomain}:443:127.0.0.1`,
-      "--connect-timeout",
-      "10",
-      "--max-time",
-      "20",
-      `https://${authDomain}/oidc/.well-known/openid-configuration`
-    ]);
-    if (result.exitCode === 0) {
-      try {
-        const discovery = JSON.parse(result.stdout) as Record<string, unknown>;
-        const issuer = String(discovery.issuer || "").trim().replace(/\/+$/, "");
-        if (issuer === expectedIssuer) {
-          return;
-        }
-        lastError = issuer
-          ? `OIDC discovery issuer ${issuer} did not match expected local Logto issuer ${expectedIssuer}`
-          : "OIDC discovery is missing issuer";
-      } catch (error) {
-        lastError = `failed to parse OIDC discovery: ${String(error).replace(/^Error: /, "")}`;
-      }
-    } else {
-      lastError = result.stderr.trim() || result.stdout.trim() || "OIDC discovery is not reachable yet";
-    }
-    await dependencies.sleep(WAIT_INTERVAL_MS);
-  }
-  throw new Error(`timed out waiting for HTTPS Logto OIDC discovery on ${authDomain}: ${lastError}`);
 }
 
 function isInvalidClientTokenFailure(status: number, body: string): boolean {
@@ -1052,6 +970,8 @@ async function ensureLocalLogtoOidcApp(
 ): Promise<LocalLogtoOidcApp> {
   const existing = findTerrariumLogtoApp(apps, spec);
   const body = buildLogtoApplicationBody(spec);
+  // The proxy reconciler owns live callbacks after initial provisioning.
+  if (existing && spec.outputPrefix === "routes") delete body.oidcClientMetadata;
   const app = existing
     ? ({ ...existing, ...(await api<LogtoApplication>("PATCH", `/api/applications/${encodeURIComponent(logtoApplicationId(existing))}`, body)) } as LogtoApplication)
     : ((await api<LogtoApplication>("POST", "/api/applications", body)) as LogtoApplication);
@@ -1313,16 +1233,22 @@ export function buildLxdOidcConfigCommands(config: Record<string, unknown>, issu
   if (!lxdApp.clientId) {
     return [];
   }
-  const commands = [
+  return [
     ["/snap/bin/lxc", "config", "set", "oidc.issuer", issuer],
     ["/snap/bin/lxc", "config", "set", "oidc.client.id", lxdApp.clientId],
     ["/snap/bin/lxc", "config", "set", "oidc.groups.claim", resolveLxdOidcGroupsClaim(config, "logto")],
     ["/snap/bin/lxc", "config", "set", "oidc.scopes", resolveLxdOidcScopes(config, "logto")]
   ];
-  if (lxdApp.clientSecret) {
-    commands.push(["/snap/bin/lxc", "config", "set", "oidc.client.secret", lxdApp.clientSecret]);
-  }
-  return commands;
+}
+
+/** Use the same local LXD API as the playbook, keeping secrets out of argv. */
+export async function patchLogtoLxdSecret(secret: string, dependencies: LogtoSyncDependencies): Promise<void> {
+  const result = await dependencies.runAllowFailure([
+    "curl", "--disable", "-fsS", "--noproxy", "*", "--max-time", "30",
+    "--unix-socket", process.env.TERRARIUM_LXD_SOCKET || "/var/snap/lxd/common/lxd/unix.socket",
+    "-X", "PATCH", "-H", "Content-Type: application/json", "--data-binary", "@-", "http://unix.socket/1.0"
+  ], { stdin: JSON.stringify({ config: { "oidc.client.secret": secret } }) });
+  if (result.exitCode !== 0) throw new Error("Failed to apply the Logto OIDC client secret to LXD");
 }
 
 export async function idpSyncCmd(configPath = DEFAULT_CONFIG_PATH, dependencies: LogtoSyncDependencies = defaultDependencies): Promise<void> {
@@ -1342,18 +1268,8 @@ export async function idpSyncCmd(configPath = DEFAULT_CONFIG_PATH, dependencies:
     throw new Error("terrarium_auth_domain is empty");
   }
 
-  const runtime = buildLogtoRuntime(config);
   const outputsPath = resolveLocalIdpOutputsPath(config);
-  const managementResource = configString(config, "terrarium_logto_management_api_resource", DEFAULT_LOGTO_MANAGEMENT_API_RESOURCE);
-  const managementCandidates = await readLogtoManagementAppCandidates(runtime, dependencies);
-  const managementEndpoints = localLogtoManagementEndpoints(authDomain, config);
-
-  const issuer = resolveLocalLogtoIssuer(authDomain);
-  await waitForTrustedHttpsDiscovery(authDomain, issuer, dependencies);
-  const managementSession = await requestLogtoManagementSession(authDomain, managementEndpoints, managementCandidates, managementResource, dependencies);
-  const api: LogtoApiCall = async <T>(method: LogtoHttpMethod, path: string, body?: unknown, query?: Record<string, string>) =>
-    await logtoApi<T>(authDomain, managementSession.apiEndpoint, managementSession.token, dependencies, method, path, body, query);
-
+  const { api, issuer } = await connectLocalLogto(config, authDomain, dependencies);
   await ensureEmailPasswordSignInExperience(api);
   const apps = await ensureLocalLogtoApplications(config, api, outputsPath, issuer, dependencies);
   await ensureManagementGroupProvisioning(config, api);
@@ -1362,5 +1278,40 @@ export async function idpSyncCmd(configPath = DEFAULT_CONFIG_PATH, dependencies:
     for (const cmd of buildLxdOidcConfigCommands(config, issuer, apps.lxd)) {
       await dependencies.runText(cmd, PREFIX);
     }
+    if (apps.lxd.clientSecret) await patchLogtoLxdSecret(apps.lxd.clientSecret, dependencies);
   }
+}
+
+async function connectLocalLogto(config: Record<string, unknown>, authDomain: string, dependencies: LogtoSyncDependencies) {
+  const runtime = buildLogtoRuntime(config);
+  const managementResource = configString(config, "terrarium_logto_management_api_resource", DEFAULT_LOGTO_MANAGEMENT_API_RESOURCE);
+  const managementCandidates = await readLogtoManagementAppCandidates(runtime, dependencies);
+  const managementEndpoints = localLogtoManagementEndpoints(authDomain, config);
+
+  const issuer = await waitForTrustedHttpsDiscovery(authDomain, "logto", dependencies);
+  const managementSession = await requestLogtoManagementSession(authDomain, managementEndpoints, managementCandidates, managementResource, dependencies);
+  const api: LogtoApiCall = async <T>(method: LogtoHttpMethod, path: string, body?: unknown, query?: Record<string, string>) =>
+    await logtoApi<T>(authDomain, managementSession.apiEndpoint, managementSession.token, dependencies, method, path, body, query);
+
+  return { api, issuer };
+}
+
+export async function syncLogtoRouteCallbacks(
+  config: Record<string, unknown>,
+  clientId: string,
+  callbacks: { redirectUris: string[]; postLogoutRedirectUris: string[] },
+  connect = connectLocalLogto
+): Promise<void> {
+  const authDomain = configString(config, "terrarium_auth_domain");
+  if (!authDomain || !clientId) throw new Error("Missing local Logto route client. Run terrariumctl idp sync.");
+  const { api } = await connect(config, authDomain, defaultDependencies);
+  const app = (await listLogtoApplications(api)).find(item =>
+    matchesTerrariumLogtoApp(item, "routes") && logtoApplicationClientId(item) === clientId
+  );
+  if (!app) throw new Error("Unable to identify the managed Logto route client. Run terrariumctl idp sync.");
+  const metadata = asRecord(app.oidcClientMetadata);
+  const same = (value: unknown, wanted: string[]) =>
+    Array.isArray(value) && value.length === wanted.length && wanted.every(url => value.includes(url));
+  if (same(metadata.redirectUris, callbacks.redirectUris) && same(metadata.postLogoutRedirectUris, callbacks.postLogoutRedirectUris)) return;
+  await api("PATCH", `/api/applications/${encodeURIComponent(logtoApplicationId(app))}`, { oidcClientMetadata: callbacks });
 }
