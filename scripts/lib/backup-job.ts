@@ -1,44 +1,13 @@
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { acquireHostLock } from "./host-lock";
 import { isBackupGuest, recordBackup, type BackupDestination } from "./backup-coverage";
 import { listInstances, vmCapability, type LxdInstance } from "./lxd-instance";
 import { instanceStorage, snapshotInventory, snapshotSets, type InstanceStorage, type SnapshotComponent } from "./lxd-storage";
-
-/** The child owns the kernel lock until its stdin closes, including abrupt parent exits. */
-async function acquire(waitSeconds: number): Promise<(() => Promise<void>) | undefined> {
-  const root = process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium";
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  const args = [
-    "flock",
-    "--conflict-exit-code",
-    "75",
-    "--wait",
-    String(waitSeconds),
-    join(root, "backup.lock"),
-    "sh",
-    "-c",
-    "printf 'locked\\n'; cat >/dev/null"
-  ];
-  const child = Bun.spawn(args, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-  const reader = child.stdout.getReader();
-  const acquired = await reader.read();
-  reader.releaseLock();
-  if (acquired.done || new TextDecoder().decode(acquired.value).trim() !== "locked") {
-    child.stdin.end();
-    if ((await child.exited) === 75) return;
-    throw new Error(`Could not acquire backup lock: ${(await new Response(child.stderr).text()).trim()}`);
-  }
-  return async () => {
-    child.stdin.end();
-    await child.exited;
-  };
-}
 
 /** Timers can wait up to 30 minutes. Interactive jobs report a busy lock immediately. */
 export async function withBackupLock<T>(
   work: () => Promise<T>,
   scheduled = process.env.TERRARIUM_BACKUP_SCHEDULED === "1",
-  lock = acquire
+  lock = (wait: number) => acquireHostLock("backup", wait)
 ) {
   for (let i = 0; i < (scheduled ? 3 : 1); i++) {
     const release = await lock(scheduled ? 600 : 0);

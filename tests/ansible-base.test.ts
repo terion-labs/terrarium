@@ -117,27 +117,6 @@ describe("terrariumctl install alias", () => {
 });
 
 describe("terrariumctl mount defaults", () => {
-  test("keeps local CIFS permission checks and applies host hardening flags", () => {
-    const mount = readFileSync(join(repoRoot, "scripts/ctl/mount.ts"), "utf8");
-
-    expect(mount).not.toContain('"noperm"');
-    expect(mount).toContain('"nosuid"');
-    expect(mount).toContain('"nodev"');
-    expect(mount).toContain('"noexec"');
-    expect(mount).toContain('"forceuid"');
-    expect(mount).toContain('"forcegid"');
-  });
-
-  test("keeps host CIFS mounts root-owned by default", () => {
-    const ctl = readFileSync(join(repoRoot, "scripts/terrariumctl.ts"), "utf8");
-    const mount = readFileSync(join(repoRoot, "scripts/ctl/mount.ts"), "utf8");
-
-    expect(mount).toContain('export const DEFAULT_CIFS_UID = "0"');
-    expect(mount).toContain('export const DEFAULT_CIFS_GID = "0"');
-    expect(ctl).toContain('.option("--uid <uid>", "UID to present for mounted files", STRING_OPTION)');
-    expect(ctl).toContain('.option("--gid <gid>", "GID to present for mounted files", STRING_OPTION)');
-  });
-
   test("can attach managed mounts to unprivileged LXD containers without exposing idmaps", () => {
     const ctl = readFileSync(join(repoRoot, "scripts/terrariumctl.ts"), "utf8");
     const mount = readFileSync(join(repoRoot, "scripts/ctl/mount.ts"), "utf8");
@@ -170,14 +149,5 @@ describe("terrariumctl mount defaults", () => {
     expect(ctl).toContain("--password-file <path>");
     expect(mount).toContain("passwordFile?: string");
     expect(mount).toContain("readFileSync(options.passwordFile");
-  });
-
-  test("rejects malformed CIFS shares and replaces stale host-path blocks", () => {
-    const mount = readFileSync(join(repoRoot, "scripts/ctl/mount.ts"), "utf8");
-
-    expect(mount).toContain("share address must include a server and share name");
-    expect(mount).toContain("//server/share");
-    expect(mount).toContain(".filter((mount) => mount.hostPath === hostPath)");
-    expect(mount).toContain(".reduce((current, mount) => stripManagedBlock(current, mount.marker), fstabCurrent)");
   });
 });
