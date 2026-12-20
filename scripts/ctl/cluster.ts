@@ -105,7 +105,6 @@ export type ClusterMemberActionOptions = {
 type JoinPreseedOptions = {
   serverAddress: string;
   clusterToken: string;
-  storagePool: string;
 };
 
 type AddressCandidate = {
@@ -758,15 +757,10 @@ export function buildJoinPreseed(options: JoinPreseedOptions): string {
     cluster: {
       enabled: true,
       server_address: options.serverAddress,
-      cluster_token: options.clusterToken,
-      member_config: [
-        {
-          entity: "storage-pool",
-          name: options.storagePool,
-          key: "source",
-          value: options.storagePool
-        }
-      ]
+      // prepareJoinStorage registers the verified pool before joining. LXD
+      // updates existing pools with a global PUT during join. A source in
+      // member_config would be rejected there as a member-specific setting.
+      cluster_token: options.clusterToken
     }
   });
 }
@@ -1601,8 +1595,7 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
   }
   const preseed = buildJoinPreseed({
     serverAddress: normalizeClusterEndpoint(address),
-    clusterToken: options.token,
-    storagePool
+    clusterToken: options.token
   });
   const peerCidrs =
     options.peerCidr === undefined
