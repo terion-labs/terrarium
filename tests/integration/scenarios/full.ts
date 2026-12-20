@@ -1,4 +1,5 @@
 import { IntegrationContext } from "../context";
+import { waitForHttpStatusResolved } from "../assertions/http";
 import { expectRemoteContains } from "../assertions/host";
 import type { ManagedHost } from "../types";
 import {
@@ -7,6 +8,7 @@ import {
   createHttpFixtureContainer,
   expectedRouteAuthRedirectUris,
   installTerrarium,
+  verifyLxdApi,
   preparePartitionTarget,
   provisionHost,
   uploadSecretFile,
@@ -23,6 +25,11 @@ function joinRemotePath(...segments: string[]): string {
     .filter(Boolean)
     .join("/");
   return `/${joined}`;
+}
+
+async function verifyClusterLxd(host: ManagedHost, context: IntegrationContext): Promise<void> {
+  await waitForHttpStatusResolved(`https://${host.domains.lxd}/ui/`, [200, 302], { timeoutMs: 300000, resolveIp: host.server.ipv4 });
+  await verifyLxdApi(host, context);
 }
 
 async function waitForClusterMembers(host: ReturnType<IntegrationContext["ssh"]>, members: string[]): Promise<void> {
@@ -253,25 +260,15 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
       lxdOidcClientSecret: fixture.lxdClientSecret,
       adminGroup: fixture.adminGroup
     });
-    await installTerrarium(context, joiner, {
-      idpMode: "oidc",
-      storageMode: "file",
-      storageSize: "32G",
-      oidcIssuer: context.externalOidcIssuer,
-      oidcClientId: fixture.clientId,
-      oidcClientSecret: fixture.clientSecret,
-      lxdOidcClientId: fixture.lxdClientId,
-      lxdOidcClientSecret: fixture.lxdClientSecret,
-      adminGroup: fixture.adminGroup
-    });
-
+    await installTerrarium(context, joiner, { idpMode: "joiner", storageMode: "file", storageSize: "32G" });
+    const beforeJoin = await joinSsh.exec("trm storage verify");
     await assertInstalledHost(seedSsh);
-    await assertInstalledHost(joinSsh);
 
     await seedSsh.exec(`terrariumctl cluster init --member ${shellArg(seedMember)}`, {
       timeoutMs: 30 * 60 * 1000
     });
     await waitForClusterMembers(seedSsh, [seedMember]);
+    await verifyClusterLxd(seed, context);
 
     const inviteOutput = await seedSsh.exec(`terrariumctl cluster invite ${shellArg(joinMember)} ${shellArg(joiner.server.ipv4)}`, {
       timeoutMs: 120000
@@ -288,6 +285,9 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
 
     await waitForClusterMembers(seedSsh, [seedMember, joinMember]);
     await waitForClusterMembers(joinSsh, [seedMember, joinMember]);
+    await assertInstalledHost(joinSsh);
+    if (await joinSsh.exec("trm storage verify") !== beforeJoin) throw new Error("Cluster join changed the member's pool identity");
+    await verifyClusterLxd({ ...joiner, domains: seed.domains }, context);
     await seedSsh.exec("terrariumctl cluster ovn configure", { timeoutMs: 30 * 60 * 1000 });
     await expectRemoteContains(seedSsh, "terrariumctl cluster status", "terrarium-ovn");
     await expectRemoteContains(joinSsh, "terrariumctl cluster status", "terrarium-ovn");
@@ -296,6 +296,7 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
       "terrariumctl config export >/dev/null && grep -F 'terrarium_cluster_enabled: true' /etc/terrarium/config.yaml; rc=$?; rm -f /etc/terrarium/config.yaml; exit $rc",
       "terrarium_cluster_enabled: true"
     );
+    await verifyClusterLxd(seed, context);
     await verifyClusterOvnWorkloads(seedSsh, seedMember, joinMember, context.config.slug);
     await verifyClusterWorkloadOperations(seedSsh, seedMember, joinMember, context.config.slug);
     await verifyClusterRemoveWithMove(seedSsh, seedMember, joinMember, context.config.slug);
@@ -438,11 +439,12 @@ async function installPartitionHost(context: IntegrationContext, partitionHost: 
     partitionHost.server.ipv4
   );
 
-  await preparePartitionTarget(partitionSsh, partitionHost.volume?.linuxDevice || "/dev/sdb");
+  if (!partitionHost.volume?.linuxDevice) throw new Error("Missing attached test volume");
+  await preparePartitionTarget(partitionSsh, partitionHost.volume.linuxDevice);
   await installTerrarium(context, partitionHost, {
     idpMode: "local",
     storageMode: "partition",
-    storageSource: "auto",
+    storageSource: partitionHost.volume.linuxDevice,
     storageSize: "32G"
   });
 }

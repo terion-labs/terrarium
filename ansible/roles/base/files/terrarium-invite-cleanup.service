@@ -1,0 +1,8 @@
+[Unit]
+Description=Reconcile expired Terrarium cluster invites
+After=network-online.target snap.lxd.daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/terrariumctl cluster invite-cleanup
+TimeoutStartSec=90

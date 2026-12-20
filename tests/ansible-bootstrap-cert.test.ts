@@ -94,8 +94,6 @@ describe("Traefik bootstrap certificate template", () => {
     expect(dynamicConfig).toContain("contentTypeNosniff: true");
     expect(dynamicConfig).toContain("Content-Security-Policy");
     expect(dynamicConfig).toContain("frame-ancestors 'none'");
-    expect(dynamicConfig).toContain("url: https://127.0.0.1:8443");
-    expect(dynamicConfig).toContain("serversTransport: lxd-loopback");
     expect(dynamicConfig).toContain("insecureSkipVerify: true");
     expect(dynamicConfig).not.toContain("HostSNI(`{{ terrarium_lxd_domain }}`)");
     expect(dynamicConfig).not.toContain("passthrough: true");

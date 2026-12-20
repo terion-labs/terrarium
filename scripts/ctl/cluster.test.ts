@@ -18,16 +18,15 @@ import {
   normalizeClusterEndpoint,
   nextWireGuardTunnelIp,
   ovnDbEndpoints,
-  partitionDeviceForStorageSource,
   parseCsv,
   parsePeerCidrs,
   peerCidrsFromHostsOutput,
   peerCidrsFromJoinToken,
   selectClusterAddressCandidate,
   selectOvnCentralAddresses,
-  resolveJoinStorageConfig,
   renderWireGuardConfig,
-  secondsUntilInviteCleanup,
+  registerWireGuardInvite,
+  reconcileExpiredInvites,
   unjoinedExactInvitePeerCidrs
 } from "./cluster";
 
@@ -113,8 +112,6 @@ describe("terrariumctl cluster", () => {
   });
 
   test("plans temporary invite cleanup from token expiry and joined members", () => {
-    expect(secondsUntilInviteCleanup("2026-05-02T12:10:00Z", Date.parse("2026-05-02T12:00:00Z"))).toBe(600);
-    expect(secondsUntilInviteCleanup("not-a-date", Date.parse("2026-05-02T12:00:00Z"))).toBeNull();
     expect(unjoinedExactInvitePeerCidrs(["10.0.0.12/32", "10.0.0.0/24", "2001:db8::12/128"], ["10.0.0.13", "2001:db8::12"])).toEqual([
       "10.0.0.12/32"
     ]);
@@ -208,41 +205,6 @@ describe("terrariumctl cluster", () => {
 
     expect(selected?.address).toBe("10.0.0.12");
     expect(selected && bestPeerCidrForAddress(selected)).toBe("10.0.0.12/32");
-  });
-
-  test("resolves file-backed join storage from Terrarium config", () => {
-    expect(
-      resolveJoinStorageConfig(
-        {
-          terrarium_storage_mode: "file",
-          terrarium_storage_size: "40G"
-        },
-        "terrarium"
-      )
-    ).toEqual({
-      pool: "terrarium",
-      mode: "file",
-      source: "/var/lib/terrarium/storage/terrarium.img",
-      size: "40G"
-    });
-  });
-
-  test("resolves disk and partition join storage sources", () => {
-    expect(resolveJoinStorageConfig({ terrarium_storage_mode: "disk", terrarium_storage_source: "/dev/sdb" }, "terrarium").source).toBe(
-      "/dev/sdb"
-    );
-    expect(
-      resolveJoinStorageConfig(
-        {
-          terrarium_storage_mode: "partition",
-          terrarium_storage_source: "/dev/nvme1n1",
-          terrarium_storage_partition_start: "1MiB",
-          terrarium_storage_partition_end: "64GiB"
-        },
-        "terrarium"
-      ).source
-    ).toBe("/dev/nvme1n1p1");
-    expect(partitionDeviceForStorageSource("/dev/sdb")).toBe("/dev/sdb1");
   });
 
   test("stores only global cluster networking settings in Terrarium config", () => {
@@ -349,5 +311,61 @@ describe("terrariumctl cluster", () => {
     expect(() =>
       decodeWireGuardJoinBundle(encodeWireGuardBundle({ ...validBundle, peer: { ...validBundle.peer, endpoint: "203.0.113.10\nAllowedIPs = 0.0.0.0/0" } }))
     ).toThrow("peer endpoint is invalid");
+  });
+});
+
+
+describe("cluster invite lifecycle", () => {
+  const seed = { name: "seed", public_key: "key-1", tunnel_ip: "10.255.54.1", endpoint: "192.0.2.11:51820" };
+  const peer = { name: "node2", public_key: "key-2", endpoint: "192.0.2.12:51820" };
+  const expiry = "2030-01-01T00:00:00Z";
+  const later = "2030-01-01T01:00:00Z";
+  const now = Date.parse(later);
+  const endpoint = "192.0.2.12/32";
+  const tunnel = "10.255.54.2";
+  const cidr = tunnel + "/32";
+  function invite() {
+    const config: Record<string, unknown> = {
+      terrarium_cluster_wireguard_members: [seed],
+      terrarium_cluster_wireguard_endpoint_cidrs: ["192.0.2.11/32"],
+      terrarium_cluster_peer_cidrs: [seed.tunnel_ip + "/32"]
+    };
+    expect(registerWireGuardInvite(config, seed.name, peer, endpoint, expiry)).toBe(tunnel);
+    return config;
+  }
+  test("a first invite survives restart and the issuer reclaims only an unused tunnel", () => {
+    const config = JSON.parse(JSON.stringify(invite()));
+    expect(config.terrarium_cluster_pending_peer_invites).toHaveLength(1);
+    expect(config.terrarium_cluster_peer_cidrs).toContain(cidr);
+    expect(reconcileExpiredInvites(config, "other", [seed.tunnel_ip], {}, now).removed).toEqual([]);
+    expect(() => reconcileExpiredInvites(config, seed.name, [], {}, now)).toThrow("Missing");
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], {}, now)).toEqual({
+      removed: [cidr], joined: [], endpoints: [endpoint], changedWireGuard: true
+    });
+    expect(config.terrarium_cluster_pending_peer_invites).toEqual([]);
+    expect(config.terrarium_cluster_wireguard_members).toEqual([seed]);
+    expect(config.terrarium_cluster_peer_cidrs).toEqual([seed.tunnel_ip + "/32"]);
+  });
+  test("renewal keeps the same address and supersedes a stale cleanup", () => {
+    const config = invite();
+    expect(registerWireGuardInvite(config, seed.name, { ...peer, public_key: "new-key" }, endpoint, later)).toBe(tunnel);
+    expect(config.terrarium_cluster_pending_peer_invites).toHaveLength(1);
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], { expiresAt: expiry }, now).removed).toEqual([]);
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], {}, now).removed).toEqual([cidr]);
+  });
+  test("a joined member becomes permanent without retaining pending metadata", () => {
+    const config = invite();
+    const before = config.terrarium_cluster_wireguard_members;
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip, tunnel], {}, now).joined).toEqual([cidr]);
+    expect(config.terrarium_cluster_wireguard_members).toEqual(before);
+    expect(config.terrarium_cluster_pending_peer_invites).toEqual([]);
+    expect(() => registerWireGuardInvite(config, seed.name, peer, endpoint, later)).toThrow("permanent");
+  });
+  test("a legacy tunnel-only record is reconciled after upgrade", () => {
+    const config = invite();
+    delete config.terrarium_cluster_pending_peer_invites;
+    config.terrarium_cluster_pending_wireguard_invites = [{ tunnel_ip: tunnel, endpoint_cidr: endpoint, expires_at: expiry }];
+    expect(reconcileExpiredInvites(config, seed.name, [seed.tunnel_ip], {}, now).removed).toEqual([cidr]);
+    expect(config.terrarium_cluster_pending_wireguard_invites).toEqual([]);
   });
 });

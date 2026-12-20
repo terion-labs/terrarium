@@ -37,7 +37,17 @@ terrariumctl cluster init --wireguard-endpoint 203.0.113.11:51820
 
 ## 2. Inviting Additional Nodes
 
-On your existing cluster member, generate an invite for the new server:
+Prepare a fresh Ubuntu server first. Run the bootstrap as root on that new server.
+
+```bash
+curl -fsSL https://github.com/terion-labs/terrarium/releases/latest/download/install.sh | bash -s -- \
+  --joiner --non-interactive --generate-root-pwd --storage-mode file --storage-size 64G
+trm storage verify
+```
+
+This prepares LXD and an empty pool without a standalone identity provider, workloads or snapshots. The member imports the cluster's identity and backup configuration after joining. Keep the generated root password on this member. For dedicated storage, see [reviewing an allocation](../getting-started/installation.md#reviewing-an-allocation).
+
+On an existing cluster member, generate an invite for the new server.
 
 ```bash
 terrariumctl cluster invite node2
@@ -51,11 +61,11 @@ The command will print a copy-paste join command for you:
 terrariumctl cluster join --token '<token-from-existing-member>' --wireguard '<join-bundle>'
 ```
 
-Log into your **new, fresh Ubuntu server**. Install Terrarium, and then paste that join command. 
+Paste the command on the prepared new server. Keep the token and WireGuard bundle private. The issuing member checks expired invitations every minute and after a restart. It keeps peers that appear in LXD, including offline members. To check outstanding expired invitations manually, run `trm cluster invite-cleanup` on the issuer.
 
 The new server will automatically connect to the WireGuard mesh, download the shared configuration, and become an active cluster member.
 
-*(Note: Joining a cluster wipes the new node's local LXD database, so make sure the new node is fresh.)*
+Join replaces the local LXD database, managed profiles and networks. It preserves the verified ZFS pool. Check the displayed GUID and device before confirming. The preflight checks all projects and refuses instances, volumes, unexpected datasets and snapshots. If it fails, migrate the data or prepare an empty member. Terrarium never deletes workloads to make a join possible.
 
 ## Traefik and Published Routes
 

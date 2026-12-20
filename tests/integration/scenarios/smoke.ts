@@ -59,7 +59,6 @@ export async function runSmokeSuite(context: IntegrationContext): Promise<void> 
     await installTerrarium(context, primary, {
       idpMode: "local",
       storageMode: "disk",
-      storageSource: primary.volume?.linuxDevice || "/dev/disk/by-id/scsi-0HC_Volume_unknown",
       enableS3: true,
       enableSyncoid: true,
       syncoidTarget: `root@${replica.server.ipv4}`,

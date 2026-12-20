@@ -11,7 +11,7 @@ import {
   generateRootPassword,
   installReviewSummary,
   normalizeOidcIssuer,
-  partitionEndForCandidate,
+  requireStorageApproval,
   readCliOption,
   registerInstallCommand
 } from "./terrarium-install";
@@ -19,6 +19,15 @@ import {
 const repoRoot = join(import.meta.dir, "..");
 
 describe("terrarium install CLI parsing", () => {
+  test("an empty joiner stages no local identity or backup configuration", () => {
+    const options = { ...defaultOptions(), joiner: true, oidcClientSecret: "local-oidc", rootPassword: "local-root" };
+    const config = parse(buildConfig(options));
+    expect(config.terrarium_config_bundle).toEqual({ terrarium_joiner: true });
+    expect(JSON.stringify(config)).not.toContain("local-");
+    expect(config.terrarium_idp_mode).toBeUndefined();
+    expect(config.terrarium_enable_s3).toBeUndefined();
+  });
+
   test("recovers exact numeric-looking OIDC client IDs from argv when cac coerces them", () => {
     const cli = cac("terrariumctl");
     const managementClientId = "370342054720506035";
@@ -87,21 +96,12 @@ describe("terrarium install CLI parsing", () => {
     }
   });
 
-  test("caps auto free-space partition end using explicit storage size", () => {
-    expect(
-      partitionEndForCandidate(
-        {
-          kind: "free-space",
-          source: "/dev/sdb",
-          sizeBytes: 38 * 1024 * 1024 * 1024,
-          sizeLabel: "38G",
-          description: "/dev/sdb free space",
-          startMiB: "2048MiB",
-          endMiB: "40960MiB"
-        },
-        "32G"
-      )
-    ).toBe("34816MiB");
+  test("non-interactive block-device installs require explicit approval", () => {
+    for (const storageMode of ["disk", "partition"]) {
+      expect(() => requireStorageApproval({ mode: "non-interactive", storageMode, assumeYes: false })).toThrow("--yes");
+      requireStorageApproval({ mode: "non-interactive", storageMode, assumeYes: true });
+    }
+    requireStorageApproval({ mode: "non-interactive", storageMode: "file", assumeYes: false });
   });
 
   test("preserves explicit OIDC issuer root trailing slash", () => {

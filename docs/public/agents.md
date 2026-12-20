@@ -74,12 +74,11 @@ curl -fsSL https://github.com/terion-labs/terrarium/releases/download/0.0.40/ins
 ```bash
 curl -fsSL https://github.com/terion-labs/terrarium/releases/latest/download/install.sh | bash -s -- \
   --non-interactive --yes \
-  --email admin@example.com \
-  --acme-email certs@example.com \
-  --domain example.com \
+  --email "${TERRARIUM_EMAIL:?Set a real contact email}" \
+  --acme-email "${TERRARIUM_EMAIL:?Set a real contact email}" \
   --idp local --idp-provider zitadel \
   --generate-root-pwd \
-  --storage-mode disk --storage-source auto
+  --storage-mode file --storage-size 64G
 ```
 
 Required in non-interactive mode: `--email`, `--idp`, and `--storage-mode`. You also need `--storage-source` for `disk` and `partition` modes. If root has no local password, you also need `--generate-root-pwd` or `--root-pwd-file`, because Cockpit uses a PAM login.
@@ -107,7 +106,7 @@ Storage modes:
 - `partition`: an unused partition or free space on a non-root disk.
 - `file`: a file-backed pool on the root filesystem.
 
-Terrarium never shrinks the root filesystem. `--storage-source auto` picks the largest valid non-root target.
+For block storage, inspect `trm storage plan --storage-mode disk --storage-source /dev/disk/by-id/DEVICE` before authorizing an install with `--yes`. Confirm the volume ID with the operator. Automatic selection accepts exactly one eligible blank disk. It never selects an existing partition. Reconfiguration verifies the member's recorded pool identity. If verification fails, inspect `trm storage verify` and recover the original pool before proceeding.
 
 ### Choosing the IDP
 
@@ -349,7 +348,7 @@ Each `set` command saves to the dqlite store, re-runs Ansible (skipping OS harde
 
 ```bash
 terrariumctl set domains example.com [--manage-domain ...] [--proxy-domain ...] [--lxd-domain ...] [--auth-domain ...]
-terrariumctl set emails --email ops@example.com --acme-email certs@example.com
+terrariumctl set emails --email "${TERRARIUM_EMAIL:?Set a real contact email}" --acme-email "${TERRARIUM_EMAIL:?Set a real contact email}"
 terrariumctl set idp local --provider zitadel|logto
 terrariumctl set idp oidc [--provider logto] --oidc https://issuer --oidc-client terrarium \
   --oidc-secret-file /root/oidc-secret --admin-group terrarium-admins

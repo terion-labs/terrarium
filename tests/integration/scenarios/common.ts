@@ -17,7 +17,7 @@ type HostProvisionOptions = {
 };
 
 type InstallOptions = {
-  idpMode: "local" | "oidc";
+  idpMode: "local" | "oidc" | "joiner";
   storageMode: "disk" | "partition" | "file";
   storageSource?: string;
   storageSize?: string;
@@ -174,22 +174,18 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
   const ssh = context.ssh(host);
   await stageBundleOnHost(context, ssh);
   const secretFiles: string[] = [];
-  let storageSource = options.storageSource;
-  if (!storageSource && options.storageMode === "disk") {
-    storageSource = (
-      await ssh.exec(
-        "root_source=$(findmnt -n -o SOURCE /); root_disk=$(lsblk -no PKNAME \"$root_source\" 2>/dev/null | sed 's|^|/dev/|'); lsblk -dpno NAME,TYPE | awk '$2 == \"disk\" { print $1 }' | grep -v \"^${root_disk}$\" | head -n 1"
-      )
-    ).trim();
-  }
+  const storageSource = options.storageSource || host.volume?.linuxDevice;
+  if (options.storageMode !== "file" && !storageSource) throw new Error("Missing attached volume ID for block storage");
 
   const args = [
     "--non-interactive --yes",
     `--domain ${shellArg(context.publicDns.rootDomain(host.server.ipv4))}`,
     `--email ${shellArg(options.email || baseEmail(context))}`,
     `--acme-email ${shellArg(options.acmeEmail || baseEmail(context))}`,
-    `--idp ${options.idpMode}`,
-    `--idp-provider ${shellArg(context.config.idpProvider)}`,
+    ...(options.idpMode === "joiner" ? ["--joiner"] : [
+      `--idp ${options.idpMode}`,
+      `--idp-provider ${shellArg(context.config.idpProvider)}`
+    ]),
     `--storage-mode ${options.storageMode}`
   ];
   const rootPasswordPath = `/root/terrarium-install-${host.label}-root-password`;
@@ -211,7 +207,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     args.push(`--auth-domain ${shellArg(options.authDomain || host.domains.auth)}`);
     args.push(`--zitadel-admin-email ${shellArg(options.zitadelAdminEmail || baseEmail(context))}`);
     args.push(`--admin-group ${shellArg(options.adminGroup || "terrarium-admins")}`);
-  } else {
+  } else if (options.idpMode === "oidc") {
     args.push(`--admin-group ${shellArg(options.adminGroup || "terrarium-admins")}`);
     args.push(`--oidc ${shellArg(options.oidcIssuer || "")}`);
     args.push(`--oidc-client ${shellArg(options.oidcClientId || "")}`);
@@ -258,7 +254,8 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
   ].join(" && ");
   await ssh.execDetached(command, remoteScriptPath, remoteStatusPath, remoteLogPath);
   await waitForDetachedCommand(ssh, remoteStatusPath, 45 * 60 * 1000);
-  await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm status >/dev/null");
+  await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm storage verify >/dev/null");
+  if (options.idpMode !== "joiner") await ssh.exec("/usr/local/bin/trm status >/dev/null");
 }
 
 function terrariumConfigValue(config: string, key: string): string | undefined {

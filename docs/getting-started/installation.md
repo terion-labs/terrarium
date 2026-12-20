@@ -108,12 +108,26 @@ Terrarium supports three storage modes:
 - `file`
   Create a file-backed ZFS pool on the root filesystem. This is the fallback when there is no extra disk.
 
-Important notes:
+### Reviewing an allocation
 
-- Terrarium does not shrink the mounted root filesystem.
-- In interactive mode, `partition` mode discovers allocatable targets, suggests the largest one, and asks for confirmation.
-- In non-interactive mode, `--storage-source` is required for `disk` and `partition`.
-- You can use `--storage-source auto` to let Terrarium pick the largest valid non-root target automatically.
+Run the bundled CLI as root with ZFS tools available. Planning reads inventory and prints JSON. The plan cannot be replayed.
+
+```bash
+trm storage plan --storage-mode file --storage-size 64G
+trm storage plan --storage-mode disk --storage-source "/dev/disk/by-id/${VOLUME_ID:?Check the provider volume ID}"
+```
+
+Use the same flags for installation. In unattended disk or partition mode, both `--storage-source` and `--yes` are required. Confirm the provider's volume ID before authorizing. A device with no recognized signatures can still contain raw data. The installer repeats its checks immediately before allocation.
+
+- Automatic selection requires exactly one eligible blank disk. Root devices, mounted devices, active storage members and devices with holders are excluded.
+- To use existing GPT free space, explicitly select a disk with one eligible extent. To use a blank partition, select the partition itself. `--storage-size` limits the size of a new partition. No existing filesystem is resized.
+- File mode creates a new sparse file and refuses an existing image. Leave enough capacity for the host as the pool grows.
+
+### Verifying existing storage
+
+Run `trm storage verify` to inspect the local pool GUID, vdev and partition UUID. Each member keeps its own record in `/var/lib/terrarium/storage/identity.json`. On the first upgrade from an older release, Terrarium checks the local LXD ZFS registration before recording the identity. To do that manually, review the output before using `trm storage verify --remember`.
+
+Reconfigure and update never allocate storage. If a pool is missing or its identity changes, inspect `zpool status -LP` and the read-only output of `zpool import`. For file-backed pools, also check `zpool import -d /var/lib/terrarium/storage`. Restore access to the original pool and verify it before retrying.
 
 ## First Decisions During Install
 
