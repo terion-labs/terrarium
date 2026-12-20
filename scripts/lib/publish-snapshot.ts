@@ -20,7 +20,7 @@ export function backupIdentity(input: ExportInput) {
 
 /** Only the conditional creation of the manifest commits a generation. Unpublished streams are never reused. */
 export async function publishSnapshotSet(catalog: S3Catalog, input: ExportInput,
-  retained: (parent: BackupManifest) => Promise<boolean>, prepare: Prepare): Promise<BackupManifest> {
+  retained: (parent: BackupManifest) => Promise<boolean>, prepare: Prepare, now = Date.now): Promise<BackupManifest> {
   const { snapshots, checkpoint, ...source } = input;
   const snapshot = snapshots[0]!.snapshot.split("@")[1]!;
   const identity = backupIdentity(input);
@@ -42,7 +42,8 @@ export async function publishSnapshotSet(catalog: S3Catalog, input: ExportInput,
   const candidate = previous ? await catalog.get(previous) : undefined;
   let chain: BackupManifest[] = [];
   if (candidate && candidate.instance_type === input.instance_type && candidate.architecture === input.architecture &&
-      Date.parse(candidate.created_at) <= Date.now() && await retained(candidate)) {
+      await retained(candidate)) {
+    if (Date.parse(candidate.created_at) > now() + MAX_CHAIN) throw new Error("Backup parent timestamp is in the future. Check the host clock");
     try { chain = await catalog.chain(candidate, true, MAX_CHAIN - 1); }
     catch (error) {
       if (!(error instanceof MissingBackup)) throw error;
@@ -54,7 +55,7 @@ export async function publishSnapshotSet(catalog: S3Catalog, input: ExportInput,
   const parent = chain.at(-1);
   const components = await prepare(parent, part => `${catalog.s3.prefix}/streams-v3/${id}/${generation}/${part.role}.zfs.zst`);
   const manifest = parseBackupManifest({
-    ...source, version: 3, id, project: "default", snapshot, generation, created_at: new Date(Math.max(Date.now(), parent ? Date.parse(parent.created_at) + 1 : 0)).toISOString(),
+    ...source, version: 3, id, project: "default", snapshot, generation, created_at: new Date(Math.max(now(), parent ? Date.parse(parent.created_at) + 1 : 0)).toISOString(),
     parent: parent?.id ?? null, components
   });
   backupChain([...chain, manifest], manifest);

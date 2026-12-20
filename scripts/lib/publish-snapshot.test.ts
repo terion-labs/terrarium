@@ -61,9 +61,8 @@ function fixture() {
         await catalog.upload(file,part);
         components.push(part);
       }
-      await Bun.sleep(3);
       return components;
-    });
+    }, () => Date.UTC(2026,0,1)); // Same tick for every generation.
   };
   return {objects, catalog, save, settings};
 }
@@ -73,6 +72,8 @@ test("A → B → C → B preserves all streams, timestamps and parent links eve
   const a = await save("A");
   const b = await save("B",a);
   const c = await save("C",b);
+  expect(Date.parse(b.created_at) - Date.parse(a.created_at)).toBe(1);
+  expect(Date.parse(c.created_at) - Date.parse(b.created_at)).toBe(1);
   const before = [...objects];
   settings.interrupt = true;
   expect(await save("B",c)).toEqual(b);
