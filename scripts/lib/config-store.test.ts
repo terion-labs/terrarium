@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { statSync, existsSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  readConfigSnapshot,
   exportClusterStoreToConfigFile,
   hasConfigDocument,
   importConfigFileToClusterStore,
@@ -35,29 +36,6 @@ function withEnv<T>(updates: Record<string, string | undefined>, run: () => T): 
   }
 }
 
-function fakeLxc(tempDir: string): string {
-  const binary = join(tempDir, "lxc");
-  const store = join(tempDir, "cluster-value");
-  writeFileSync(
-    binary,
-    `#!/usr/bin/env bash
-set -euo pipefail
-store=${JSON.stringify(store)}
-if [[ "$1 $2 $3" == "project show terrarium-system" ]]; then
-  exit 0
-fi
-if [[ "$1 $2 $3 $4" == "project get terrarium-system user.terrarium.config_b64" ]]; then
-  [[ -f "$store" ]] && cat "$store"
-  exit 0
-fi
-echo "unexpected lxc args: $*" >&2
-exit 1
-`
-  );
-  chmodSync(binary, 0o755);
-  return binary;
-}
-
 function fakeCurl(tempDir: string): string {
   const binary = join(tempDir, "curl");
   const store = join(tempDir, "cluster-value");
@@ -70,16 +48,26 @@ set -euo pipefail
 store=${JSON.stringify(store)}
 args_log=${JSON.stringify(argsLog)}
 body_log=${JSON.stringify(bodyLog)}
+if [[ "$*" != *"-X PUT"* ]]; then
+  if [[ -e "$store.offline" ]]; then exit 7; fi
+  printf 'HTTP/1.1 200 OK\\r\\nETag: "revision-1"\\r\\n\\r\\n'
+  if [[ -f "$store" ]]; then
+    printf '{"metadata":{"config":{"user.terrarium.config_b64":"%s"}}}' "$(cat "$store")"
+  else
+    printf '{"metadata":{"config":{"features.images":"true"}}}'
+  fi
+  exit 0
+fi
 printf '%s\\n' "$*" > "$args_log"
+[[ "$*" = *'If-Match: "revision-1"'* ]] || exit 9
+if [[ -f "$store.conflict" ]]; then
+  printf 'HTTP/1.1 412 Precondition Failed\\r\\n\\r\\n'
+  exit 0
+fi
 body="$(cat)"
 printf '%s' "$body" > "$body_log"
-encoded="$(printf '%s' "$body" | sed -n 's/.*"user\\.terrarium\\.config_b64":"\\([^"]*\\)".*/\\1/p')"
-if [[ -z "$encoded" ]]; then
-  echo "missing config body" >&2
-  exit 1
-fi
-printf '%s' "$encoded" > "$store"
-printf '{"type":"sync","status":"Success","status_code":200}\\n'
+printf '%s' "$body" | sed -n 's/.*"user\\.terrarium\\.config_b64":"\\([^"]*\\)".*/\\1/p' > "$store"
+printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{}'
 `
   );
   chmodSync(binary, 0o755);
@@ -112,7 +100,7 @@ describe("Terrarium config store", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "terrarium-config-store-"));
     try {
       const configPath = join(tempDir, "config.yaml");
-      const lxc = fakeLxc(tempDir);
+
       const curl = fakeCurl(tempDir);
       writeFileSync(configPath, "terrarium_root_domain: example.test\n", "utf8");
 
@@ -120,7 +108,7 @@ describe("Terrarium config store", () => {
         {
           TERRARIUM_CONFIG_BACKEND: "lxd-dqlite",
           TERRARIUM_CONFIG_PATH: configPath,
-          TERRARIUM_LXC_BIN: lxc,
+
           TERRARIUM_CURL_BIN: curl,
           TERRARIUM_LXD_SOCKET: join(tempDir, "lxd.sock")
         },
@@ -140,14 +128,14 @@ describe("Terrarium config store", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "terrarium-config-store-"));
     try {
       const configPath = join(tempDir, "config.yaml");
-      const lxc = fakeLxc(tempDir);
+
       const curl = fakeCurl(tempDir);
 
       withEnv(
         {
           TERRARIUM_CONFIG_BACKEND: "lxd-dqlite",
           TERRARIUM_CONFIG_PATH: configPath,
-          TERRARIUM_LXC_BIN: lxc,
+
           TERRARIUM_CURL_BIN: curl,
           TERRARIUM_LXD_SOCKET: join(tempDir, "lxd.sock")
         },
@@ -163,4 +151,33 @@ describe("Terrarium config store", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+});
+
+test("exports only read LXD, preserve privacy and cannot overwrite concurrent edits", () => {
+  const dir = mkdtempSync(join(tmpdir(), "terrarium-config-"));
+  const path = join(dir, "canonical.yaml");
+  const store = join(dir, "cluster-value");
+  const content = "terrarium_email: owner@site.test\n";
+  const put = (s: string) => writeFileSync(store, Buffer.from(s).toString("base64"));
+  try {
+    withEnv({ TERRARIUM_CONFIG_BACKEND: "auto", TERRARIUM_CURL_BIN: fakeCurl(dir), TERRARIUM_CONFIG_PATH: path }, () => {
+      put(content);
+      const saved = readConfigSnapshot(path);
+      writeFileSync(path, "stale: yes", { mode: 0o644 });
+      expect(exportClusterStoreToConfigFile(path, "test")).toBe(true);
+      expect(readFileSync(path, "utf8")).toBe(content);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(existsSync(join(dir, "curl-args"))).toBe(false);
+      const save = () => writeConfigDocument(path, "domain: first", { expectedRevision: saved.revision });
+      put("domain: second");
+      expect(save).toThrow(/concurrently/);
+      put(content);
+      writeFileSync(store + ".conflict", "");
+      expect(save).toThrow(/concurrently/);
+      writeFileSync(store, "!!");
+      expect(() => readConfigSnapshot(path)).toThrow(/Invalid encoded/);
+      writeFileSync(store + ".offline", "");
+      expect(() => readConfigSnapshot(path)).toThrow(/unavailable/);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

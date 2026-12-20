@@ -1,11 +1,11 @@
 import chalk from "chalk";
-import { parse } from "yaml";
+import { stringify } from "yaml";
 import { configString, loadConfig } from "../lib/common";
 import {
   configStoreSummary,
   DEFAULT_CONFIG_PATH,
   hasConfigDocument,
-  readConfigDocument,
+  readConfigSnapshot, decodeConfig, configRevision,
   writeConfigDocument
 } from "../lib/config-store";
 import {
@@ -98,14 +98,22 @@ export function requireConfig(): MutableConfig {
   return loadConfig(CONFIG_PATH, PREFIX);
 }
 
-/** Loads the mutable YAML config document so callers can update and re-write it. */
+const originals = new WeakMap<MutableConfig, { revision: string; document: string }>();
+
 export function loadMutableConfig(): MutableConfig {
-  return parse(readConfigDocument(CONFIG_PATH, PREFIX)) as MutableConfig;
+  const saved = readConfigSnapshot(CONFIG_PATH);
+  const config = decodeConfig(saved.document);
+  originals.set(config, saved);
+  return config;
 }
 
-/** Persists the mutable config to the cluster-backed store. */
-export function saveMutableConfig(content: string): void {
-  writeConfigDocument(CONFIG_PATH, content, { requireClusterStore: true });
+export function saveMutableConfig(config: MutableConfig): string {
+  const original = originals.get(config);
+  if (!original) throw new Error("A saved config revision is required for updates");
+  const content = stringify(config);
+  writeConfigDocument(CONFIG_PATH, content, { requireClusterStore: true, expectedRevision: original.revision });
+  originals.set(config, { revision: configRevision(content), document: content });
+  return original.document;
 }
 
 /** Returns whether Terrarium has a saved config in the active store or legacy export. */

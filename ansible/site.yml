@@ -420,11 +420,14 @@
         - terrarium_idp_provider_effective == 'logto'
     - role: oauth2_proxy
     - role: backups
+      tags: [terrarium_backups]
     - role: hardening
       when: terrarium_apply_hardening | bool
   post_tasks:
     - name: Import config export into the LXD dqlite store
       ansible.builtin.command: /usr/local/bin/terrariumctl config import
+      environment:
+        TERRARIUM_EXPECTED_REVISION: "{{ terrarium_expected_revision | default('') }}"
       changed_when: false
       no_log: true
 

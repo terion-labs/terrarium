@@ -1109,7 +1109,7 @@ function saveMergedClusterPeerCidrs(peerCidrs: string[]): boolean {
   if (mergeClusterPeerCidrs(config, peerCidrs).length === 0) {
     return false;
   }
-  saveMutableConfig(stringify(config));
+  saveMutableConfig(config);
   return true;
 }
 
@@ -1216,7 +1216,7 @@ function saveInvitedPeerCidrs(peerCidrs: string[], expiresAt: string | undefined
   if (temporaryPeerCidrs.length === 0 && added.length === 0) {
     return { temporaryPeerCidrs: [], changed: false };
   }
-  saveMutableConfig(stringify(config));
+  saveMutableConfig(config);
   return { temporaryPeerCidrs, changed: true };
 }
 
@@ -1467,7 +1467,7 @@ async function reconcileAfterMemberRemove(removedAddress: string | undefined, sk
   }
 
   applyClusterConfig(config, { network, parent, centralAddresses, peerCidrs });
-  saveMutableConfig(stringify(config));
+  saveMutableConfig(config);
   if (removedExactCidr) {
     await closeClusterFirewall([removedExactCidr]);
   }
@@ -1674,7 +1674,7 @@ export async function clusterInitCmd(options: ClusterInitOptions): Promise<void>
   if (centralAddresses.length > 0) {
     await ensureOvnCaMaterial(config);
   }
-  saveMutableConfig(stringify(config));
+  saveMutableConfig(config);
   await converge(options.skipReconfigure);
 
   console.log(success(`Initialized LXD cluster member ${member} at ${endpoint}`));
@@ -1741,7 +1741,7 @@ export async function clusterInviteCmd(member: string, options: ClusterInviteOpt
       upsertPendingClusterInvites(config, [joinerPeerCidr], tokenExpiry);
       upsertPendingWireGuardInvite(config, joinerTunnelIp, endpointCidr, tokenExpiry);
     }
-    saveMutableConfig(stringify(config));
+    saveMutableConfig(config);
 
     await openWireGuardFirewall(endpointCidrs, wireGuardPort(config));
     if (joinerPeerCidr) {
@@ -1832,7 +1832,7 @@ export async function clusterInviteCleanupCmd(options: ClusterInviteCleanupOptio
   const changedWireGuard = removeWireGuardMembers(config, removableTunnelIps);
 
   if (changedPending || changedPeers || removedWireGuard.changed || changedWireGuard) {
-    saveMutableConfig(stringify(config));
+    saveMutableConfig(config);
   }
   if (removablePeerCidrs.length > 0) {
     await closeClusterFirewall(removablePeerCidrs);
@@ -1894,7 +1894,7 @@ export async function clusterJoinCmd(options: ClusterJoinOptions): Promise<void>
       ],
       endpointCidrs: [endpointCidrFromWireGuardEndpoint(wireGuardBundle.peer.endpoint)].filter((cidr): cidr is string => cidr !== null)
     });
-    saveMutableConfig(stringify(config));
+    saveMutableConfig(config);
     await openWireGuardFirewall(wireGuardEndpointCidrs(config), wireGuardPort(config));
     await configureLocalWireGuard(config, wireGuardBundle.privateKey);
   }
@@ -2116,7 +2116,7 @@ export async function clusterOvnConfigureCmd(options: ClusterOvnOptions): Promis
   if (centralAddresses.length > 0) {
     await ensureOvnCaMaterial(config);
   }
-  saveMutableConfig(stringify(config));
+  saveMutableConfig(config);
   await converge(options.skipReconfigure);
 
   console.log(success(`Configured Terrarium OVN network ${network}`));

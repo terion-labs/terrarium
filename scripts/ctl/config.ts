@@ -1,5 +1,5 @@
 import { input } from "@inquirer/prompts";
-import { stringify } from "yaml";
+import { join } from "node:path";
 import { normalizeOidcIssuer, validateEmail, validateLogtoAdminUsername } from "../terrarium-install";
 import {
   cliOption,
@@ -18,12 +18,13 @@ import {
 import { configBoolean, configString, normalizeS3Endpoint } from "../lib/common";
 import { existsSync, readFileSync } from "node:fs";
 import { verifyOidcConfig, verifyS3Config, type OidcVerificationOptions } from "./verify";
-import { exportClusterStoreToConfigFile, importConfigFileToClusterStore } from "../lib/config-store";
+import { exportClusterStoreToConfigFile, importConfigFileToClusterStore, writePrivateConfig, readConfigDocument } from "../lib/config-store";
 import { resolveLocalOidcIssuer, validatePublicIdpProvider } from "../lib/idp-provider";
 
 /** Callback bundle used after any saved config change that affects the running host. */
 export type ReconcileActions = {
   reconfigure: () => Promise<void>;
+  backupsOnly?: () => Promise<void>;
   syncProxy: () => Promise<void>;
   syncIdp: () => Promise<void>;
   readLocalIdpOutputs?: () => Promise<string> | string;
@@ -162,8 +163,15 @@ export async function runReconcileActions(config: MutableConfig, actions: Reconc
 }
 
 async function persistAndReconcile(config: MutableConfig, summary: string, actions: ReconcileActions): Promise<void> {
-  saveMutableConfig(stringify(config));
-  await runReconcileActions(config, actions);
+  const previous = saveMutableConfig(config);
+  const lastApplied = join(process.env.TERRARIUM_STATE_DIR ?? "/var/lib/terrarium", "last-applied.yaml");
+  if (!existsSync(lastApplied)) writePrivateConfig(lastApplied, previous);
+  try {
+    await runReconcileActions(config, actions);
+    writePrivateConfig(lastApplied, readConfigDocument(CONFIG_PATH, "set"));
+  } catch (error) {
+    throw new Error(`Reconciliation failed. Desired settings are saved. Inspect ${lastApplied} and retry reconfigure. ${error instanceof Error ? error.message : ""}`);
+  }
   console.log(success(summary));
 }
 
@@ -405,6 +413,11 @@ export async function setIdpCmd(options: SetIdpOptions, actions: ReconcileAction
   await persistAndReconcile(config, plan.summary, actions);
 }
 
+function backupActions(actions: ReconcileActions): ReconcileActions {
+  if (!actions.backupsOnly) return actions;
+  return { reconfigure: actions.backupsOnly, syncIdp: async () => {}, syncProxy: async () => {}, readLocalIdpOutputs: () => "" };
+}
+
 /** Updates or disables S3 backup export settings. */
 export async function setS3Cmd(options: SetS3Options, actions: ReconcileActions): Promise<void> {
   const config = loadMutableConfig();
@@ -436,7 +449,7 @@ export async function setS3Cmd(options: SetS3Options, actions: ReconcileActions)
     });
   }
 
-  await persistAndReconcile(config, nextEnabled ? "Updated S3 settings" : "Disabled S3 backups", actions);
+  await persistAndReconcile(config, nextEnabled ? "Updated S3 settings" : "Disabled S3 backups", backupActions(actions));
 }
 
 /** Updates or disables syncoid replication settings. */
@@ -460,7 +473,7 @@ export async function setSyncoidCmd(options: SetSyncoidOptions, actions: Reconci
     }
   }
 
-  await persistAndReconcile(config, nextEnabled ? "Updated syncoid settings" : "Disabled syncoid replication", actions);
+  await persistAndReconcile(config, nextEnabled ? "Updated syncoid settings" : "Disabled syncoid replication", backupActions(actions));
 }
 
 /**

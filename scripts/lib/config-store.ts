@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 import { parse } from "yaml";
 
 export const DEFAULT_CONFIG_PATH = "/etc/terrarium/config.yaml";
@@ -19,6 +20,7 @@ type LxcResult = {
 
 type WriteConfigOptions = {
   requireClusterStore?: boolean;
+  expectedRevision?: string;
   localExport?: boolean;
 };
 
@@ -99,178 +101,145 @@ function runLxc(args: string[]): LxcResult {
   };
 }
 
-function patchLxdProjectConfig(config: Record<string, string>): LxcResult {
-  const binary = curlBinary();
-  if (!existsSync(binary) && binary.includes("/")) {
-    return {
-      ok: false,
-      stdout: "",
-      stderr: `missing curl binary: ${binary}`,
-      status: null
-    };
+type Project = { etag: string; description: string; config: Record<string, string> };
+
+function requestProject(update?: Project): Project | null {
+  const args = [
+    "-sS", "--unix-socket", lxdSocketPath(), "--connect-timeout", "5", "--max-time", "12", "-D", "-",
+    ...(update ? ["-X", "PUT", "-H", "Content-Type: application/json", "-H", "If-Match: " + update.etag, "--data-binary", "@-"] : []),
+    "http://lxd/1.0/projects/" + encodeURIComponent(TERRARIUM_CONFIG_PROJECT)
+  ];
+  const result = spawnSync(curlBinary(), args, {
+    encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 15000,
+    input: update ? JSON.stringify({ description: update.description, config: update.config }) : undefined
+  });
+  if (result.status !== 0) throw new Error("LXD configuration unavailable. Check the daemon and local socket.");
+  const [headers, ...body] = result.stdout.split(/\r?\n\r?\n/);
+  const status = Number(headers.split(" ")[1]);
+  if (status === 404 && !update) return null;
+  if (status === 412) throw new Error("Configuration changed concurrently. Reload and retry.");
+  if (status !== 200) throw new Error("LXD configuration request failed (HTTP " + status + ")");
+  if (update) return null;
+
+  const etag = /^etag:[ \t]*(.+)$/im.exec(headers)?.[1].trim();
+  const project = JSON.parse(body.join("\n")).metadata;
+  if (!etag || !project || typeof project.config !== "object" || !project.config || Array.isArray(project.config)) {
+    throw new Error("Invalid LXD configuration response");
   }
-
-  const body = JSON.stringify({ config });
-  const result = spawnSync(
-    binary,
-    [
-      "-fsS",
-      "--unix-socket",
-      lxdSocketPath(),
-      "--connect-timeout",
-      "10",
-      "--max-time",
-      "20",
-      "-X",
-      "PATCH",
-      "-H",
-      "Content-Type: application/json",
-      "--data-binary",
-      "@-",
-      `http://lxd/1.0/projects/${encodeURIComponent(TERRARIUM_CONFIG_PROJECT)}`
-    ],
-    {
-      encoding: "utf8",
-      input: body,
-      maxBuffer: 1024 * 1024 * 4,
-      timeout: 15_000
-    }
-  );
-
-  return {
-    ok: result.status === 0,
-    stdout: result.stdout ?? "",
-    stderr: result.stderr ?? result.error?.message ?? "",
-    status: result.status
-  };
+  return { etag, description: project.description ?? "", config: project.config };
 }
 
-function ensureTerrariumProject(): void {
-  const show = runLxc(["project", "show", TERRARIUM_CONFIG_PROJECT]);
-  if (show.ok) {
-    return;
+function contents(project: Project | null): string | null {
+  const encoded = project?.config[TERRARIUM_CONFIG_KEY];
+  if (encoded === undefined) return null;
+  if (typeof encoded !== "string" || !encoded || Buffer.from(encoded, "base64").toString("base64") !== encoded) {
+    throw new Error("Invalid encoded Terrarium configuration in LXD");
   }
-
-  const create = runLxc(["project", "create", TERRARIUM_CONFIG_PROJECT]);
-  if (!create.ok) {
-    const details = (create.stderr || show.stderr || "unknown LXD error").trim();
-    throw new Error(`failed to create LXD project ${TERRARIUM_CONFIG_PROJECT}: ${details}`);
-  }
+  const yaml = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(encoded, "base64"));
+  decodeConfig(yaml);
+  return yaml;
 }
 
-function readClusterConfigDocument(): string | null {
-  const result = runLxc(["project", "get", TERRARIUM_CONFIG_PROJECT, TERRARIUM_CONFIG_KEY]);
-  if (!result.ok) {
-    return null;
-  }
-
-  const encoded = result.stdout.trim();
-  if (!encoded) {
-    return null;
-  }
-
-  try {
-    return Buffer.from(encoded, "base64").toString("utf8");
-  } catch {
-    return null;
-  }
+export function decodeConfig(content: string): Record<string, unknown> {
+  let value;
+  try { value = parse(content); }
+  catch { throw new Error("Invalid Terrarium YAML configuration"); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected a Terrarium configuration mapping");
+  if ((value.terrarium_config_version ?? 1) !== 1) throw new Error("Unsupported Terrarium configuration version");
+  return value;
 }
 
-function writeClusterConfigDocument(content: string): void {
-  ensureTerrariumProject();
-  const encoded = Buffer.from(content, "utf8").toString("base64");
-  const result = patchLxdProjectConfig({ [TERRARIUM_CONFIG_KEY]: encoded });
-  if (!result.ok) {
-    const details = (result.stderr || "unknown LXD error").trim();
-    throw new Error(`failed to write Terrarium config to LXD dqlite store: ${details}`);
+export function configRevision(document: string | null) {
+  return document === null ? "missing" : createHash("sha256").update(document).digest("hex");
+}
+
+function writeClusterConfigDocument(content: string, expectedRevision?: string) {
+  decodeConfig(content);
+  let project = requestProject();
+  if (!project && (!expectedRevision || expectedRevision === "missing")) {
+    const creation = runLxc(["project", "create", TERRARIUM_CONFIG_PROJECT]);
+    if (!creation.ok) throw new Error("Unable to initialize the Terrarium config project");
+    project = requestProject();
   }
+  if (!project) throw new Error("Missing Terrarium configuration project");
+  const current = contents(project);
+  if (expectedRevision && configRevision(current) !== expectedRevision) {
+    throw new Error("Configuration changed concurrently. Reload and retry.");
+  }
+  if (current === content) return;
+  project.config[TERRARIUM_CONFIG_KEY] = Buffer.from(content).toString("base64");
+  requestProject(project);
+}
+
+export function readConfigSnapshot(path: string) {
+  const backend = configuredBackend();
+  if (backend !== "file" && shouldUseClusterStore(path)) {
+    const document = contents(requestProject());
+    if (document !== null) return { document, store: "LXD dqlite project " + TERRARIUM_CONFIG_PROJECT, revision: configRevision(document) };
+    if (backend === "lxd-dqlite") throw new Error("Terrarium config was not found in the LXD dqlite store");
+    if (existsSync(path)) return { document: readFileSync(path, "utf8"), store: "file fallback", revision: "missing" };
+  }
+  if (!existsSync(path)) throw new Error("missing file: " + path);
+  const document = readFileSync(path, "utf8");
+  return { document, store: "file", revision: configRevision(document) };
 }
 
 export function readConfigDocument(path: string, _prefix: string): string {
-  const backend = configuredBackend();
-  if (backend !== "file" && shouldUseClusterStore(path)) {
-    const clusterDocument = readClusterConfigDocument();
-    if (clusterDocument !== null) {
-      return clusterDocument;
-    }
-    if (backend === "lxd-dqlite") {
-      throw new Error("Terrarium config was not found in the LXD dqlite store");
-    }
-  }
-
-  if (!existsSync(path)) {
-    throw new Error(`missing file: ${path}`);
-  }
-  return readFileSync(path, "utf8");
+  return readConfigSnapshot(path).document;
 }
 
 export function readConfigYaml<T>(path: string, prefix: string): T {
-  return (parse(readConfigDocument(path, prefix)) ?? {}) as T;
+  return decodeConfig(readConfigDocument(path, prefix)) as T;
 }
 
-export function hasConfigDocument(path: string, prefix: string): boolean {
-  try {
-    readConfigDocument(path, prefix);
-    return true;
-  } catch {
-    return false;
+export function hasConfigDocument(path: string, _prefix: string): boolean {
+  if (configuredBackend() === "file" || !shouldUseClusterStore(path)) return existsSync(path);
+  // A pristine host does not yet have an LXD socket or installation.
+  if (!process.env.TERRARIUM_LXD_SOCKET && !existsSync(lxdSocketPath()) && !existsSync("/opt/terrarium/dist/terrariumctl")) {
+    return existsSync(path);
   }
+  return contents(requestProject()) !== null || (configuredBackend() === "auto" && existsSync(path));
 }
 
 export function removeConfigExport(path: string): void {
   rmSync(path, { force: true });
 }
 
+export function writePrivateConfig(path: string, content: string) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = mkdtempSync(join(dirname(path), ".config-"));
+  try {
+    const next = join(temp, "next");
+    writeFileSync(next, content, { mode: 0o600, flag: "wx" });
+    renameSync(next, path);
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+}
+
 export function writeConfigDocument(path: string, content: string, options: WriteConfigOptions = {}): void {
   const backend = configuredBackend();
-  const syncCluster = backend !== "file" && shouldUseClusterStore(path);
-  const writeLocalExport = !syncCluster || options.localExport === true || (!options.requireClusterStore && backend !== "lxd-dqlite");
-
-  if (syncCluster && (options.requireClusterStore || backend === "lxd-dqlite")) {
-    writeClusterConfigDocument(content);
-    if (!writeLocalExport) {
+  if (backend !== "file" && shouldUseClusterStore(path)) {
+    writeClusterConfigDocument(content, options.expectedRevision);
+    if (!options.localExport && (backend === "lxd-dqlite" || options.requireClusterStore)) {
       removeConfigExport(path);
       return;
     }
+  } else if (options.expectedRevision && configRevision(existsSync(path) ? readFileSync(path, "utf8") : null) !== options.expectedRevision) {
+    throw new Error("Configuration changed concurrently. Reload and retry.");
   }
-
-  if (writeLocalExport) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o755 });
-    writeFileSync(path, content, "utf8");
-    chmodSync(path, 0o600);
-  }
-
-  if (!syncCluster || options.requireClusterStore || backend === "lxd-dqlite") {
-    return;
-  }
-
-  try {
-    writeClusterConfigDocument(content);
-  } catch {
-    // In auto mode the local file remains the bootstrap/recovery fallback until
-    // LXD is initialized and the dqlite-backed store exists.
-  }
+  writePrivateConfig(path, content);
 }
 
 export function importConfigFileToClusterStore(path: string, _prefix: string): void {
-  if (!existsSync(path)) {
-    throw new Error(`missing file: ${path}`);
-  }
-  writeClusterConfigDocument(readFileSync(path, "utf8"));
+  writeClusterConfigDocument(readFileSync(path, "utf8"), process.env.TERRARIUM_EXPECTED_REVISION);
 }
 
-export function exportClusterStoreToConfigFile(path: string, prefix: string): boolean {
-  const clusterDocument = readClusterConfigDocument();
-  if (clusterDocument === null) {
-    return false;
-  }
-  writeConfigDocument(path, clusterDocument, { requireClusterStore: false, localExport: true });
+export function exportClusterStoreToConfigFile(path: string, _prefix: string): boolean {
+  const document = contents(requestProject());
+  if (document === null) return false;
+  writePrivateConfig(path, document);
   return true;
 }
 
 export function configStoreSummary(path: string): string {
-  if (configuredBackend() === "file" || !shouldUseClusterStore(path)) {
-    return "file";
-  }
-  return readClusterConfigDocument() === null ? "file fallback" : `LXD dqlite project ${TERRARIUM_CONFIG_PROJECT}`;
+  return readConfigSnapshot(path).store;
 }

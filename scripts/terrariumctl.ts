@@ -64,6 +64,7 @@ async function confirmDestructive(message: string): Promise<void> {
 /** Shared callback bundle used by all `set ...` commands after config changes. */
 const reconcileActions = {
   reconfigure: () => reconfigureCmd({ applyHardening: false }),
+  backupsOnly: () => reconfigureCmd({ applyHardening: false, backupsOnly: true }),
   syncProxy: syncProxyConfig,
   syncIdp: syncIdpConfig
 };
