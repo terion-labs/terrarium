@@ -74,7 +74,7 @@ async function checkRemoval(name: string, options: PreviewOptions, run: LxdRunne
   const guest = await readInstance(name, run);
   assertLease(guest, options.owner);
   const config = guest.config;
-  if (!options.id || !options.revision || config[PREVIEW] !== options.id || config[LEASE] !== options.id ||
+  if (!config["volatile.uuid"] || !options.id || !options.revision || config[PREVIEW] !== options.id || config[LEASE] !== options.id ||
       config["user.terrarium.revision"] !== options.revision) throw new Error("Preview ID or revision differs. Refusing stale cleanup.");
   const roots = Object.values(guest.expanded_devices).filter(device => device.type === "disk" && device.path === "/");
   if (roots.length !== 1 || roots[0].source) throw new Error("Cannot verify the preview root disk.");
