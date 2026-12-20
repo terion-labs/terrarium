@@ -1,0 +1,8 @@
+[Unit]
+Description=Stop expired Terrarium workloads on this member
+After=snap.lxd.daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/terrariumctl workload expire
+TimeoutStartSec=15min

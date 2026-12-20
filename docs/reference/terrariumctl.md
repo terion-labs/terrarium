@@ -48,6 +48,8 @@
 
 ## launch
 
+Use `--owner`, `--purpose` and `--ttl 2h` for leased guests. Use `--egress none` for an offline guest. Launch and image launch support `--resume ID` for incomplete provisioning. See [temporary workloads and previews](../operations/workloads.md) for `workload renew`, `workload expire`, `workload fork` and `preview plan|create|remove`.
+
 `trm launch` wraps `lxc launch` and adds Terrarium provisioning shortcuts. Basic LXD-style launches work as expected:
 
 ```bash

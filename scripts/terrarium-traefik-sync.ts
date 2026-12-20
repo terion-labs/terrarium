@@ -540,11 +540,13 @@ function parseProxyItem(item: string): HttpProxyItem | TransportProxyItem {
   };
 }
 
-/** Validates the public `user.proxy` label grammar used by Terrarium route sync. */
+/** Parses the public `user.proxy` label grammar shared by launch and sync. */
+export function parseProxyLabel(label: string): Array<HttpProxyItem | TransportProxyItem> {
+  return splitProxyItems(label).map(parseProxyItem);
+}
+
 export function validateProxyLabel(label: string): void {
-  for (const item of splitProxyItems(label)) {
-    parseProxyItem(item);
-  }
+  parseProxyLabel(label);
 }
 
 function zitadelCurlBase(authDomain: string, pat: string, method: "GET" | "POST" | "PUT" | "DELETE", url: string): string[] {

@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { stringify } from "yaml";
-import { runInteractive, runText, shellEscape } from "../lib/common";
-import { validateProxyLabel } from "../terrarium-traefik-sync";
-import { cliOption, PREFIX } from "./context";
-import { instanceType, lxcArgs, lxcCommand, readinessTimeout, record, vmLaunchTarget, waitForInstanceReady } from "../lib/lxd-instance";
+import { runAllowFailure, shellEscape } from "../lib/common";
+import { parseProxyLabel } from "../terrarium-traefik-sync";
+import { cliOption } from "./context";
+import { createHash, randomUUID } from "node:crypto";
+import { disconnectWorkload, EXPIRY, LEASE, OWNER, PREVIEW, workloadLabels, workloadName, type WorkloadOptions } from "./workload";
+import { instanceType, lxcArgs, lxcCommand, readinessTimeout, record, vmLaunchTarget, waitForInstanceReady, readInstance, type LxdRunner } from "../lib/lxd-instance";
 
-const LXC = process.env.TERRARIUM_LXC_BIN ?? "/snap/bin/lxc";
 const LAUNCH_DIR = "/var/lib/terrarium-launch";
 
 type GitAsset = {
@@ -34,7 +35,10 @@ type LaunchCloudInitPlan = {
   variables: Record<string, string>;
 };
 
-export type LaunchOptions = {
+export type LaunchOptions = WorkloadOptions & {
+  resume?: string;
+  healthPath?: string;
+  preview?: { revision: string; backup: string };
   vm?: boolean;
   target?: string;
   wait?: boolean;
@@ -57,6 +61,9 @@ export type LaunchPlan = {
   args: string[];
   instanceName: string;
   cloudInit?: string;
+  routes: ReturnType<typeof parseProxyLabel>;
+  operation?: string;
+  fingerprint?: string;
 };
 
 type CloudInitFile = {
@@ -76,6 +83,11 @@ type CloudInit = {
 export function launchOptionsFromCli(options: Record<string, unknown>): LaunchOptions {
   return {
     vm: options.vm === true ? true : undefined,
+    owner: cliOption(options, "owner"),
+    ttl: cliOption(options, "ttl"),
+    purpose: cliOption(options, "purpose"),
+    egress: cliOption(options, "egress"),
+    resume: cliOption(options, "resume"),
     target: cliOption(options, "target"),
     wait: options.wait === true,
     timeout: cliOption(options, "timeout"),
@@ -307,12 +319,15 @@ function assetPath(asset: LaunchAsset, gitTargets: Map<GitAsset, string>): strin
 }
 
 function cloneCommand(asset: GitAsset, target: string): string {
-  const commands = [`rm -rf ${shellEscape(target)}`, `git clone --depth 1 ${shellEscape(asset.repo)} ${shellEscape(target)}`];
+  const dir = shellEscape(target);
+  const commands = [`rm -rf ${dir}`, `git clone --depth 1 ${asset.ref ? "--no-checkout " : ""}${shellEscape(asset.repo)} ${dir}`];
   if (asset.ref) {
-    commands.push(`git -C ${shellEscape(target)} fetch --depth 1 origin ${shellEscape(asset.ref)} || true`);
-    commands.push(`git -C ${shellEscape(target)} checkout ${shellEscape(asset.ref)} || git -C ${shellEscape(target)} checkout FETCH_HEAD`);
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(asset.ref)) throw new Error("Invalid Git revision.");
+    commands.push(`git -C ${dir} fetch --depth 1 origin ${shellEscape(asset.ref)}`);
+    commands.push(`git -C ${dir} checkout --detach FETCH_HEAD`);
+    if (/^[a-f0-9]{40}$/i.test(asset.ref)) commands.push(`test "$(git -C ${dir} rev-parse HEAD)" = ${shellEscape(asset.ref.toLowerCase())}`);
   }
-  return commands.join(" && ");
+  return commands.join("\n");
 }
 
 function requirementCommand(path: string): string {
@@ -334,15 +349,10 @@ function rolePlaybook(roles: string[]): string {
   ]);
 }
 
-function command(value: string, withVariables = false): string[] {
-  const prefix = withVariables ? `if [ -f ${shellEscape(`${LAUNCH_DIR}/vars.sh`)} ]; then . ${shellEscape(`${LAUNCH_DIR}/vars.sh`)}; fi; ` : "";
-  return ["bash", "-lc", `${prefix}${value}`];
-}
-
 function generatedCloudInit(options: LaunchOptions): string {
   const plan = buildCloudInitPlan(options);
   const files: CloudInitFile[] = [];
-  const commands: string[][] = [command(`mkdir -p ${shellEscape(LAUNCH_DIR)}`)];
+  const commands = [`mkdir -p ${shellEscape(LAUNCH_DIR)}`];
   const gitAssets = [...plan.requirements, ...plan.playbooks, ...plan.composeFiles].filter((asset): asset is GitAsset => asset.kind === "git");
   const localAssets = [...plan.requirements, ...plan.playbooks, ...plan.composeFiles].filter((asset): asset is LocalAsset => asset.kind === "local");
   const gitTargets = new Map(gitAssets.map((asset, index) => [asset, `${LAUNCH_DIR}/git-${index + 1}`] as const));
@@ -354,60 +364,40 @@ function generatedCloudInit(options: LaunchOptions): string {
     files.push({ path: asset.targetPath, permissions: "0600", content: asset.content });
   }
   if (hasVariables) {
+    commands.push(`. ${shellEscape(`${LAUNCH_DIR}/vars.sh`)}`);
     files.push({ path: varsEnvPath, permissions: "0600", content: renderDotEnv(plan.variables) });
     files.push({ path: `${LAUNCH_DIR}/vars.sh`, permissions: "0600", content: renderShellEnv(plan.variables) });
     files.push({ path: varsJsonPath, permissions: "0600", content: `${JSON.stringify(plan.variables, null, 2)}\n` });
   }
-  gitAssets.forEach((asset) => commands.push(command(cloneCommand(asset, gitTargets.get(asset) ?? `${LAUNCH_DIR}/git`), hasVariables)));
+  for (const [asset, target] of gitTargets) commands.push(cloneCommand(asset, target));
+  for (const asset of plan.requirements) commands.push(requirementCommand(assetPath(asset, gitTargets)));
+
+  const playbook = (path: string) => `ansible-playbook -i localhost, -c local ${hasVariables ? `--extra-vars @${shellEscape(varsJsonPath)} ` : ""}${shellEscape(path)}`;
+  if (plan.roles.length) {
+    const rolesPath = `${LAUNCH_DIR}/galaxy-roles.yml`;
+    files.push({ path: rolesPath, permissions: "0600", content: rolePlaybook(plan.roles) });
+    for (const role of plan.roles) commands.push(`ansible-galaxy role install ${shellEscape(role)}`);
+    commands.push(playbook(rolesPath));
+  }
+  for (const asset of plan.playbooks) commands.push(playbook(assetPath(asset, gitTargets)));
 
   const hasCompose = plan.composeFiles.length > 0;
+  if (hasCompose) {
+    commands.push("systemctl enable --now docker");
+    for (const asset of plan.composeFiles) {
+      commands.push(`docker compose ${hasVariables ? `--env-file ${shellEscape(varsEnvPath)} ` : ""}-f ${shellEscape(assetPath(asset, gitTargets))} up -d`);
+    }
+  }
+
   const cloudInit: CloudInit = {
     package_update: true,
-    packages: [
-      "ca-certificates",
-      "curl",
-      "git",
-      "python3",
-      "python3-apt",
-      "ansible",
-      ...(hasCompose ? ["docker.io", "docker-compose-v2"] : [])
-    ],
+    packages: ["ca-certificates", "curl", "git", "python3", "python3-apt", "ansible",
+      ...(hasCompose ? ["docker.io", "docker-compose-v2"] : [])],
     write_files: files,
-    runcmd: commands,
+    // One fail-fast script prevents deploying a different ref after a failed checkout.
+    runcmd: [["bash", "-ec", commands.join("\n")]],
     final_message: "Terrarium launch provisioning finished."
   };
-
-  plan.requirements.forEach((asset) => cloudInit.runcmd?.push(command(requirementCommand(assetPath(asset, gitTargets)), hasVariables)));
-
-  if (plan.roles.length > 0) {
-    const rolesPath = `${LAUNCH_DIR}/galaxy-roles.yml`;
-    cloudInit.write_files?.push({ path: rolesPath, permissions: "0600", content: rolePlaybook(plan.roles) });
-    for (const role of plan.roles) {
-      cloudInit.runcmd?.push(command(`ansible-galaxy role install ${shellEscape(role)}`, hasVariables));
-    }
-    cloudInit.runcmd?.push(
-      command(`ansible-playbook -i localhost, -c local ${hasVariables ? `--extra-vars @${shellEscape(varsJsonPath)} ` : ""}${shellEscape(rolesPath)}`, hasVariables)
-    );
-  }
-
-  plan.playbooks.forEach((asset) => {
-    cloudInit.runcmd?.push(
-      command(
-        `ansible-playbook -i localhost, -c local ${hasVariables ? `--extra-vars @${shellEscape(varsJsonPath)} ` : ""}${shellEscape(assetPath(asset, gitTargets))}`,
-        hasVariables
-      )
-    );
-  });
-
-  if (hasCompose) {
-    cloudInit.runcmd?.push(command("systemctl enable --now docker", hasVariables));
-    plan.composeFiles.forEach((asset) => {
-      cloudInit.runcmd?.push(
-        command(`docker compose ${hasVariables ? `--env-file ${shellEscape(varsEnvPath)} ` : ""}-f ${shellEscape(assetPath(asset, gitTargets))} up -d`, hasVariables)
-      );
-    });
-  }
-
   if (cloudInit.write_files?.length === 0) {
     delete cloudInit.write_files;
   }
@@ -432,20 +422,31 @@ function needsGeneratedCloudInit(options: LaunchOptions): boolean {
   );
 }
 
-export function buildLaunchPlan(image: string, name: string, options: LaunchOptions = {}): LaunchPlan {
+function prepareLaunch(image: string, name: string, options: LaunchOptions) {
   const normalizedImage = image.trim();
   const normalizedName = name.trim();
   if (!normalizedImage || !normalizedName) {
     throw new Error("launch requires: <image> <name>");
   }
 
+  workloadName(normalizedName);
+  if (normalizedImage.startsWith("-")) throw new Error("Invalid image name.");
+  if (options.egress === "none" && (options.proxies?.length || needsGeneratedCloudInit(options))) {
+    throw new Error("An offline guest cannot publish routes or download provisioning packages. Use a prepared image or raw offline cloud-init.");
+  }
+  const operation = options.resume || randomUUID();
+  const labels = workloadLabels(options, Date.now(), operation);
+  if (options.preview && !options.ttl) throw new Error("Every preview needs an expiry.");
+  if (options.preview) {
+    labels.push(PREVIEW + "=" + operation, "user.terrarium.revision=" + options.preview.revision, "user.terrarium.backup=" + options.preview.backup);
+  }
+  const proxyLabel = options.proxies?.join(",") || "";
+  const routes = proxyLabel ? parseProxyLabel(proxyLabel) : [];
+  if (options.resume && !/^[a-f0-9-]{36}$/.test(options.resume)) throw new Error("Use the --resume ID printed by the failed launch.");
   validateResourceValue(options.disk, "--disk");
   validateResourceValue(options.memory, "--memory");
   validateResourceValue(options.cpu, "--cpu");
   readinessTimeout(options.timeout);
-  if (options.vm && options.profiles?.some((profile) => ["default", "terrarium", "strict", "dev", "kvm"].includes(profile))) {
-    throw new Error("Container profiles cannot be used for VMs; choose vm, vm-dev, or a VM-compatible custom profile");
-  }
 
   if (options.cloudInit && needsGeneratedCloudInit(options)) {
     throw new Error("--cloud-init cannot be combined with --requirements, --playbook, --role, --docker-compose, --var, or --vars");
@@ -456,7 +457,17 @@ export function buildLaunchPlan(image: string, name: string, options: LaunchOpti
     : needsGeneratedCloudInit(options)
       ? generatedCloudInit(options)
       : undefined;
-  const args = lxcArgs(cloudInit ? "init" : "launch", normalizedImage, normalizedName);
+  return { normalizedImage, normalizedName, cloudInit, operation, labels, proxyLabel, routes };
+}
+
+function finalizeLaunch(inputs: ReturnType<typeof prepareLaunch>, options: LaunchOptions): LaunchPlan {
+  const { normalizedImage, normalizedName, cloudInit, operation, labels, proxyLabel, routes } = inputs;
+  if (options.vm && options.profiles?.some((profile) => ["default", "terrarium", "strict", "dev", "kvm"].includes(profile))) {
+    throw new Error("Container profiles cannot be used for VMs; choose vm, vm-dev, or a VM-compatible custom profile");
+  }
+  const staged = Boolean(cloudInit || options.egress === "none");
+  if (options.resume && !staged) throw new Error("Only a staged launch can be resumed.");
+  const args = lxcArgs(staged ? "init" : "launch", normalizedImage, normalizedName);
   if (options.vm) args.push("--vm");
   if (options.target) args.push("--target", options.target);
   for (const profile of options.profiles?.length ? options.profiles : options.vm ? ["vm"] : []) {
@@ -471,13 +482,16 @@ export function buildLaunchPlan(image: string, name: string, options: LaunchOpti
   if (options.cpu) {
     args.push("--config", `limits.cpu=${options.cpu}`);
   }
-  if ((options.proxies?.length ?? 0) > 0) {
-    const proxyLabel = (options.proxies ?? []).join(",");
-    validateProxyLabel(proxyLabel);
-    args.push("--config", `user.proxy=${proxyLabel}`);
-  }
+  if (proxyLabel && !options.preview) args.push("--config", "user.proxy=" + proxyLabel);
+  const fingerprint = createHash("sha256").update(JSON.stringify([args, cloudInit, proxyLabel, options.healthPath, options.ttl,
+    labels.filter(label => !label.startsWith(EXPIRY + "="))])).digest("hex");
+  for (const label of labels) args.push("--config", label);
+  if (staged) args.push("--config", "user.terrarium.launch_id=" + operation, "--config", "user.terrarium.launch_plan=" + fingerprint);
+  return { args, instanceName: normalizedName, routes, cloudInit, ...(staged ? { operation, fingerprint } : {}) };
+}
 
-  return cloudInit ? { args, instanceName: normalizedName, cloudInit } : { args, instanceName: normalizedName };
+export function buildLaunchPlan(image: string, name: string, options: LaunchOptions = {}): LaunchPlan {
+  return finalizeLaunch(prepareLaunch(image, name, options), options);
 }
 
 export function buildLaunchArgs(image: string, name: string, options: LaunchOptions = {}): string[] {
@@ -485,8 +499,7 @@ export function buildLaunchArgs(image: string, name: string, options: LaunchOpti
 }
 
 export async function launchCmd(image: string, name: string, options: LaunchOptions): Promise<void> {
-  // Validate local files and flags before contacting an image server.
-  buildLaunchPlan(image, name, options);
+  const inputs = prepareLaunch(image, name, options);
   const info = await lxcCommand(["image", "info", image, ...(options.vm ? ["--vm"] : [])], { timeoutMs: 120_000 });
   const type = instanceType(info.match(/^Type: (.+)$/m)?.[1]?.trim());
   if (options.vm && type !== "virtual-machine") throw new Error(`Image ${image} is a container image, not a VM image`);
@@ -500,11 +513,92 @@ export async function launchCmd(image: string, name: string, options: LaunchOpti
       if (incompatible.length) throw new Error(`Profile ${profile} contains container-only settings: ${incompatible.join(", ")}`);
     }
   }
-  const plan = buildLaunchPlan(image, name, resolved);
-  await runInteractive(plan.args, PREFIX);
-  if (plan.cloudInit) {
-    await lxcCommand(["config", "set", plan.instanceName, "cloud-init.user-data", "-"], { stdin: plan.cloudInit });
-    await runInteractive(lxcArgs("start", plan.instanceName), PREFIX);
+  await executeLaunch(finalizeLaunch(inputs, resolved), resolved);
+}
+
+/** Never re-send user data to an existing guest identified by name alone. */
+async function verifyResume(plan: LaunchPlan, options: LaunchOptions, run: LxdRunner): Promise<void> {
+  const existing = await readInstance(plan.instanceName, run);
+  const config = existing.config;
+  if (existing.status.toLowerCase() !== "stopped" || !plan.operation || !plan.fingerprint ||
+      config["user.terrarium.launch_id"] !== plan.operation || config["user.terrarium.launch_plan"] !== plan.fingerprint ||
+      config[OWNER] !== options.owner || (options.ttl && (config[LEASE] !== plan.operation || !(Date.parse(config[EXPIRY]) > Date.now()))) ||
+      (config["cloud-init.user-data"] && config["cloud-init.user-data"] !== plan.cloudInit)) {
+    throw new Error(`${plan.instanceName}: resume requires the same incomplete launch, unchanged inputs and an unexpired stopped guest.`);
   }
-  if (resolved.wait) await waitForInstanceReady(plan.instanceName, { provisioning: true, timeoutMs: readinessTimeout(resolved.timeout) });
+}
+
+export async function executeLaunch(plan: LaunchPlan, options: LaunchOptions, run: LxdRunner = runAllowFailure): Promise<void> {
+  const name = plan.instanceName;
+  const expiry = plan.args.find(arg => arg.startsWith(EXPIRY + "="))?.slice(EXPIRY.length + 1);
+  if (expiry && Date.parse(expiry) <= Date.now()) throw new Error("The workload expired during planning. Review its lifetime.");
+  if (options.resume) {
+    await verifyResume(plan, options, run);
+  } else {
+    const result = await run(plan.args, { timeoutMs: 30 * 60_000 });
+    if (result.exitCode !== 0) {
+      throw new Error(`${name}: creation failed (exit ${result.exitCode}). Check lxc info ${name} and the selected image, profile and limits.`);
+    }
+    console.log(`${name}: instance created.`);
+  }
+  if (plan.operation) {
+    if (options.preview) console.log("Preview ID " + plan.operation);
+    let phase = "network isolation";
+    try {
+      if (options.egress === "none") await disconnectWorkload(name, run);
+      if (plan.cloudInit) {
+        phase = "cloud-init configuration";
+        await lxcCommand(["config", "set", name, "cloud-init.user-data", "-"], { stdin: plan.cloudInit, timeoutMs: 30_000 }, run);
+      }
+      phase = "start";
+      await lxcCommand(["start", name], { timeoutMs: 120_000 }, run);
+    } catch {
+      throw new Error(`${name}: ${phase} failed. Check lxc info ${name}. If stopped, repeat the original command with --resume ${plan.operation}.`);
+    }
+    try {
+      await lxcCommand(["config", "unset", name, "user.terrarium.launch_id"], { timeoutMs: 15_000 }, run);
+    } catch {
+      throw new Error(`${name} started but could not clear the launch marker. Inspect lxc info ${name} before further changes.`);
+    }
+  }
+  console.log(`${name}: started.`);
+  if (!options.wait) {
+    console.log(`${name}: readiness unchecked. Check lxc exec ${name} -- cloud-init status --long.`);
+    return;
+  }
+  const deadline = Date.now() + readinessTimeout(options.timeout);
+  await waitForInstanceReady(name, { provisioning: true, timeoutMs: deadline - Date.now() }, run);
+  console.log(`${name}: guest agent ready and cloud-init complete.`);
+  for (const route of plan.routes) {
+    if (route.kind !== "http") {
+      console.log(`${name}: probe ${route.kind} port ${route.hostPort} with the service's client.`);
+      continue;
+    }
+    const path = options.healthPath ?? route.path;
+    const probe = ["curl", "-qgsS", "--max-time", "5", "-o", "/dev/null", "-w", "%{http_code}", "--"];
+    await waitForHttp(name, "backend", lxcArgs("exec", name, "--", ...probe, `http://127.0.0.1:${route.targetPort}${path}`), deadline, run);
+    if (options.preview) {
+      await lxcCommand(["config", "set", name, "user.proxy=" + options.proxies!.join(",")], { timeoutMs: 15_000 }, run);
+    }
+    if (route.wildcardBaseHost) {
+      console.log(`${name}: test the wildcard route with a concrete hostname.`);
+      continue;
+    }
+    await waitForHttp(name, route.auth.enabled ? "public authentication gateway" : "public route",
+      [...probe, `${route.scheme}://${route.host}${path}`], deadline, run, route.auth.enabled);
+  }
+}
+
+async function waitForHttp(name: string, phase: string, args: string[], deadline: number, run: LxdRunner, allowLoginRedirect = false): Promise<void> {
+  while (Date.now() < deadline) {
+    const result = await run(args, { timeoutMs: Math.min(6000, Math.max(1, deadline - Date.now())) });
+    const status = Number(result.stdout.trim());
+    if (result.exitCode === 0 && (status >= 200 && status < 300 || allowLoginRedirect && [302, 303, 307].includes(status))) {
+      console.log(`${name}: ${phase} reachable.`);
+      return;
+    }
+    await Bun.sleep(Math.max(0, Math.min(1000, deadline - Date.now())));
+  }
+  const next = phase === "backend" ? "check curl, the listener and health path inside the guest" : "check DNS, TLS and trm proxy sync";
+  throw new Error(`${name}: ${phase} did not become ready. Please ${next}. Guest retained.`);
 }

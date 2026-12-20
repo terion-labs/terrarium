@@ -42,6 +42,8 @@ import { execCmd } from "./ctl/exec";
 import { imageCreateCmd, imageDeleteCmd, imageLaunchCmd, imageListCmd } from "./ctl/image";
 import { idpBackupCmd, idpLogsCmd, idpRestoreCmd, idpStatusCmd } from "./ctl/idp";
 import { launchCmd, launchOptionsFromCli } from "./ctl/launch";
+import { previewCmd } from "./ctl/preview";
+import { expireWorkloads, renewWorkload, forkWorkload } from "./ctl/workload";
 import { statusCmd } from "./ctl/status";
 import { reconfigureCmd } from "./ctl/system";
 import { updateCmd } from "./ctl/update";
@@ -143,6 +145,11 @@ cli
 /** Both entry points expose the same provisioning and instance options. */
 function withLaunchOptions(command: Command): Command {
   return command
+  .option("--owner <name>", "Workload owner, required with --ttl", STRING_OPTION)
+  .option("--purpose <text>", "Short workload description", STRING_OPTION)
+  .option("--ttl <duration>", "Stop after 30m, 4h or 2d and retain storage", STRING_OPTION)
+  .option("--egress <policy>", "Inherit the profile network or disconnect all NICs with none", STRING_OPTION)
+  .option("--resume <id>", "Resume an incomplete launch with the same inputs", STRING_OPTION)
   .option("--vm", "Create an LXD virtual machine")
   .option("--target <member>", "Cluster member for the new instance", STRING_OPTION)
   .option("--wait", "Wait for the guest agent and cloud-init to finish")
@@ -168,6 +175,34 @@ withLaunchOptions(cli.command("launch <image> <name>", "Launch an LXD container 
   .action(async (image, name, options) => {
     await launchCmd(image as string, name as string, launchOptionsFromCli(options as Record<string, unknown>));
   });
+
+cli.command("workload <action> [...args]", "Manage workload lifetimes and create private snapshot forks")
+  .option("--owner <name>", "Exact owner identifier", STRING_OPTION)
+  .option("--ttl <duration>", "Lifetime from now, for example 2h", STRING_OPTION)
+  .usage("workload renew NAME --owner OWNER --ttl 4h\n  terrariumctl workload fork SOURCE/SNAPSHOT NAME --owner OWNER --ttl 2h\n  terrariumctl workload expire")
+  .action(async (action, args: string[], options) => {
+    const lease = { owner: cliOption(options, "owner"), ttl: cliOption(options, "ttl") };
+    if (action === "expire" && !args.length) return expireWorkloads();
+    if (action === "renew" && args.length === 1) return renewWorkload(args[0], lease);
+    if (action === "fork" && args.length === 2) return forkWorkload(args[0], args[1], lease);
+    throw new Error("Use workload renew NAME, workload fork INSTANCE/SNAPSHOT NAME or workload expire.");
+  });
+
+cli.command("preview <action> <name>", "Plan, create or remove a pinned Compose preview")
+  .option("--file <path>", "Version 1 workload YAML file", STRING_OPTION)
+  .option("--owner <name>", "Exact preview owner", STRING_OPTION)
+  .option("--id <id>", "Exact preview ID for removal", STRING_OPTION)
+  .option("--revision <sha>", "Expected full Git commit ID, required for removal", STRING_OPTION)
+  .option("--vars <path>", "Trusted host dotenv file for this preview", STRING_OPTION)
+  .option("--timeout <seconds>", "Maximum readiness wait", STRING_OPTION)
+  .option("--resume <id>", "Resume an incomplete preview launch", STRING_OPTION)
+  .option("--yes", "Confirm deletion of the preview root disk")
+  .usage("preview plan|create NAME --owner OWNER --file workload.yml\n  terrariumctl preview remove NAME --owner OWNER --id ID --revision SHA --yes")
+  .action((action, name, options) => previewCmd(action, name, {
+    file: cliOption(options, "file"), owner: cliOption(options, "owner"), id: cliOption(options, "id"),
+    revision: cliOption(options, "revision"), yes: options.yes === true, resume: cliOption(options, "resume"),
+    vars: cliOption(options, "vars"), timeout: cliOption(options, "timeout")
+  }));
 
 withLaunchOptions(cli.command("image <action> [...args]", "Golden image operations: create, list, launch, delete"))
   .option("--snapshot <name>", "Publish an existing instance snapshot", STRING_OPTION)

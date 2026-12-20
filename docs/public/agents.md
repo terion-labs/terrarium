@@ -167,6 +167,10 @@ trm exec NAME --user ubuntu                 # another container user
 
 Other useful commands: `lxc list`, `lxc list NAME -c n4` (private IPv4), `lxc stop|start|restart|delete NAME`, `lxc config show NAME`.
 
+## Temporary guests
+
+Use `trm launch ubuntu:24.04 build-42 --owner team-ci --ttl 2h --cpu 2 --memory 4GiB --disk 20GiB` for a time-limited guest. To extend its deadline, run `trm workload renew build-42 --owner team-ci --ttl 4h`. Expiry stops the guest and retains storage. Use `--egress none` with prebuilt images for offline work. See [temporary workloads and previews](https://terrarium.terion.name/operations/workloads) for private forks and reviewed, commit-pinned Compose deployments.
+
 ## Templating containers with `trm launch`
 
 Provisioning flags generate cloud-init that runs inside the new container on first boot:
