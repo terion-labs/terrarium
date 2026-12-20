@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { statSync, existsSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmdirSync, statSync, existsSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  configRevision,
   readConfigSnapshot,
   exportClusterStoreToConfigFile,
   hasConfigDocument,
@@ -50,6 +51,10 @@ args_log=${JSON.stringify(argsLog)}
 body_log=${JSON.stringify(bodyLog)}
 if [[ "$*" != *"-X PUT"* ]]; then
   if [[ -e "$store.offline" ]]; then exit 7; fi
+  if [[ -e "$store.invalid" ]]; then
+    printf 'HTTP/1.1 200 OK\\r\\nETag: "test"\\r\\n\\r\\nprivate-failure'
+    exit 0
+  fi
   printf 'HTTP/1.1 200 OK\\r\\nETag: "revision-1"\\r\\n\\r\\n'
   if [[ -f "$store" ]]; then
     printf '{"metadata":{"config":{"user.terrarium.config_b64":"%s"}}}' "$(cat "$store")"
@@ -64,6 +69,7 @@ if [[ -f "$store.conflict" ]]; then
   printf 'HTTP/1.1 412 Precondition Failed\\r\\n\\r\\n'
   exit 0
 fi
+printf 'HTTP/1.1 100 Continue\\r\\n\\r\\n'
 body="$(cat)"
 printf '%s' "$body" > "$body_log"
 printf '%s' "$body" | sed -n 's/.*"user\\.terrarium\\.config_b64":"\\([^"]*\\)".*/\\1/p' > "$store"
@@ -115,7 +121,9 @@ describe("Terrarium config store", () => {
         () => {
           importConfigFileToClusterStore(configPath, "test");
           expect(readConfigDocument(configPath, "test")).toBe("terrarium_root_domain: example.test\n");
-          expect(readFileSync(join(tempDir, "curl-args"), "utf8")).not.toContain(Buffer.from("terrarium_root_domain: example.test\n").toString("base64"));
+          expect(readFileSync(join(tempDir, "curl-args"), "utf8")).not.toContain(
+            Buffer.from("terrarium_root_domain: example.test\n").toString("base64")
+          );
           expect(readFileSync(join(tempDir, "curl-body"), "utf8")).toContain("user.terrarium.config_b64");
         }
       );
@@ -179,5 +187,43 @@ test("exports only read LXD, preserve privacy and cannot overwrite concurrent ed
       writeFileSync(store + ".offline", "");
       expect(() => readConfigSnapshot(path)).toThrow(/unavailable/);
     });
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("file revisions serialize reads and replacement while malformed input leaves original bytes alone", () => {
+  const dir = mkdtempSync(join(tmpdir(), "file-config-"));
+  const path = join(dir, "cfg.yaml");
+  const lock = join(dir, ".cfg.yaml.write-lock");
+  try {
+    withEnv({ TERRARIUM_CONFIG_BACKEND: "file" }, () => {
+      const save = (value: string) => writeConfigDocument(path, value, { expectedRevision: configRevision("v: 1") });
+      writeFileSync(path, "v: 1");
+      mkdirSync(lock);
+      expect(() => save("v: 2")).toThrow("in progress");
+      rmdirSync(lock);
+      expect(() => save("token: [private")).toThrow(/^Invalid Terrarium YAML configuration$/);
+      save("v: 2");
+      expect(() => save("v: 3")).toThrow("concurrently");
+      expect(readFileSync(path, "utf8")).toBe("v: 2");
+      expect(existsSync(lock)).toBeFalse();
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("canonical path aliases cannot silently read stale config on malformed LXD responses", () => {
+  const dir = mkdtempSync(join(tmpdir(), "alias-config-"));
+  const path = join(dir, "cfg.yaml");
+  try {
+    writeFileSync(path, "stale: 1");
+    writeFileSync(join(dir, "cluster-value.invalid"), "");
+    withEnv({ TERRARIUM_CONFIG_BACKEND: "auto", TERRARIUM_CONFIG_PATH: path, TERRARIUM_CURL_BIN: fakeCurl(dir) }, () => {
+      expect(() => readConfigSnapshot(dir + "/./cfg.yaml")).toThrow(/^Invalid LXD configuration response$/);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

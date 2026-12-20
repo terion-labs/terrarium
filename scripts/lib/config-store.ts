@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
 
 export const DEFAULT_CONFIG_PATH = "/etc/terrarium/config.yaml";
@@ -37,7 +37,7 @@ function canonicalConfigPath(): string {
 }
 
 function shouldUseClusterStore(path: string): boolean {
-  return path === canonicalConfigPath();
+  return resolve(path) === resolve(canonicalConfigPath());
 }
 
 function lxcBinary(): string {
@@ -105,16 +105,34 @@ type Project = { etag: string; description: string; config: Record<string, strin
 
 function requestProject(update?: Project): Project | null {
   const args = [
-    "-sS", "--unix-socket", lxdSocketPath(), "--connect-timeout", "5", "--max-time", "12", "-D", "-",
-    ...(update ? ["-X", "PUT", "-H", "Content-Type: application/json", "-H", "If-Match: " + update.etag, "--data-binary", "@-"] : []),
+    "--disable",
+    "--noproxy",
+    "*",
+    "-sS",
+    "--unix-socket",
+    lxdSocketPath(),
+    "--connect-timeout",
+    "5",
+    "--max-time",
+    "12",
+    "-D",
+    "-",
+    ...(update
+      ? ["-X", "PUT", "-H", "Expect:", "-H", "Content-Type: application/json", "-H", "If-Match: " + update.etag, "--data-binary", "@-"]
+      : []),
     "http://lxd/1.0/projects/" + encodeURIComponent(TERRARIUM_CONFIG_PROJECT)
   ];
   const result = spawnSync(curlBinary(), args, {
-    encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 15000,
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+    timeout: 15000,
     input: update ? JSON.stringify({ description: update.description, config: update.config }) : undefined
   });
   if (result.status !== 0) throw new Error("LXD configuration unavailable. Check the daemon and local socket.");
-  const [headers, ...body] = result.stdout.split(/\r?\n\r?\n/);
+  // Ignore interim status lines from large PUTs before checking the final outcome.
+  const sections = result.stdout.split(/\r?\n\r?\n/);
+  while (/^HTTP\/\S+ 1\d\d\b/.test(sections[0] ?? "")) sections.shift();
+  const [headers = "", ...body] = sections;
   const status = Number(headers.split(" ")[1]);
   if (status === 404 && !update) return null;
   if (status === 412) throw new Error("Configuration changed concurrently. Reload and retry.");
@@ -122,8 +140,21 @@ function requestProject(update?: Project): Project | null {
   if (update) return null;
 
   const etag = /^etag:[ \t]*(.+)$/im.exec(headers)?.[1].trim();
-  const project = JSON.parse(body.join("\n")).metadata;
-  if (!etag || !project || typeof project.config !== "object" || !project.config || Array.isArray(project.config)) {
+  let project;
+  try {
+    project = JSON.parse(body.join("\n")).metadata;
+  } catch {
+    throw new Error("Invalid LXD configuration response");
+  }
+  if (
+    !etag ||
+    !project ||
+    typeof project.config !== "object" ||
+    !project.config ||
+    Array.isArray(project.config) ||
+    Object.values(project.config).some((value) => typeof value !== "string") ||
+    (project.description !== undefined && typeof project.description !== "string")
+  ) {
     throw new Error("Invalid LXD configuration response");
   }
   return { etag, description: project.description ?? "", config: project.config };
@@ -142,8 +173,11 @@ function contents(project: Project | null): string | null {
 
 export function decodeConfig(content: string): Record<string, unknown> {
   let value;
-  try { value = parse(content); }
-  catch { throw new Error("Invalid Terrarium YAML configuration"); }
+  try {
+    value = parse(content, { logLevel: "error" });
+  } catch {
+    throw new Error("Invalid Terrarium YAML configuration");
+  }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected a Terrarium configuration mapping");
   if ((value.terrarium_config_version ?? 1) !== 1) throw new Error("Unsupported Terrarium configuration version");
   return value;
@@ -175,7 +209,8 @@ export function readConfigSnapshot(path: string) {
   const backend = configuredBackend();
   if (backend !== "file" && shouldUseClusterStore(path)) {
     const document = contents(requestProject());
-    if (document !== null) return { document, store: "LXD dqlite project " + TERRARIUM_CONFIG_PROJECT, revision: configRevision(document) };
+    if (document !== null)
+      return { document, store: "LXD dqlite project " + TERRARIUM_CONFIG_PROJECT, revision: configRevision(document) };
     if (backend === "lxd-dqlite") throw new Error("Terrarium config was not found in the LXD dqlite store");
     if (existsSync(path)) return { document: readFileSync(path, "utf8"), store: "file fallback", revision: "missing" };
   }
@@ -195,7 +230,11 @@ export function readConfigYaml<T>(path: string, prefix: string): T {
 export function hasConfigDocument(path: string, _prefix: string): boolean {
   if (configuredBackend() === "file" || !shouldUseClusterStore(path)) return existsSync(path);
   // A pristine host does not yet have an LXD socket or installation.
-  if (!process.env.TERRARIUM_LXD_SOCKET && !existsSync(lxdSocketPath()) && !existsSync("/opt/terrarium/dist/terrariumctl")) {
+  if (
+    !process.env.TERRARIUM_LXD_SOCKET &&
+    !existsSync(lxdSocketPath()) &&
+    !existsSync(join(process.env.TERRARIUM_REPO_DIR ?? "/opt/terrarium", "dist/terrariumctl"))
+  ) {
     return existsSync(path);
   }
   return contents(requestProject()) !== null || (configuredBackend() === "auto" && existsSync(path));
@@ -212,7 +251,9 @@ export function writePrivateConfig(path: string, content: string) {
     const next = join(temp, "next");
     writeFileSync(next, content, { mode: 0o600, flag: "wx" });
     renameSync(next, path);
-  } finally { rmSync(temp, { recursive: true, force: true }); }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
 }
 
 export function writeConfigDocument(path: string, content: string, options: WriteConfigOptions = {}): void {
@@ -223,10 +264,31 @@ export function writeConfigDocument(path: string, content: string, options: Writ
       removeConfigExport(path);
       return;
     }
-  } else if (options.expectedRevision && configRevision(existsSync(path) ? readFileSync(path, "utf8") : null) !== options.expectedRevision) {
-    throw new Error("Configuration changed concurrently. Reload and retry.");
+    writePrivateConfig(path, content);
+    return;
   }
-  writePrivateConfig(path, content);
+  // Keep the revision check and rename in one critical section for local writers.
+  decodeConfig(content);
+  const directory = dirname(path);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const lock = join(directory, "." + basename(path) + ".write-lock");
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw new Error("Configuration write already in progress or interrupted. Inspect " + lock + " before retrying");
+  }
+  try {
+    if (
+      options.expectedRevision &&
+      configRevision(existsSync(path) ? readFileSync(path, "utf8") : null) !== options.expectedRevision
+    ) {
+      throw new Error("Configuration changed concurrently. Reload and retry.");
+    }
+    writePrivateConfig(path, content);
+  } finally {
+    rmdirSync(lock);
+  }
 }
 
 export function importConfigFileToClusterStore(path: string, _prefix: string): void {
