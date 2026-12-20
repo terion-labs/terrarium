@@ -11,6 +11,7 @@ const cli = cac("terrarium-vm-integration")
   .option("--peer <sshHost>", "Second existing SSH host; defaults to --host for Incus transport")
   .option("--incus-project <project>", "Run inside existing Incus VMs reached through the SSH host")
   .option("--members <names>", "Two LXD member names; also the Incus VM names with Incus transport", { default: "node1,node2" })
+  .option("--expect-sha256 <digest>", "Require the installed CLI digest on both members before creating guests")
   .option("--output <path>", "Local evidence directory", { default: "/tmp/terrarium-vm-integration" })
   .option("--keep-on-failure", "Keep this run's guests after a failure")
   .help();
@@ -19,7 +20,11 @@ const options = cli.parse().options;
 if (options.help) process.exit(0);
 if (!options.host) throw new Error("--host is required; both hosts must already run this Terrarium build with VM profiles, OVN, Traefik, and S3 configured");
 const members = String(options.members).split(",");
-if (members.length !== 2 || members.some((member) => !/^[a-zA-Z0-9-]+$/.test(member))) throw new Error("--members must contain two member names");
+if (members.length !== 2 || members[0] === members[1] || members.some(member => !/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(member))) {
+  throw new Error("--members must contain two distinct member names");
+}
+if (!options.incusProject && (!options.peer || options.host === options.peer)) throw new Error("Direct SSH requires distinct --host and --peer destinations");
+if (options.expectSha256 !== undefined && !/^[a-f0-9]{64}$/.test(String(options.expectSha256))) throw new Error("Invalid --expect-sha256");
 const output = resolve(String(options.output));
 mkdirSync(output, { recursive: true, mode: 0o700 });
 const prefix = `trm-it-${Date.now().toString(36)}`;
@@ -30,6 +35,7 @@ const guestNames = [vm24, vm26, `${prefix}-image`, `${prefix}-local`, `${prefix}
 const port = 40000 + Math.floor(Math.random() * 10000);
 const evidence: Record<string, unknown> = { prefix, members, started_at: new Date().toISOString(), checks: [] };
 let succeeded = false;
+let started = false;
 
 function host(index: number) {
   const ssh = index === 0 ? String(options.host) : String(options.peer || options.host);
@@ -38,8 +44,8 @@ function host(index: number) {
     const remote = options.incusProject
       ? ["incus", "exec", "--project", String(options.incusProject), members[index]!, "--", "bash", "-lc", commandText].map(shellEscape).join(" ")
       : commandText;
-    const result = await runAllowFailure(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ssh, remote], { stdin: settings.stdin, timeoutMs: settings.timeoutMs ?? 120_000 });
-    if (result.exitCode !== 0 && !settings.allowFailure) throw new Error(`${members[index]}: ${command[0]} failed: ${result.stderr.trim() || result.stdout.trim()}`);
+    const result = await runAllowFailure(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15", "--", ssh, remote], { stdin: settings.stdin, timeoutMs: settings.timeoutMs ?? 120_000 });
+    if (result.exitCode !== 0 && !settings.allowFailure) throw new Error(`${members[index]}: ${command[0]} failed (exit ${result.exitCode})`);
     return result;
   };
 }
@@ -66,11 +72,17 @@ try {
   for (const [index, run] of [first, second].entries()) {
     const server = JSON.parse(await text(run, lxc(["query", "/1.0"])));
     if (!server.environment.instance_types?.includes("virtual-machine")) throw new Error(`${members[index]} does not advertise VM support`);
-    evidence[`host_${index}`] = { environment: server.environment, api_extensions: server.api_extensions };
+    if (!server.environment.server_clustered || server.environment.server_name !== members[index]) {
+      throw new Error(`Expected cluster member ${members[index]}`);
+    }
+    const cliDigest = (await text(run, ["sha256sum", "/usr/local/bin/terrariumctl"])).split(/\s+/)[0];
+    if (options.expectSha256 && cliDigest !== options.expectSha256) throw new Error(`Unexpected CLI build on ${members[index]}`);
+    evidence[`host_${index}`] = { member: members[index], serverVersion: server.environment.server_version, cliDigest };
   }
   check("both existing hosts advertise native VM capability");
   const userData = `#cloud-config\n${stringify({ write_files: [{ path: "/root/guest-endpoints.py", content: readFileSync(join(import.meta.dir, "guest-endpoints.py"), "utf8") }, { path: "/etc/systemd/system/integration-http.service", content: "[Unit]\nAfter=network-online.target\n[Service]\nExecStart=/usr/bin/python3 /root/guest-endpoints.py\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n" }], runcmd: [["systemctl", "enable", "--now", "integration-http"], ["sh", "-c", "echo base > /root/restore-marker"]] })}`;
   const userDataPath = `/root/${prefix}-cloud-init.yaml`;
+  started = true;
   await write(first, userDataPath, userData);
   await first(ctl(["launch", "ubuntu:24.04", vm24, "--vm", "--target", members[0]!, "--wait", "--timeout", "900", "--cloud-init", userDataPath, "--proxy", `http://${vm24}.test:8080,tcp://${port}:9001,udp://${port + 1}:9002`]), { timeoutMs: 1_000_000 });
   const playbook = `/root/${prefix}-playbook.yaml`;
@@ -101,10 +113,11 @@ assert s.recv(512)==b"terrarium-vm-udp:probe"
   const share = `/srv/${prefix}`;
   await first(["mkdir", "-p", share]);
   await first(["chmod", "777", share]);
-  await first(ctl(["mount", "attach", share, vm24, "/mnt/integration"]));
+  const shareDevice = `${prefix}-share`;
+  await first(ctl(["mount", "attach", share, vm24, "/mnt/integration", "--device", shareDevice]));
   await first(ctl(["exec", vm24, "--", "sh", "-c", "echo guest-write > /mnt/integration/probe"]));
   if (await text(first, ["cat", `${share}/probe`]) !== "guest-write") throw new Error("VM shared directory write was lost");
-  await first(lxc(["config", "device", "remove", vm24, `terrarium-${share.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 54)}`]));
+  await first(lxc(["config", "device", "remove", vm24, shareDevice]));
   check("host directory sharing uses the guest account");
   const pool = JSON.parse(await text(first, lxc(["query", `/1.0/instances/${vm24}?project=default`]))).expanded_devices.root.pool;
   const root = await text(first, lxc(["storage", "get", pool, "zfs.pool_name", "--target", members[0]!]));
@@ -150,16 +163,29 @@ assert s.recv(512)==b"terrarium-vm-udp:probe"
   evidence.finished_at = new Date().toISOString();
   succeeded = true;
 } catch (error) {
-  evidence.error = String(error);
+  evidence.failed = true;
   throw error;
 } finally {
-  if (succeeded || !options.keepOnFailure) {
-    for (const name of guestNames) await first(lxc(["delete", name, "--force"]), { allowFailure: true });
-    await first(lxc(["image", "delete", golden]), { allowFailure: true });
-    for (const run of [first, second]) await run(ctl(["proxy", "sync"]), { allowFailure: true, timeoutMs: 600_000 });
-    await first(["rm", "-rf", `/srv/${prefix}`, `/root/${prefix}-cloud-init.yaml`], { allowFailure: true });
-    await second(["rm", "-f", `/root/${prefix}-playbook.yaml`, `/root/${prefix}-compose.yaml`], { allowFailure: true });
-    evidence.retained = "S3 backup objects and backup controller checkpoints remain available under this run's unique instance names for inspection; no shared catalog is removed.";
+  const cleanupFailures: string[] = [];
+  if (started && (succeeded || !options.keepOnFailure)) {
+    const cleanup = async (run: ReturnType<typeof host>, args: string[], label: string, allowAbsent = false) => {
+      const result = await run(args, { allowFailure: true, timeoutMs: 600_000 });
+      if (result.exitCode === 0) return;
+      if (allowAbsent && result.exitCode === 1 && /(?:instance|image).*not found/i.test(result.stderr)) return;
+      cleanupFailures.push(label);
+    };
+    for (const name of guestNames) await cleanup(first, lxc(["delete", name, "--force"]), name, true);
+    await cleanup(first, lxc(["image", "delete", golden]), golden, true);
+    for (const run of [first, second]) await cleanup(run, ctl(["proxy", "sync"]), "proxy sync");
+    await cleanup(first, ["rm", "-rf", `/srv/${prefix}`, `/root/${prefix}-cloud-init.yaml`], "host inputs");
+    await cleanup(second, ["rm", "-f", `/root/${prefix}-playbook.yaml`, `/root/${prefix}-compose.yaml`], "peer inputs");
+    evidence.retained = "S3 backup objects and controller checkpoints remain under this run's instance names.";
   }
+  evidence.cleanupFailures = cleanupFailures;
   writeFileSync(join(output, "results.json"), JSON.stringify(evidence, null, 2), { mode: 0o600 });
+  if (cleanupFailures.length) {
+    const message = `VM lab cleanup failed for ${cleanupFailures.join(", ")}`;
+    if (succeeded) throw new Error(message);
+    console.error(message);
+  }
 }

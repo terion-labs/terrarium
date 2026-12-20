@@ -85,7 +85,7 @@ const CONSENT_SUBMIT_SELECTORS = ["Allow", "Authorize", "Approve", "Accept", "Co
   `input[type="button"][value="${label}"]`
 ]);
 
-async function waitForPasswordInputAfterUsernameSubmit(page: Page, usernameSelector: string, userEmail: string, targetHost: string): Promise<PasswordWaitResult> {
+async function waitForPasswordInputAfterUsernameSubmit(page: Page, userEmail: string, targetHost: string): Promise<PasswordWaitResult> {
   const deadline = Date.now() + BROWSER_WAIT_TIMEOUT_MS;
   let lastResubmit = 0;
   let lastBody = "";
@@ -651,10 +651,6 @@ async function waitForEnabledWithin(page: Page, selectors: string[], timeoutMs: 
   return false;
 }
 
-async function submitForm(page: Page, buttonSelectors: string[]): Promise<void> {
-  await clickFirst(page, buttonSelectors);
-}
-
 async function submitIdentityForm(page: Page, inputSelector: string, buttonSelectors: string[]): Promise<void> {
   const beforeUrl = page.url();
   const input = page.locator(inputSelector).first();
@@ -1205,7 +1201,7 @@ async function loginThroughZitadelWithContext(
         await submitIdentityForm(page, emailSelector, USERNAME_SUBMIT_SELECTORS);
 
         stage = "waiting for password input after username submit";
-        const passwordWait = await waitForPasswordInputAfterUsernameSubmit(page, emailSelector, user.email, targetHost);
+        const passwordWait = await waitForPasswordInputAfterUsernameSubmit(page, user.email, targetHost);
         if (passwordWait.state === "target") {
           stage = `waiting for ${expected} return to target host`;
           await waitForReturnToTargetHost(page, targetHost, user.email, expected);

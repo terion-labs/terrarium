@@ -68,7 +68,8 @@ Each ZIP carries its tag, commit, architecture and runtime requirements.
 Native runners verify both binaries and install the vendored wheels offline
 on Ubuntu 24.04 and 26.04. The cloud matrix uses its configured architecture
 (x64 by default). The smoke replica installs the previous stable release,
-then runs the candidate's `install.sh --update`. The other hosts install the
+then tests the previously installed updater against the signed ZIP on Ubuntu
+24.04 and the candidate's `install.sh --update` on 26.04. The other hosts install the
 candidate directly. The publish job rechecks the tag and the original manifest
 digest and publishes these files without rebuilding.
 
@@ -101,7 +102,7 @@ moving a workload away.
 By default the harness loads `tests/integration/.env` before reading the process
 environment. Set `TERRARIUM_INTEGRATION_ENV_FILE` to point at another env file.
 
-Required:
+For local runs provide these variables. The cloud workflows generate a fresh SSH key pair per job and do not require stored SSH keys.
 
 - `HCLOUD_TOKEN`
 - `HCLOUD_LOCATION`

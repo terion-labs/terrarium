@@ -1,8 +1,15 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IntegrationContext } from "../context";
 import type { ManagedHost } from "../types";
 import { installTerrarium, waitForTerrariumPublicEndpoints } from "./common";
+
+const temporary: string[] = [];
+afterEach(() => {
+  for (const dir of temporary.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 const primary = {
   label: "primary",
@@ -24,13 +31,17 @@ test.each(["logto", "zitadel"] as const)("probes %s discovery before management 
 });
 
 test("fresh install and previous-release upgrade stage the signed bundle and keep secrets out of commands", async () => {
+  const bundleDir = mkdtempSync(join(tmpdir(), "test-install-"));
+  temporary.push(bundleDir);
+  writeFileSync(join(bundleDir, "install.sh"), "fake installer");
+  writeFileSync(join(bundleDir, "SHA256SUMS"), "fake checksums");
   const staged: string[] = [];
   const commands: string[] = [];
   const context = {
     candidate: { tag: "1.0.1", previous: "1.0.0", revision: "a".repeat(40) },
-    bundleDir: join(import.meta.dir, "../../.."),
+    bundleDir,
     bundle: "terrarium-linux-x64.zip",
-    config: { slug: "test", ipDnsDomain: "example", idpProvider: "logto" },
+    config: { hcloudImage: "ubuntu-26.04", slug: "test", ipDnsDomain: "example", idpProvider: "logto" },
     publicDns: { rootDomain: () => "example" },
     ssh: () => ({
       exec: async () => "",
@@ -41,13 +52,18 @@ test("fresh install and previous-release upgrade stage the signed bundle and kee
   } as unknown as IntegrationContext;
   await installTerrarium(context, primary, { idpMode: "oidc", storageMode: "file", oidcClientSecret: "private-marker" });
   await installTerrarium(context, { ...primary, label: "replica" }, { idpMode: "local", storageMode: "file" });
-  expect(staged.filter(name => name.endsWith(".zip"))).toHaveLength(2);
-  expect(staged.filter(name => name.endsWith(".sigstore.json"))).toHaveLength(2);
+  context.config.hcloudImage = "ubuntu-24.04";
+  await installTerrarium(context, { ...primary, label: "replica" }, { idpMode: "local", storageMode: "file" });
+  expect(staged.filter(name => name.endsWith(".zip"))).toHaveLength(3);
+  expect(staged.filter(name => name.endsWith(".sigstore.json"))).toHaveLength(3);
   expect(commands[0]).toContain("install.sh --ref 1.0.1 --non-interactive --yes");
   expect(commands[0]).toContain("--oidc-secret-file");
   expect(commands[0]).not.toContain("private-marker");
   expect(commands[1]).toMatch(/install\.sh --ref 1\.0\.0 .*install\.sh --ref 1\.0\.1 --update/);
-  for (const command of commands) {
+  expect(commands[2]).toMatch(/install\.sh --ref 1\.0\.0 .*gh attestation verify .*sha256sum -c .*unzip .*terrariumctl update --ref 1\.0\.1/);
+  expect(commands[2]).toContain("TERRARIUM_BUNDLE_DIR=/root/terrarium-bundle/upgrade");
+  expect(commands[2]).not.toContain("install.sh --ref 1.0.1 --update");
+  for (const command of commands.slice(0, 2)) {
     expect(command).toContain("--idp-provider 'logto'");
     expect(command).toContain("TERRARIUM_RELEASE_DIR=/root/terrarium-bundle");
   }
