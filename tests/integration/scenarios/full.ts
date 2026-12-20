@@ -315,6 +315,7 @@ async function verifySharedCifsStorage(context: IntegrationContext, fileSsh: Ret
   const sharedContainer = `shared-${context.config.slug}`;
   const cifsSecretPath = "/root/terrarium-full-cifs-secret";
 
+  let verified = false;
   await uploadSecretFile(fileSsh, cifsSecretPath, context.config.cifsPassword);
   try {
     await fileSsh.exec(`lxc launch ubuntu:24.04 ${shellArg(sharedContainer)}`);
@@ -337,12 +338,22 @@ async function verifySharedCifsStorage(context: IntegrationContext, fileSsh: Ret
     }
 
     await expectRemoteContains(fileSsh, `lxc exec ${sharedContainer} -- cat ${shellArg(`${sharedContainerPath}/${sharedNoteName}`)}`, "shared");
+    verified = true;
   } finally {
-    await fileSsh.execAllowFailure(`rm -f -- ${shellArg(`${sharedRunPath}/${sharedNoteName}`)}`);
-    if (sharedRelativePath) await fileSsh.execAllowFailure(`rmdir -- ${shellArg(sharedRunPath)}`);
-    await fileSsh.execAllowFailure(`lxc delete ${sharedContainer} --force`);
-    await fileSsh.execAllowFailure(`printf 'y\\n' | terrariumctl mount remove ${shellArg(sharedHostPath)}`);
-    await fileSsh.execAllowFailure(`rm -f ${shellArg(cifsSecretPath)}`);
+    const cleanup = [
+      `rm -f -- ${shellArg(`${sharedRunPath}/${sharedNoteName}`)}`,
+      ...(sharedRelativePath ? [`rmdir -- ${shellArg(sharedRunPath)}`] : []),
+      `lxc delete ${sharedContainer} --force`,
+      `printf 'y\\n' | terrariumctl mount remove ${shellArg(sharedHostPath)}`,
+      `rm -f ${shellArg(cifsSecretPath)}`,
+      `! findmnt --mountpoint ${shellArg(sharedHostPath)} >/dev/null`
+    ];
+    let failed = false;
+    for (const operation of cleanup) {
+      const result = await fileSsh.execAllowFailure(operation).catch(() => undefined);
+      if (result?.exitCode !== 0) failed = true;
+    }
+    if (verified && failed) throw new Error("CIFS cleanup or unmount check failed");
   }
 }
 

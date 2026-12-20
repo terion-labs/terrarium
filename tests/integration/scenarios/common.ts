@@ -718,10 +718,18 @@ function readContainerFileCommand(containerName: string, path: string): string {
   ].join(" && ");
 }
 
-/** Verifies syncoid pushed the Terrarium dataset to the replica host. */
-export async function verifySyncoid(primary: SshHost, replica: SshHost, dataset: string): Promise<void> {
-  await primary.exec("systemctl start terrarium-syncoid.service");
-  await expectRemoteContains(replica, `zfs list -H -o name | grep -F ${shellArg(dataset)}`, dataset);
+/** Prove that the replica received this guest's new point, including its ZFS identity. */
+export async function verifySyncoid(primary: SshHost, replica: SshHost, dataset: string, instance: string): Promise<void> {
+  const point = `syncoid-check-${Date.now()}`;
+  const source = shellArg(`terrarium/containers/${instance}@${point}`);
+  const target = shellArg(`${dataset}/${instance}@${point}`);
+  await primary.exec(`zfs snapshot -r ${source}`);
+  const guid = (await primary.exec(`zfs get -Hp -o value guid ${source}`)).trim();
+  if (!/^\d+$/.test(guid)) throw new Error("Missing Syncoid source snapshot identity");
+  await primary.exec("systemctl start terrarium-syncoid.service", { timeoutMs: 1800000 });
+  if ((await replica.exec(`zfs get -Hp -o value guid ${target}`)).trim() !== guid) {
+    throw new Error("Syncoid replica snapshot identity mismatch");
+  }
 }
 
 /** Reconfigures the primary host to external OIDC and validates the management UIs. */

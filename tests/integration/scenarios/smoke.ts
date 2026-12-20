@@ -98,11 +98,16 @@ export async function runSmokeSuite(context: IntegrationContext): Promise<void> 
     const timers = "terrarium-s3-backup.timer terrarium-syncoid.timer";
     await primarySsh.exec("systemctl stop " + timers);
     try {
-      await primarySsh.exec("timeout 900 bash -c 'while systemctl is-active --quiet terrarium-s3-backup.service terrarium-syncoid.service; do sleep 5; done'",
+      await primarySsh.exec(`timeout 900 bash -ec '
+        while true; do
+          states=$(systemctl show -p ActiveState --value terrarium-s3-backup.service terrarium-syncoid.service)
+          if ! grep -Eq "^(activating|active|deactivating|reloading)$" <<< "$states"; then break; fi
+          sleep 5
+        done'`,
         { timeoutMs: 930000 });
       await verifyLocalBackupRestore(primarySsh, `proxy-${context.config.slug}`);
       await verifyS3BackupRestore(primarySsh, `proxy-${context.config.slug}`);
-      await verifySyncoid(primarySsh, replicaSsh, syncoidTargetDataset);
+      await verifySyncoid(primarySsh, replicaSsh, syncoidTargetDataset, `proxy-${context.config.slug}`);
     } finally {
       await primarySsh.exec("systemctl start " + timers);
     }
