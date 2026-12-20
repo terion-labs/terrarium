@@ -21,7 +21,7 @@ describe("integration workflows", () => {
     expect(smoke.needs).toBe("validate");
     expect(postSmoke.needs).toBe("validate");
     const validate = full.jobs.validate.steps[0].run;
-    for (const only of ["", "all", "smoke", "full", "typo"]) {
+    for (const only of ["", "all", "smoke", "full", "s3", "typo"]) {
       expect(spawnSync("bash", ["-c", validate], { env: { ONLY: only } }).status).toBe(only === "typo" ? 1 : 0);
     }
     expect(smoke.if).toBe("${{ inputs.only == '' || inputs.only == 'all' || inputs.only == 'smoke' }}");

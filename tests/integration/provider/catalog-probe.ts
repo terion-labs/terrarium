@@ -1,0 +1,67 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { publishSnapshotSet } from "../../../scripts/lib/publish-snapshot";
+import { S3Catalog } from "../../../scripts/lib/s3-catalog";
+import { runAllowFailure } from "../../../scripts/lib/common";
+import { IntegrationLogger } from "../lib/logger";
+import { S3Provider, s3Failure, workflowPrefix } from "./s3";
+
+// Exercise the real storage adapter before paying for Linux hosts. No raw
+// CLI output or credentials should ever leave this process.
+async function probe(work: string) {
+  const env = (key: string) => {
+    const value = process.env[key]?.trim();
+    if (!value) throw new Error("Missing storage configuration");
+    return value;
+  };
+  if (env("GITHUB_ACTIONS") !== "true") throw new Error("Expected a CI workflow");
+  const slug = `gha-${env("GITHUB_RUN_ID")}-${env("GITHUB_RUN_ATTEMPT")}-catalog`;
+  const prefix = workflowPrefix(slug, env("GITHUB_RUN_ID"), env("GITHUB_RUN_ATTEMPT"));
+  const provider = new S3Provider({
+    s3Endpoint: env("S3_ENDPOINT"), s3Bucket: env("S3_BUCKET"), s3Region: env("S3_REGION"),
+    s3AccessKey: env("S3_ACCESS_KEY"), s3SecretKey: env("S3_SECRET_KEY")
+  }, new IntegrationLogger(join(work, "summary")));
+  await provider.verifyBucket(slug);
+  const catalog = new S3Catalog(provider.connection(prefix), work, async (args, options) => {
+    const result = await runAllowFailure(args, options);
+    const action = ["put-object", "list-objects-v2", "cp", "get-object", "head-object"].find(name => args.includes(name));
+    console.log("Catalog " + (action ?? "request") + " " + (result.exitCode ? s3Failure(result.stderr) : "ok"));
+    return result;
+  }, join(work, "index"));
+  const input = {
+    installation: randomUUID(), instance: "test", instance_type: "container" as const, instance_uuid: randomUUID(),
+    architecture: "x86_64", pool: "test",
+    snapshots: [{ role: "filesystem" as const, dataset: "test/containers/test", snapshot: "test/containers/test@initial", guid: "1", txg: "2" }]
+  };
+  try {
+    await catalog.checkConditionalWrites();
+    const manifest = await publishSnapshotSet(catalog, input, async () => false, async (_, key) => {
+      const file = join(work, "payload");
+      const payload = Buffer.from(randomUUID());
+      writeFileSync(file, payload);
+      const part = input.snapshots[0]!;
+      const stream = { ...part, object_key: key(part), bytes: payload.length, sha256: createHash("sha256").update(payload).digest("hex") };
+      await catalog.upload(file, stream);
+      return [stream];
+    });
+    const selected = await catalog.select(input.instance, "", input.instance_uuid);
+    if (selected.length !== 1 || selected[0]?.generation !== manifest.generation) throw new Error("Catalog mismatch");
+    await catalog.chain(manifest, true);
+  } finally {
+    await provider.clearWorkflowPrefix(slug);
+  }
+}
+
+if (import.meta.main) {
+  const work = mkdtempSync(join(tmpdir(), "trm-catalog-"));
+  try {
+    await probe(work);
+  } catch {
+    console.error("S3 catalog preflight failed. Check conditional write and readback support.");
+    process.exitCode = 1;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}

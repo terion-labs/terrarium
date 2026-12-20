@@ -2,9 +2,10 @@ import type { IntegrationConfig } from "../types";
 import { IntegrationLogger } from "../lib/logger";
 import { runAllowFailure } from "../lib/process";
 import { normalizeS3Endpoint } from "../../../scripts/lib/common";
+import { s3Connection } from "../../../scripts/lib/s3-catalog";
 
 export function s3Failure(stderr: string) {
-  const reason = ["AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "NoSuchBucket", "Forbidden",
+  const reason = ["PreconditionFailed", "NoSuchKey", "NotImplemented", "InvalidArgument", "InvalidRequest", "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "NoSuchBucket", "Forbidden",
     "AuthorizationHeaderMalformed", "PermanentRedirect", "Invalid endpoint", "Invalid region", "SSL validation failed",
     "Could not connect to the endpoint URL", "Unable to locate credentials", "RequestTimeTooSkewed", "Not Found"]
     .find(code => stderr.includes(code));
@@ -14,7 +15,7 @@ export function s3Failure(stderr: string) {
 export function workflowPrefix(slug: string, runId?: string, attempt?: string): string {
   if (runId && attempt && /^\d+$/.test(runId) && /^\d+$/.test(attempt)) {
     const root = `gha-${runId}-${attempt}-`;
-    if (slug.startsWith(root) && /^(post-)?smoke-(24|26)-04$/.test(slug.slice(root.length))) {
+    if (slug.startsWith(root) && /^(catalog|(post-)?smoke-(24|26)-04)$/.test(slug.slice(root.length))) {
       return `terrarium/${slug}/`;
     }
   }
@@ -29,7 +30,7 @@ export class S3Provider {
   readonly endpoint: string;
   readonly region: string;
 
-  constructor(config: IntegrationConfig, logger: IntegrationLogger) {
+  constructor(config: Pick<IntegrationConfig, "s3AccessKey" | "s3SecretKey" | "s3Endpoint" | "s3Bucket" | "s3Region">, logger: IntegrationLogger) {
     this.logger = logger;
     this.bucket = config.s3Bucket;
     this.endpoint = normalizeS3Endpoint(config.s3Endpoint);
@@ -40,6 +41,14 @@ export class S3Provider {
       AWS_DEFAULT_REGION: config.s3Region,
       AWS_EC2_METADATA_DISABLED: "true"
     };
+  }
+
+  connection(prefix: string) {
+    return s3Connection({
+      terrarium_s3_endpoint: this.endpoint, terrarium_s3_bucket: this.bucket, terrarium_s3_region: this.region,
+      terrarium_s3_access_key: this.env.AWS_ACCESS_KEY_ID, terrarium_s3_secret_key: this.env.AWS_SECRET_ACCESS_KEY,
+      terrarium_s3_prefix: prefix
+    });
   }
 
   private baseArgs(): string[] {
