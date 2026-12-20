@@ -1815,9 +1815,10 @@ export function buildDynamicConfig(
     }
   }
 
-  if (Object.keys(httpRouters).length === 0) {
-    delete (dynamic.http as Record<string, unknown>).middlewares;
-  }
+  // Traefik's file provider rejects an empty services mapping, even when
+  // the only HTTP router targets ping@internal (fresh or TCP/UDP-only hosts).
+  if (!Object.keys(httpServices).length) delete (dynamic.http as Record<string, unknown>).services;
+  if (!Object.keys(httpRouters).length) delete (dynamic.http as Record<string, unknown>).middlewares;
   if (Object.keys(tcpRouters).length === 0 && Object.keys(tcpServices).length === 0) {
     delete dynamic.tcp;
   }
