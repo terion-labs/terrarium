@@ -7,7 +7,7 @@ import { createReadStream } from "node:fs";
 import { runAllowFailure, shellEscape, writeIfChanged } from "./common";
 import { lxcCommand } from "./lxd-instance";
 import { checkedCommand, verifyHeldSnapshots, withSnapshotHolds, withIndependentFullStream, type StorageComponent } from "./lxd-storage";
-import { backupChain, type BackupManifest, type BackupComponent } from "./backup-manifest";
+import { backupChain, parseBackupManifest, type BackupManifest, type BackupComponent } from "./backup-manifest";
 
 import { S3Catalog, s3Connection } from "./s3-catalog";
 import { backupIdentity, publishSnapshotSet } from "./publish-snapshot";
@@ -24,6 +24,17 @@ export function privateWorkDirectory(): string {
   const root = join(STATE, "backup-spool");
   mkdirSync(root, { recursive: true, mode: 0o700 });
   return mkdtempSync(join(root, "transfer-"));
+}
+
+/** This pointer is only a hint. A damaged local checkpoint must not strand a valid remote chain. */
+export function readExportCheckpoint(path: string): string | undefined {
+  if (!existsSync(path)) return;
+  const raw = readFileSync(path, "utf8");
+  try {
+    return parseBackupManifest(JSON.parse(raw)).id;
+  } catch {
+    console.warn("Ignoring invalid backup checkpoint at " + path + ". Rebuilding from S3");
+  }
 }
 
 export async function exportBackupSets(config: Record<string, unknown>): Promise<void> {
@@ -43,7 +54,7 @@ export async function exportBackupSets(config: Record<string, unknown>): Promise
       if (!instance.config["user.terrarium.backup-origin"]) await lxcCommand(["config", "set", instance.name, `user.terrarium.backup-origin=${installation}`]);
       const source = { installation, instance: instance.name, instance_uuid: uuid, instance_type: instance.type, architecture: instance.architecture, pool: storage.pool, snapshots };
       const statePath = join(STATE, "backup-v2", backupIdentity(source), "last.json");
-      const checkpoint = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")).id : undefined;
+      const checkpoint = readExportCheckpoint(statePath);
       const work = privateWorkDirectory();
       try {
         const catalog = new S3Catalog(s3, work);

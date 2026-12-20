@@ -51,7 +51,7 @@ export function parseBackupManifest(value: unknown): BackupManifest {
   const roles = components.map((part) => part.role).sort().join(",");
   if (roles !== (type === "virtual-machine" ? "block,filesystem" : "filesystem")) throw new Error("Incomplete or duplicate backup components");
   const snapshot = string(data.snapshot, "snapshot");
-  if (components.some((part) => part.snapshot.split("@")[1] !== snapshot) || new Set(components.map((part) => part.txg)).size !== 1) throw new Error("Backup components are from different snapshot transactions");
+  if (components.some((part) => part.snapshot !== part.dataset + "@" + snapshot) || new Set(components.map((part) => part.txg)).size !== 1) throw new Error("Backup components are from different snapshot transactions");
   if (data.parent !== null && typeof data.parent !== "string") throw new Error("Invalid backup parent");
   if (data.version === 3 && !/^[a-f0-9-]{36}$/.test(string(data.generation, "generation"))) throw new Error("Invalid stream generation");
   const result: BackupManifest = {
@@ -66,6 +66,13 @@ export function parseBackupManifest(value: unknown): BackupManifest {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(result.instance)) throw new Error("Invalid backup instance name");
   if (result.id !== `${result.installation}/default/${result.instance}/${result.instance_uuid}/${snapshot}`) throw new Error("Backup identity does not match its provenance");
   for (const part of [result.installation, result.instance_uuid, snapshot]) if (part === "." || part === ".." || !/^[a-zA-Z0-9_.:-]+$/.test(part)) throw new Error("Invalid backup identity segment");
+  if (result.parent !== null) {
+    const parentSuffix = result.parent.split("/").at(-1)!;
+    const identity = result.id.slice(0, -snapshot.length);
+    if (result.parent !== identity + parentSuffix || parentSuffix === "." || parentSuffix === ".." || !/^[a-zA-Z0-9_.:-]+$/.test(parentSuffix)) {
+      throw new Error("Invalid backup parent identity");
+    }
+  }
   const datasetRoots = components.map((part) => {
     const suffix = `/${type === "virtual-machine" ? "virtual-machines" : "containers"}/${result.instance}${part.role === "block" ? ".block" : ""}`;
     if (!part.dataset.endsWith(suffix) || !/^[a-zA-Z][a-zA-Z0-9_.:/-]*$/.test(part.dataset)) throw new Error("Backup component does not belong to its instance");
@@ -104,5 +111,5 @@ export function selectBackup(manifests: BackupManifest[], instance: string, matc
   const eligible = manifests.filter(item => item.instance === instance && (!uuid || item.instance_uuid === uuid));
   const matches = matchingPoints(eligible, match, item => ({ id:item.id, suffix:item.snapshot, timestamp:item.created_at }));
   if (new Set(matches.map((item) => `${item.installation}/${item.instance_uuid}`)).size > 1) throw new Error(`Multiple backup identities exist for ${instance}; use --at with the full backup ID from backup list`);
-  return matches.sort((a, b) => a.created_at.localeCompare(b.created_at)).at(-1);
+  return matches.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)).at(-1);
 }

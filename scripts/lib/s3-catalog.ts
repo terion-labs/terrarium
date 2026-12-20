@@ -98,10 +98,11 @@ export class S3Catalog {
 
   private validate(item: unknown, id: string, version: number) {
     const manifest = parseBackupManifest(item);
+    const path = this.s3.prefix + "/streams-v" + version + "/" + id + (version === 3 ? "/" + manifest.generation : "");
     if (
       manifest.version !== version ||
       manifest.id !== id ||
-      manifest.components.some((part) => !part.object_key.startsWith(this.s3.prefix + "/streams-v" + version + "/"))
+      manifest.components.some((part) => part.object_key !== path + "/" + part.role + ".zfs.zst")
     ) {
       throw new Error("Backup does not match its object key " + id);
     }
@@ -262,8 +263,9 @@ export class S3Catalog {
     const key = `${this.s3.prefix}/manifests-v3/${manifest.id}.json`;
     const created = await this.create(key, JSON.stringify(manifest) + "\n");
     const winner = await this.get(manifest.id, 3);
-    if (!winner || (created && winner.generation !== manifest.generation))
+    if (!winner || ((created || winner.generation === manifest.generation) && JSON.stringify(winner) !== JSON.stringify(manifest))) {
       throw new Error(`Could not verify published manifest ${key}`);
+    }
     return winner;
   }
 }
