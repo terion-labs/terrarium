@@ -15,7 +15,8 @@ import {
   isZitadelNoChangesResponse,
   parseProxyListenPort,
   parseZitadelHttpOutput,
-  planProxyBackendEntries
+  planProxyBackendEntries,
+  validateProxyLabel
 } from "../scripts/terrarium-traefik-sync";
 import { buildZitadelCloudRedirectUris } from "./integration/provider/zitadel-cloud";
 
@@ -508,6 +509,38 @@ describe("terrarium route auth generation", () => {
     expect(providerRedirectUris).toContain("https://agents.example.test/oauth2/agents/callback");
     expect(providerRedirectUris).toContain("https://app.example.test/oauth2/admin/callback");
     expect(providerRedirectUris).not.toContain("https://app.example.test/oauth2/route/app-example-test-admins/callback");
+  });
+});
+
+describe("proxy label listeners", () => {
+  test("only an omitted guest port defaults to 80", () => {
+    const result = buildDynamicConfig([
+      container("explicit", "https://one.example.test:443"),
+      container("implicit", "https://two.example.test")
+    ], {});
+    expect(result.errors).toEqual([]);
+    const { services } = parse(result.dynamicYaml).http;
+    expect(Object.values<any>(services).map(service => service.loadBalancer.servers[0].url))
+      .toEqual(["http://10.10.0.10:443", "http://10.10.0.10:80"]);
+  });
+
+  test.each(["tcp://99999:1", "udp://0:1234", "tcp://1234:0", "udp://53:65536", "https://host.test:0",
+    "http://host.test:", "tcp://443:8080", "https://*.example.test@auth~invalid..example.test"])("rejects %s", label => {
+    expect(() => validateProxyLabel(label)).toThrow();
+  });
+
+  test("claims redirects, callback paths and auth listeners alongside public routes", () => {
+    const routes = [
+      container("a", "https://a.example.test@auth"),
+      container("b", "http://a.example.test"),
+      container("c", "https://a.example.test/oauth2"),
+      container("d", "tcp://4181:9090")
+    ];
+    const errors = buildDynamicConfig(routes, routeAuthConfig).errors.join("\n");
+    expect(errors).toContain("duplicate HTTP route");
+    expect(errors).toContain("overlaps an auth callback");
+    expect(errors).toContain("duplicate TCP host port");
+    expect(buildDynamicConfig([container("dns", "tcp://65535:53,udp://65535:53")], {}).errors).toEqual([]);
   });
 });
 

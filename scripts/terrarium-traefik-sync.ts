@@ -467,8 +467,8 @@ function parseAuthSuffix(item: string): { route: string; auth: AuthSpec } {
 
   const callbackIndex = suffix.indexOf("~");
   const policySuffix = callbackIndex === -1 ? suffix : suffix.slice(0, callbackIndex);
-  const callbackHost = callbackIndex === -1 ? "" : suffix.slice(callbackIndex + 1);
-  if (callbackHost && (callbackHost.includes("*") || callbackHost.startsWith(".") || callbackHost.endsWith("."))) {
+  const callbackHost = callbackIndex === -1 ? "" : suffix.slice(callbackIndex + 1).toLowerCase();
+  if (callbackHost && (callbackHost.length > 253 || callbackHost.split(".").some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))) {
     throw new Error(`auth callback host must be a concrete HTTPS hostname: ${callbackHost}`);
   }
 
@@ -504,10 +504,25 @@ function wildcardBaseHost(host: string): string | undefined {
   return baseHost;
 }
 
+function proxyPort(value: string): number {
+  const port = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("proxy ports must be in 1–65535");
+  }
+  return port;
+}
+
 function parseProxyItem(item: string): HttpProxyItem | TransportProxyItem {
   const { route, auth } = parseAuthSuffix(item);
 
   if (route.startsWith("http://") || route.startsWith("https://")) {
+    // URL.port drops an explicitly written :443 on HTTPS. Here the port
+    // selects the guest service and only an omitted port means port 80.
+    const authority = route.slice(route.indexOf("://") + 3).split(/[/?#]/, 1)[0];
+    if (!authority || authority.includes("@") || authority.includes("\\\\") || authority.endsWith(":")) {
+      throw new Error("expected a public hostname and optional backend port");
+    }
+    const explicitPort = /:(\d+)$/.exec(authority);
     const parsed = new URL(route);
     if (parsed.search || parsed.hash) {
       throw new Error(`query strings and fragments are not supported: ${item}`);
@@ -519,7 +534,7 @@ function parseProxyItem(item: string): HttpProxyItem | TransportProxyItem {
       host: parsed.hostname,
       ...(wildcardBase ? { wildcardBaseHost: wildcardBase } : {}),
       path: parsed.pathname || "/",
-      targetPort: parsed.port ? Number(parsed.port) : 80,
+      targetPort: explicitPort ? proxyPort(explicitPort[1]) : 80,
       auth
     };
   }
@@ -533,10 +548,14 @@ function parseProxyItem(item: string): HttpProxyItem | TransportProxyItem {
     throw new Error(`unsupported proxy value: ${item}`);
   }
 
+  const hostPort = proxyPort(match[2]);
+  if (match[1] === "tcp" && [80, 443, 4180, 18080].includes(hostPort)) {
+    throw new Error(`TCP host port ${hostPort} is reserved by Terrarium`);
+  }
   return {
     kind: match[1] as "tcp" | "udp",
-    hostPort: Number(match[2]),
-    containerPort: Number(match[3])
+    hostPort,
+    containerPort: proxyPort(match[3])
   };
 }
 
@@ -1800,8 +1819,13 @@ export function buildDynamicConfig(containers: LxcInstance[], config: Record<str
   errors.push(...authProfileErrors);
   const authProfileByKey = new Map(authProfiles.map((profile) => [profile.key, profile]));
 
+  const callbackClaims = new Set<string>();
   if (authProfiles.length > 0) {
     for (const profile of authProfiles) {
+      const claim = `${profile.callbackHost}:${profile.proxyPrefix}`;
+      if (callbackClaims.has(claim)) errors.push(`duplicate auth callback ${profile.callbackHost}${profile.callbackPath}`);
+      callbackClaims.add(claim);
+      portClaims.add(`tcp:${profile.port}`);
       httpServices[profile.serviceName] = {
         loadBalancer: {
           servers: [{ url: `http://127.0.0.1:${profile.port}` }]
@@ -1896,7 +1920,12 @@ export function buildDynamicConfig(containers: LxcInstance[], config: Record<str
           continue;
         }
 
-        const claim = `${item.scheme}:${item.host}:${item.path}`;
+        // HTTPS also claims the HTTP listener for its redirect.
+        const claim = `${item.host}:${item.path}`;
+        if (callbackClaims.has(`${item.host}:${normalizedRouteAuthPath(item.path)}`)) {
+          errors.push(`${name}: HTTP route overlaps an auth callback: ${rawItem}`);
+          continue;
+        }
         if (httpClaims.has(claim)) {
           errors.push(`${name}: duplicate HTTP route ${rawItem}`);
           continue;
