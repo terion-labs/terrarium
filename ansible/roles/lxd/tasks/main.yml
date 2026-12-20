@@ -399,6 +399,53 @@
   delay: 5
   when: terrarium_lxd_ovn_network.rc != 0
 
+# LXD chooses the bridge MTU once, often with loopback as the original
+# underlay. Each cluster member can lower that shared value as it joins.
+- name: Fit OVN traffic inside the WireGuard tunnel
+  when:
+    - terrarium_cluster_enabled | bool
+    - terrarium_cluster_wireguard_enabled | bool
+  vars:
+    # Terrarium always assigns IPv4 addresses to the WireGuard mesh. Geneve
+    # adds 58 bytes to the guest's IP packet inside the WireGuard interface.
+    ovn_mtu_limit: "{{ (terrarium_wireguard_mtu.content | b64decode | trim | int) - 58 }}"
+    ovn_network: "{{ terrarium_ovn_details.stdout | from_json }}"
+    ovn_current_mtu: "{{ ovn_network.config.get('bridge.mtu', '') }}"
+  block:
+    - name: Read the active WireGuard interface MTU
+      ansible.builtin.slurp:
+        src: "/sys/class/net/{{ terrarium_cluster_wireguard_interface }}/mtu"
+      register: terrarium_wireguard_mtu
+
+    - name: Read the shared OVN network after creation
+      ansible.builtin.command:
+        argv:
+          - /snap/bin/lxc
+          - query
+          - "/1.0/networks/{{ terrarium_lxd_network_name | urlencode }}?project=default"
+      register: terrarium_ovn_details
+      changed_when: false
+
+    - name: Verify the tunnel can carry the workload network
+      ansible.builtin.assert:
+        that:
+          - ovn_network.type == 'ovn'
+          - ovn_current_mtu == '' or ovn_current_mtu | int > 0
+          - ovn_mtu_limit >= (576 if ovn_network.config.get('ipv6.address', '') in ['', 'none'] else 1280)
+        fail_msg: Check the OVN network and WireGuard MTU. IPv6 needs at least 1338 bytes on the tunnel.
+
+    - name: Reduce the shared bridge MTU without raising a lower operator or member setting
+      ansible.builtin.command:
+        argv:
+          - /snap/bin/lxc
+          - --project
+          - default
+          - network
+          - set
+          - "{{ terrarium_lxd_network_name }}"
+          - "bridge.mtu={{ ovn_mtu_limit }}"
+      when: (ovn_current_mtu | default('1442', true) | int) > ovn_mtu_limit
+
 - name: Bind the local LXD API to the same endpoint used by Traefik
   ansible.builtin.command: "/snap/bin/lxc config set core.https_address {{ terrarium_lxd_api_endpoint }}"
   changed_when: false
