@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { IntegrationContext } from "../context";
 import type { ExternalOidcFixture, IntegrationIdpProvider, ManagedHost, VolumeRecord } from "../types";
@@ -42,14 +42,6 @@ type InstallOptions = {
 
 const LXD_API_POLL_TIMEOUT_MS = 90 * 1000;
 const LXD_API_VERIFY_TIMEOUT_MS = 2 * 60 * 1000;
-
-const DETACHED_COMMAND_LOG_TAIL_LINES = 200;
-const DETACHED_COMMAND_LOG_TAIL_MAX_CHARS = 64 * 1024;
-const DETACHED_COMMAND_LOG_TAIL_REFRESH_MS = 30 * 1000;
-
-type DetachedCommandWaitOptions = {
-  localTailPath?: string;
-};
 
 function baseEmail(ctx: IntegrationContext): string {
   return `terrarium+${ctx.config.slug}@${ctx.config.ipDnsDomain}`;
@@ -252,9 +244,7 @@ export async function installTerrarium(context: IntegrationContext, host: Manage
     args.join(" ")
   ].join(" && ");
   await ssh.execDetached(installCommand, remoteScriptPath, remoteStatusPath, remoteLogPath);
-  await waitForDetachedCommand(ssh, remoteStatusPath, remoteLogPath, 45 * 60 * 1000, {
-    localTailPath: join(context.localArtifactsDir, `${basename(remoteLogPath)}.tail`)
-  });
+  await waitForDetachedCommand(ssh, remoteStatusPath, 45 * 60 * 1000);
   await ssh.exec("test -L /usr/local/bin/trm && /usr/local/bin/trm status >/dev/null");
 }
 
@@ -357,7 +347,7 @@ export async function verifyManagementUi(
 ): Promise<void> {
   const outputDir = join(context.localArtifactsDir, host.label, "browser");
   mkdirSync(outputDir, { recursive: true });
-  context.logger.info(`verify ${host.label} management UI as ${user.email}`);
+  context.logger.info(`verify ${host.label} management UI`);
   await expectManagementUi(`https://${host.domains.manage}`, `https://${host.domains.proxy}`, user as never, outputDir, {
     resolveIp: host.server.ipv4,
     resolveHosts: {
@@ -375,7 +365,7 @@ export async function verifyManagementSurfaces(
 ): Promise<void> {
   const outputDir = join(context.localArtifactsDir, host.label, "browser");
   mkdirSync(outputDir, { recursive: true });
-  context.logger.info(`verify ${host.label} management surfaces as ${user.email}`);
+  context.logger.info(`verify ${host.label} management surfaces`);
   await expectManagementSurfaces(
     `https://${host.domains.manage}`,
     `https://${host.domains.proxy}`,
@@ -516,7 +506,7 @@ export async function verifyLxdUi(
 ): Promise<void> {
   const outputDir = join(context.localArtifactsDir, host.label, "lxd-browser");
   mkdirSync(outputDir, { recursive: true });
-  context.logger.info(`verify ${host.label} LXD UI as ${user.email}`);
+  context.logger.info(`verify ${host.label} LXD UI`);
   await expectLxdUi(`https://${host.domains.lxd}`, user as never, outputDir, {
     resolveIp: host.server.ipv4,
     resolveHosts: {
@@ -585,7 +575,7 @@ ${setupCommand}
     "700"
   );
   await host.execDetached(shellArg(setupScriptPath), setupRunnerPath, setupStatusPath, setupLogPath);
-  await waitForDetachedCommand(host, setupStatusPath, setupLogPath, 20 * 60 * 1000);
+  await waitForDetachedCommand(host, setupStatusPath, 20 * 60 * 1000);
 }
 
 /** Launches a small HTTP fixture through `trm launch` to verify generated cloud-init and launch-time proxy labels. */
@@ -667,7 +657,7 @@ echo '[launch-fixture] done ${containerName}'
     "700"
   );
   await host.execDetached(shellArg(setupScriptPath), setupRunnerPath, setupStatusPath, setupLogPath);
-  await waitForDetachedCommand(host, setupStatusPath, setupLogPath, 25 * 60 * 1000);
+  await waitForDetachedCommand(host, setupStatusPath, 25 * 60 * 1000);
 }
 
 /** Forces local snapshots, mutates container state, and verifies in-place restore. */
@@ -764,9 +754,9 @@ export async function verifyProtectedRoutes(
   mkdirSync(outputDir, { recursive: true });
   context.logger.info(`verify ${host.label} plain route body`);
   await withStepTimeout(`plain route body for ${plainHost}`, 6 * 60 * 1000, () => expectHttpBodyContains(`https://${plainHost}`, bodyText, readiness));
-  context.logger.info(`verify ${host.label} auth route allows ${fixture.routeUser.email}`);
-  context.logger.info(`verify ${host.label} grouped route allows ${fixture.routeUser.email}`);
-  context.logger.info(`verify ${host.label} grouped route denies ${fixture.deniedUser.email}`);
+  context.logger.info(`verify ${host.label} auth route`);
+  context.logger.info(`verify ${host.label} grouped route`);
+  context.logger.info(`verify ${host.label} grouped route`);
   await expectProtectedRouteMatrix(
     [
       { url: `https://${authHost}`, user: fixture.routeUser, expected: "allow", bodyNeedle: bodyText },
@@ -825,8 +815,8 @@ export async function captureFailureArtifacts(context: IntegrationContext, hosts
   for (const host of hosts) {
     try {
       await collectHostArtifacts(context, host);
-    } catch (error) {
-      context.logger.warn(`artifact collection failed for ${host.label}: ${String(error)}`);
+    } catch {
+      context.logger.warn(`artifact collection failed for ${host.label}`);
     }
   }
 }
@@ -871,82 +861,26 @@ function shellArg(value: string): string {
   return `'${value.replace(/'/g, `'\"'\"'`)}'`;
 }
 
-function redactDetachedLogTail(log: string): string {
-  return log
-    .replace(/((?:password|passwd|secret|token|client_secret|access_key|secret_key)\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi, "$1<redacted>")
-    .replace(/(--(?:root-pwd|oidc-secret|lxd-oidc-secret|s3-secret-key)(?:-file)?\s+)("[^"]*"|'[^']*'|\S+)/gi, "$1<redacted>");
-}
-
-function boundDetachedLogTail(log: string): string {
-  if (log.length <= DETACHED_COMMAND_LOG_TAIL_MAX_CHARS) {
-    return log;
-  }
-  return `...[truncated to last ${DETACHED_COMMAND_LOG_TAIL_MAX_CHARS} chars]\n${log.slice(-DETACHED_COMMAND_LOG_TAIL_MAX_CHARS)}`;
-}
-
-function normalizeDetachedLogTail(log: string): string {
-  return boundDetachedLogTail(redactDetachedLogTail(log));
-}
-
-async function readDetachedLogTail(host: SshHost, logPath: string): Promise<string> {
-  const log = await host.execAllowFailure(`tail -n ${DETACHED_COMMAND_LOG_TAIL_LINES} ${shellArg(logPath)} 2>&1 || true`, { timeoutMs: 20000 });
-  return normalizeDetachedLogTail(log.stdout || log.stderr);
-}
-
-async function persistDetachedLogTail(localTailPath: string | undefined, logPath: string, reason: string, tail: string): Promise<void> {
-  if (!localTailPath) {
-    return;
-  }
-
-  mkdirSync(dirname(localTailPath), { recursive: true });
-  const body = [
-    `remote log: ${logPath}`,
-    `reason: ${reason}`,
-    `capturedAt: ${new Date().toISOString()}`,
-    "",
-    tail.trim() || "<empty>",
-    ""
-  ].join("\n");
-  await Bun.write(localTailPath, body);
-}
-
-export async function waitForDetachedCommand(
-  host: SshHost,
-  statusPath: string,
-  logPath: string,
-  timeoutMs: number,
-  options: DetachedCommandWaitOptions = {}
-): Promise<void> {
+export async function waitForDetachedCommand(host: SshHost, statusPath: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  let cachedTail = "";
-  let nextTailRefreshAt = 0;
   while (Date.now() < deadline) {
     const result = await host.execAllowFailure(`test -f ${shellArg(statusPath)} && cat ${shellArg(statusPath)}`, { timeoutMs: 20000 });
     if (result.exitCode === 0) {
-      const exitCode = Number(result.stdout.trim() || "1");
-      if (exitCode !== 0) {
-        const tail = await readDetachedLogTail(host, logPath).catch(() => cachedTail);
-        await persistDetachedLogTail(options.localTailPath, logPath, `remote command failed with exit ${exitCode}`, tail);
-        throw new Error(`remote command failed with exit ${exitCode}\n${tail}`);
-      }
+      const status = result.stdout.trim();
+      if (!/^\d{1,3}$/.test(status)) throw new Error("invalid remote command status");
+      if (status !== "0") throw new Error(`remote command failed with exit ${status}`);
       return;
     }
 
     try {
       await host.waitForSsh(15000);
-      if (Date.now() >= nextTailRefreshAt) {
-        cachedTail = await readDetachedLogTail(host, logPath).catch(() => cachedTail);
-        nextTailRefreshAt = Date.now() + DETACHED_COMMAND_LOG_TAIL_REFRESH_MS;
-      }
     } catch {
       // Host may be briefly unavailable while Terrarium hardens SSH or restarts services.
     }
     await Bun.sleep(5000);
   }
 
-  const tail = await readDetachedLogTail(host, logPath).catch(() => cachedTail);
-  await persistDetachedLogTail(options.localTailPath, logPath, "timed out waiting for remote command to finish", tail);
-  throw new Error(`timed out waiting for remote command to finish\n${tail}`);
+  throw new Error("timed out waiting for remote command to finish");
 }
 
 async function runDetachedRemoteCommand(host: SshHost, label: string, command: string, timeoutMs = 20 * 60 * 1000): Promise<void> {
@@ -956,7 +890,7 @@ async function runDetachedRemoteCommand(host: SshHost, label: string, command: s
   const statusPath = `${remoteBase}.exit`;
   const logPath = `${remoteBase}.log`;
   await host.execDetached(command, scriptPath, statusPath, logPath);
-  await waitForDetachedCommand(host, statusPath, logPath, timeoutMs);
+  await waitForDetachedCommand(host, statusPath, timeoutMs);
 }
 
 async function withStepTimeout<T>(label: string, timeoutMs: number, task: () => Promise<T>): Promise<T> {

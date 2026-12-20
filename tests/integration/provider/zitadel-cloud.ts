@@ -357,7 +357,6 @@ export class ZitadelCloudProvider implements IntegrationOidcProvider {
 
   private async waitForOidcAuthorizationReady(clientId: string, redirectUri: string): Promise<void> {
     const authorizationEndpoint = await this.discoverAuthorizationEndpoint();
-    let lastError = "";
     for (let attempt = 1; attempt <= this.oidcClientReadyAttempts; attempt += 1) {
       const probe = await this.probeOidcAuthorization(authorizationEndpoint, clientId, redirectUri).catch((error) => ({
         ready: false,
@@ -367,18 +366,16 @@ export class ZitadelCloudProvider implements IntegrationOidcProvider {
         this.logger.info(`ZITADEL OIDC client ${clientId} accepts authorization requests`);
         return;
       }
-      lastError = probe.message;
-      this.logger.info(`waiting for ZITADEL OIDC client ${clientId} authorization setup: ${lastError}`);
+      this.logger.info(`waiting for ZITADEL OIDC client ${clientId} authorization setup`);
       if (attempt < this.oidcClientReadyAttempts) {
         await Bun.sleep(5000);
       }
     }
-    throw new Error(`ZITADEL OIDC client ${clientId} did not become authorization-ready: ${lastError}`);
+    throw new Error(`ZITADEL OIDC client ${clientId} did not become authorization-ready`);
   }
 
   private async waitForOidcClientReady(clientId: string, clientSecret: string, redirectUri: string): Promise<void> {
     const tokenEndpoint = await this.discoverTokenEndpoint();
-    let lastError = "";
     for (let attempt = 1; attempt <= this.oidcClientReadyAttempts; attempt += 1) {
       const probe = await this.probeOidcClient(tokenEndpoint, clientId, clientSecret, redirectUri).catch((error) => ({
         ready: false,
@@ -388,13 +385,12 @@ export class ZitadelCloudProvider implements IntegrationOidcProvider {
         this.logger.info(`ZITADEL OIDC client ${clientId} is visible to the token endpoint`);
         return;
       }
-      lastError = probe.message;
-      this.logger.info(`waiting for ZITADEL OIDC client ${clientId} to become usable: ${lastError}`);
+      this.logger.info(`waiting for ZITADEL OIDC client ${clientId} to become usable`);
       if (attempt < this.oidcClientReadyAttempts) {
         await Bun.sleep(5000);
       }
     }
-    throw new Error(`ZITADEL OIDC client ${clientId} did not become usable: ${lastError}`);
+    throw new Error(`ZITADEL OIDC client ${clientId} did not become usable`);
   }
 
   private async discoverTokenEndpoint(): Promise<string> {

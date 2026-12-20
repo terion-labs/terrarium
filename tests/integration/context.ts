@@ -146,22 +146,9 @@ export class IntegrationContext {
     const sourceTarPath = join(this.linuxBundleDir, "terrarium-src.tar");
     rmSync(sourceTarPath, { force: true });
     rmSync(this.sourceArchivePath, { force: true });
-    await run(
-      [
-        "tar",
-        "-cf",
-        sourceTarPath,
-        "--exclude=.git",
-        "--exclude=node_modules",
-        "--exclude=dist",
-        "--exclude=ansible-wheelhouse",
-        "--exclude=tests/integration/output",
-        "-C",
-        this.config.repoRoot,
-        "."
-      ],
-      { cwd: this.config.repoRoot }
-    );
+    // Include only tracked installation files, never a checkout or its .env.
+    const files = await run(["git", "ls-files", "-z", "--", "ansible", "install.sh"], { cwd: this.config.repoRoot });
+    await run(["tar", "-cf", sourceTarPath, "--null", "-T", "-"], { cwd: this.config.repoRoot, stdin: files });
     await run(
       [
         "tar",
@@ -392,7 +379,7 @@ export class IntegrationContext {
         await this.runCleanupStep(step);
         this.removeCleanupStep(step);
       } catch (error) {
-        failures.push(`${describeCleanupStep(step)}: ${error instanceof Error ? error.message : String(error)}`);
+        failures.push(describeCleanupStep(step));
       }
     }
 
@@ -400,7 +387,7 @@ export class IntegrationContext {
       try {
         await task();
       } catch (error) {
-        failures.push(String(error));
+        failures.push("custom cleanup task");
       }
     }
     if (failures.length > 0) {
@@ -501,9 +488,7 @@ export class IntegrationContext {
       await runScenario();
       result.success = true;
     } catch (error) {
-      const rendered = error instanceof Error ? error.stack || error.message : String(error);
-      result.notes.push(rendered);
-      this.logger.error(`scenario ${name} failed:\n${rendered}`);
+      this.logger.error(`scenario ${name} failed`);
       throw error;
     } finally {
       result.finishedAt = new Date().toISOString();

@@ -145,7 +145,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: integration-smoke-output-${{ matrix.ubuntu }}
-          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}
+          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json
+          retention-days: 3
           if-no-files-found: warn
 
   post_smoke:
@@ -220,5 +221,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: integration-post-smoke-output-${{ matrix.ubuntu }}
-          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}
+          path: ${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json
+          retention-days: 3
           if-no-files-found: warn

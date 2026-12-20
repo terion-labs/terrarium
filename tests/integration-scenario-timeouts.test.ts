@@ -1,6 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { waitForDetachedCommand } from "./integration/scenarios/common";
 import type { SshHost } from "./integration/remote/ssh";
@@ -19,50 +17,19 @@ describe("integration scenario timeout guardrails", () => {
     expect(commonSource.match(/verifyLxdApi\(host, context\)/g)?.length).toBe(2);
   });
 
-  test("persists bounded detached command tail before cleanup on non-zero exit", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "terrarium-detached-tail-"));
-    const localTailPath = join(tempDir, "terrarium-install-replica.log.tail");
-    const remoteTail = [
-      "TASK [terrarium : run install] ****************************************",
-      "api_token=super-secret-token",
-      "fatal: [localhost]: FAILED! => ansible stderr"
-    ].join("\n");
-
+  test("reports the exit status without fetching sensitive installer logs", async () => {
+    const calls: string[] = [];
     const host = {
       execAllowFailure: async (command: string) => {
-        if (command.includes("cat '/root/terrarium-install-replica.exit'")) {
-          return { exitCode: 0, stdout: "2\n", stderr: "" };
-        }
-        if (command.includes("tail -n 200 '/root/terrarium-install-replica.log'")) {
-          return { exitCode: 0, stdout: remoteTail, stderr: "" };
-        }
-        throw new Error(`unexpected command: ${command}`);
-      },
-      waitForSsh: async () => undefined
+        calls.push(command);
+        return { exitCode: 0, stdout: "2\n", stderr: "sensitive" };
+      }
     } as unknown as SshHost;
 
-    try {
-      let errorMessage = "";
-      try {
-        await waitForDetachedCommand(host, "/root/terrarium-install-replica.exit", "/root/terrarium-install-replica.log", 60_000, {
-          localTailPath
-        });
-      } catch (error) {
-        errorMessage = error instanceof Error ? error.message : String(error);
-      }
-
-      expect(errorMessage).toMatch(/remote command failed with exit 2[\s\S]*ansible stderr/);
-      expect(errorMessage).toContain("api_token=<redacted>");
-      expect(errorMessage).not.toContain("super-secret-token");
-
-      const artifact = readFileSync(localTailPath, "utf8");
-      expect(artifact).toContain("remote log: /root/terrarium-install-replica.log");
-      expect(artifact).toContain("reason: remote command failed with exit 2");
-      expect(artifact).toContain("fatal: [localhost]: FAILED! => ansible stderr");
-      expect(artifact).toContain("api_token=<redacted>");
-      expect(artifact).not.toContain("super-secret-token");
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
-    }
+    await expect(waitForDetachedCommand(host, "/root/command.exit", 5000)).rejects.toThrow(/^remote command failed with exit 2$/);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("command.exit");
+    await expect(waitForDetachedCommand(host, "/root/command.exit", 0)).rejects.toThrow("timed out");
+    expect(calls).toHaveLength(1);
   });
 });

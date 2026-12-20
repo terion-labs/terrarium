@@ -139,15 +139,20 @@ mount and reads it from an LXD container.
 
 ## Output
 
-Each run writes logs, screenshots, and collected host artifacts to:
+Each run stores its private manifest, operation logs and browser screenshots locally in
 
 ```text
 tests/integration/output/<run-slug>/
 ```
 
 The resource manifest in that directory is also what `--cleanup-only` uses.
-Successful runs clean resources automatically. Failed runs also try to collect
-host artifacts before teardown unless `--keep-on-failure` is set.
+Successful runs clean resources automatically. Treat the entire run directory
+as sensitive. CI uploads only `diagnostics/*.json` on failure for three days.
+These files contain fixed probe names, elapsed time and exit status. A null
+status indicates a transport exception. Host configuration, logs, databases,
+key material, command arguments and screenshots are excluded. To inspect raw
+installer logs, run locally with `--keep-on-failure` and connect directly to
+the retained host. Run `--cleanup-only` with the same output directory afterward.
 
 ## Linux VM integration
 

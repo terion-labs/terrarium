@@ -91,8 +91,8 @@ export class IntegrationResourceGuard {
           )}. Failing fast instead of waiting for remote SSH/browser timeouts.`
         )
       );
-    } catch (error) {
-      this.options.logger.warn(`resource guard check failed: ${error instanceof Error ? error.message : String(error)}`);
+    } catch {
+      this.options.logger.warn("resource guard check failed");
     } finally {
       this.checking = false;
     }

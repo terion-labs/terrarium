@@ -59,19 +59,13 @@ describe("integration workflows", () => {
     }
   });
 
-  test("integration source bundle carries the vendored Ansible runtime wheelhouse", () => {
-    const contextSource = readFileSync(join(repoRoot, "tests/integration/context.ts"), "utf8");
-
-    expect(contextSource).toContain("TERRARIUM_ANSIBLE_PIP_PACKAGES");
-    expect(contextSource).toContain("pip");
-    expect(contextSource).toContain("download");
-    expect(contextSource).toContain("--only-binary=:all:");
-    expect(contextSource).toContain("manylinux2014_x86_64");
-    expect(contextSource).toContain("manylinux2014_aarch64");
-    expect(contextSource).toContain("ansible-wheelhouse");
-    expect(contextSource).toContain("--exclude=ansible-wheelhouse");
-    expect(contextSource).toContain('"-rf"');
-    expect(contextSource).toContain('"gzip"');
-    expect(contextSource).toContain('"ansible-wheelhouse"');
+  test("failed cloud jobs only publish short-lived status reports", () => {
+    for (const job of Object.values<any>(workflow("integration-full.yml").jobs)) {
+      if (!job.env?.TERRARIUM_INTEGRATION_OUTPUT_DIR) continue;
+      const uploads = job.steps.filter((step: {uses?: string}) => step.uses?.startsWith("actions/upload-artifact@"));
+      expect(uploads).toHaveLength(1);
+      expect(uploads[0].with.path).toBe("${{ env.TERRARIUM_INTEGRATION_OUTPUT_DIR }}/diagnostics/*.json");
+      expect(uploads[0].with["retention-days"]).toBeLessThanOrEqual(3);
+    }
   });
 });

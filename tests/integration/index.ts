@@ -105,6 +105,6 @@ try {
     }
   }
 } catch (error) {
-  console.error(`terrarium-integration: ${String(error).replace(/^Error: /, "")}`);
+  console.error("terrarium-integration failed. See operation statuses in the integration log.");
   process.exit(1);
 }

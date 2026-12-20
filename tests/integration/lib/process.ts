@@ -15,19 +15,6 @@ export type CommandResult = {
 
 export const DEFAULT_LOCAL_PROCESS_ATTEMPTS = 3;
 
-function renderCommandFailure(cmd: string[], result: CommandResult): string {
-  const parts = [`command failed (${result.exitCode}): ${cmd.join(" ")}`];
-  const stdout = result.stdout.trim();
-  const stderr = result.stderr.trim();
-  if (stdout) {
-    parts.push(`stdout:\n${stdout}`);
-  }
-  if (stderr) {
-    parts.push(`stderr:\n${stderr}`);
-  }
-  return parts.join("\n\n");
-}
-
 export function isRetryableLocalProcessFailure(result: CommandResult): boolean {
   const output = `${result.stderr}\n${result.stdout}`;
   return result.exitCode === 127 && /\bEBADF\b/.test(output) && /epoll_ctl/.test(output);
@@ -184,7 +171,7 @@ function signalNumber(signal: NodeJS.Signals): number {
 export async function run(cmd: string[], options: CommandOptions = {}): Promise<string> {
   const result = await runAllowFailure(cmd, options);
   if (result.exitCode !== 0) {
-    throw new Error(renderCommandFailure(cmd, result));
+    throw new Error(`local command failed (exit ${result.exitCode})`);
   }
   return result.stdout;
 }
@@ -201,7 +188,7 @@ export async function runInteractive(cmd: string[], options: { cwd?: string; env
   });
   const exitCode = await proc.exited;
   if (exitCode !== 0) {
-    throw new Error(`command failed: ${cmd.join(" ")}`);
+    throw new Error(`interactive command failed (exit ${exitCode})`);
   }
 }
 

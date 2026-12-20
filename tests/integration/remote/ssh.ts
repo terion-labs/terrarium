@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
-import { run, runAllowFailure, shellEscape } from "../lib/process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runAllowFailure, shellEscape } from "../lib/process";
 import { IntegrationLogger } from "../lib/logger";
 
 export type SshExecResult = {
@@ -21,12 +22,6 @@ export function sshCommandTimeoutMs(options: { timeoutMs?: number } = {}): numbe
   return options.timeoutMs ?? DEFAULT_SSH_COMMAND_TIMEOUT_MS;
 }
 
-/** Converts an absolute remote path or glob into a tar include relative to `/`. */
-export function remoteTarRootPattern(remotePath: string): string {
-  const relativePath = remotePath.replace(/^\/+/, "");
-  return relativePath || ".";
-}
-
 /**
  * Thin SSH client for driving ephemeral Terrarium test hosts.
  *
@@ -39,7 +34,7 @@ export class SshHost {
   readonly keyPath: string;
   readonly logger: IntegrationLogger;
 
-  constructor(host: string, user: string, keyPath: string, logger: IntegrationLogger) {
+  constructor(host: string, user: string, keyPath: string, logger: IntegrationLogger, private readonly execute = runAllowFailure) {
     this.host = host;
     this.user = user;
     this.keyPath = keyPath;
@@ -81,11 +76,11 @@ export class SshHost {
     let lastFailure = "";
     while (Date.now() < deadline) {
       const perAttemptTimeoutMs = Math.min(15000, Math.max(5000, deadline - Date.now()));
-      const result = await runAllowFailure(["ssh", ...this.baseArgs(), "true"], { timeoutMs: perAttemptTimeoutMs });
+      const result = await this.attempt("ssh", [...this.baseArgs(), "true"], perAttemptTimeoutMs);
       if (result.exitCode === 0) {
         return;
       }
-      lastFailure = result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`;
+      lastFailure = `exit ${result.exitCode}`;
       await Bun.sleep(5000);
     }
     const suffix = lastFailure ? `; last failure: ${lastFailure}` : "";
@@ -93,16 +88,18 @@ export class SshHost {
   }
 
   async exec(command: string, options: { env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
-    const envPrefix =
-      options.env && Object.keys(options.env).length > 0
-        ? `${Object.entries(options.env)
-            .map(([key, value]) => `${key}=${shellEscape(value)}`)
-            .join(" ")} `
-        : "";
-    this.logger.info(`ssh ${this.host}: ${command}`);
-    return await run(["ssh", ...this.baseArgs(), `${envPrefix}bash -lc ${shellEscape(command)}`], {
-      timeoutMs: sshCommandTimeoutMs(options)
-    });
+    const result = await this.execAllowFailure(command, options);
+    if (result.exitCode !== 0) {
+      throw new Error(`SSH command failed (exit ${result.exitCode})`);
+    }
+    return result.stdout;
+  }
+
+  private async attempt(operation: "ssh" | "scp", args: string[], timeoutMs: number): Promise<SshExecResult> {
+    const start = Date.now();
+    const result = await this.execute([operation, ...args], { timeoutMs });
+    this.logger.info(`${operation} exit=${result.exitCode} elapsed_ms=${Date.now() - start}`);
+    return result;
   }
 
   async execAllowFailure(command: string, options: { env?: Record<string, string>; timeoutMs?: number } = {}): Promise<SshExecResult> {
@@ -112,33 +109,16 @@ export class SshHost {
             .map(([key, value]) => `${key}=${shellEscape(value)}`)
             .join(" ")} `
         : "";
-    this.logger.info(`ssh ${this.host}: ${command}`);
-    const result = await runAllowFailure(["ssh", ...this.baseArgs(), `${envPrefix}bash -lc ${shellEscape(command)}`], {
-      timeoutMs: sshCommandTimeoutMs(options)
-    });
-    return result;
+    return this.attempt("ssh", [...this.baseArgs(), `${envPrefix}bash -lc ${shellEscape(command)}`], sshCommandTimeoutMs(options));
   }
 
   async execScript(script: string, remotePath: string): Promise<void> {
-    const localTemp = join(dirname(this.logger.path), basename(remotePath));
-    mkdirSync(dirname(localTemp), { recursive: true });
-    writeFileSync(localTemp, script, { encoding: "utf8", mode: 0o700 });
-    await this.copyTo(localTemp, remotePath);
-    await this.execHousekeeping(`chmod 700 ${shellEscape(remotePath)}`, `chmod ${remotePath}`);
+    await this.write(remotePath, script, "700");
     await this.exec(shellEscape(remotePath));
   }
 
   async copyTo(localPath: string, remotePath: string): Promise<void> {
-    this.logger.info(`scp ${localPath} -> ${this.host}:${remotePath}`);
-    await this.scpWithRetries(
-      [
-        "scp",
-        ...this.connectionArgs(),
-        localPath,
-        `${this.user}@${this.host}:${remotePath}`
-      ],
-      `scp ${localPath} to ${this.host}:${remotePath}`
-    );
+    await this.scpWithRetries([...this.connectionArgs(), localPath, `${this.user}@${this.host}:${remotePath}`]);
   }
 
   async read(remotePath: string): Promise<string> {
@@ -148,87 +128,46 @@ export class SshHost {
       if (result.exitCode === 0) {
         return result.stdout;
       }
-      lastFailure = result.stderr.trim() || result.stdout.trim() || `exit ${result.exitCode}`;
+      lastFailure = `exit ${result.exitCode}`;
       if (attempt < REMOTE_READ_ATTEMPTS) {
         await Bun.sleep(attempt * 1000);
       }
     }
 
-    throw new Error(`failed to read ${remotePath} from ${this.host}: ${lastFailure}`);
+    throw new Error(`SSH read failed: ${lastFailure}`);
   }
 
   async write(remotePath: string, content: string, mode = "600"): Promise<void> {
-    const localTemp = join(dirname(this.logger.path), basename(remotePath));
-    writeFileSync(localTemp, content, "utf8");
-    await this.copyTo(localTemp, remotePath);
-    await this.execHousekeeping(`chmod ${mode} ${shellEscape(remotePath)}`, `chmod ${remotePath}`);
+    const dir = mkdtempSync(join(tmpdir(), "terrarium-ssh-"));
+    try {
+      const path = join(dir, "upload");
+      writeFileSync(path, content, { mode: 0o600 });
+      await this.copyTo(path, remotePath);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    await this.execHousekeeping(`chmod ${mode} ${shellEscape(remotePath)}`);
   }
 
   async uploadKeypair(privateKeyPath: string, publicKeyPath: string, remotePrivateKeyPath: string): Promise<void> {
     await this.copyTo(privateKeyPath, remotePrivateKeyPath);
-    await this.execHousekeeping(`chmod 600 ${shellEscape(remotePrivateKeyPath)}`, `chmod ${remotePrivateKeyPath}`);
+    await this.execHousekeeping(`chmod 600 ${shellEscape(remotePrivateKeyPath)}`);
     await this.copyTo(publicKeyPath, `${remotePrivateKeyPath}.pub`);
-    await this.execHousekeeping(`chmod 644 ${shellEscape(`${remotePrivateKeyPath}.pub`)}`, `chmod ${remotePrivateKeyPath}.pub`);
+    await this.execHousekeeping(`chmod 644 ${shellEscape(`${remotePrivateKeyPath}.pub`)}`);
   }
 
-  async archive(remotePaths: string[], localPath: string): Promise<void> {
-    const remoteTar = `/tmp/${basename(localPath)}.tar.gz`;
-    const archivePatterns = remotePaths.map(remoteTarRootPattern);
-    const archiveResult = await this.execAllowFailure(`
-      patterns=(${archivePatterns.map((path) => shellEscape(path)).join(" ")})
-      paths=()
-      cd /
-      for pattern in "\${patterns[@]}"; do
-        if [ -e "$pattern" ]; then
-          paths+=("$pattern")
-          continue
-        fi
-        while IFS= read -r match; do
-          [ -n "$match" ] && paths+=("$match")
-        done < <(compgen -G "$pattern" || true)
-      done
-      if [ "\${#paths[@]}" -eq 0 ]; then
-        tar -czf ${shellEscape(remoteTar)} --files-from /dev/null
-      else
-        timeout 120s tar \
-          --warning=no-file-changed \
-          --ignore-failed-read \
-          --exclude='var/lib/terrarium/zitadel/postgres/pg_wal' \
-          --exclude='var/lib/terrarium/zitadel/postgres/pg_wal/*' \
-          -C / \
-          -czf ${shellEscape(remoteTar)} -- "\${paths[@]}"
-      fi
-    `);
-    if (archiveResult.exitCode !== 0) {
-      throw new Error(archiveResult.stderr.trim() || archiveResult.stdout.trim() || `failed to archive host paths on ${this.host}`);
-    }
-    await this.scpWithRetries(
-      [
-        "scp",
-        ...this.connectionArgs(),
-        `${this.user}@${this.host}:${remoteTar}`,
-        localPath
-      ],
-      `scp ${this.host}:${remoteTar} to ${localPath}`
-    );
-    await this.execHousekeeping(`rm -f ${shellEscape(remoteTar)}`, `remove ${remoteTar}`);
-  }
-
-  private async execHousekeeping(command: string, description: string): Promise<string> {
+  private async execHousekeeping(command: string): Promise<string> {
     let lastFailure = "";
-    this.logger.info(`ssh ${this.host}: ${command}`);
     for (let attempt = 1; attempt <= DEFAULT_SSH_HOUSEKEEPING_ATTEMPTS; attempt += 1) {
-      const result = await runAllowFailure(["ssh", ...this.baseArgs(), `bash -lc ${shellEscape(command)}`], {
-        timeoutMs: DEFAULT_SSH_HOUSEKEEPING_TIMEOUT_MS
-      });
+      const result = await this.execAllowFailure(command, { timeoutMs: DEFAULT_SSH_HOUSEKEEPING_TIMEOUT_MS });
       if (result.exitCode === 0) {
         return result.stdout;
       }
 
-      lastFailure = formatCommandResult(result);
+      lastFailure = `exit ${result.exitCode}`;
       if (attempt < DEFAULT_SSH_HOUSEKEEPING_ATTEMPTS && isRetryableHousekeepingFailure(result)) {
         this.logger.warn(
-          `${description} failed on attempt ${attempt}/${DEFAULT_SSH_HOUSEKEEPING_ATTEMPTS}; retrying: ${compactCommandOutput(lastFailure)}`
+          `SSH housekeeping failed on attempt ${attempt}/${DEFAULT_SSH_HOUSEKEEPING_ATTEMPTS}; retrying: ${lastFailure}`
         );
         await Bun.sleep(attempt * 1000);
         continue;
@@ -236,26 +175,26 @@ export class SshHost {
       break;
     }
 
-    throw new Error(`${description} failed after SSH housekeeping retries\n${lastFailure}`);
+    throw new Error(`SSH housekeeping failed after SSH housekeeping retries\n${lastFailure}`);
   }
 
-  private async scpWithRetries(cmd: string[], description: string): Promise<void> {
+  private async scpWithRetries(cmd: string[]): Promise<void> {
     let lastFailure = "";
     for (let attempt = 1; attempt <= DEFAULT_SCP_ATTEMPTS; attempt += 1) {
-      const result = await runAllowFailure(cmd, { timeoutMs: DEFAULT_SCP_COMMAND_TIMEOUT_MS });
+      const result = await this.attempt("scp", cmd, DEFAULT_SCP_COMMAND_TIMEOUT_MS);
       if (result.exitCode === 0) {
         return;
       }
 
-      lastFailure = formatCommandResult(result);
+      lastFailure = `exit ${result.exitCode}`;
       if (attempt < DEFAULT_SCP_ATTEMPTS) {
-        this.logger.warn(`${description} failed on attempt ${attempt}/${DEFAULT_SCP_ATTEMPTS}; retrying: ${compactCommandOutput(lastFailure)}`);
+        this.logger.warn(`SCP failed on attempt ${attempt}/${DEFAULT_SCP_ATTEMPTS}; retrying: ${lastFailure}`);
         await this.waitForSsh(45000).catch(() => undefined);
         await Bun.sleep(attempt * 2000);
       }
     }
 
-    throw new Error(`${description} failed after ${DEFAULT_SCP_ATTEMPTS} attempts\n${lastFailure}`);
+    throw new Error(`SCP failed after ${DEFAULT_SCP_ATTEMPTS} attempts\n${lastFailure}`);
   }
 
   /**
@@ -268,6 +207,7 @@ export class SshHost {
   async execDetached(command: string, remoteScriptPath: string, remoteStatusPath: string, remoteLogPath: string): Promise<void> {
     const script = `#!/usr/bin/env bash
 set -euo pipefail
+umask 077
 set +e
 (
   ${command}
@@ -283,21 +223,4 @@ exit "$status"
 
 function isRetryableHousekeepingFailure(result: SshExecResult): boolean {
   return result.exitCode === 124 || result.exitCode === 255;
-}
-
-function formatCommandResult(result: SshExecResult): string {
-  const parts = [`exit ${result.exitCode}`];
-  const stdout = result.stdout.trim();
-  const stderr = result.stderr.trim();
-  if (stdout) {
-    parts.push(`stdout:\n${stdout}`);
-  }
-  if (stderr) {
-    parts.push(`stderr:\n${stderr}`);
-  }
-  return parts.join("\n\n");
-}
-
-function compactCommandOutput(value: string): string {
-  return value.replace(/\s+/g, " ").trim().slice(0, 500) || "<empty>";
 }

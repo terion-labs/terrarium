@@ -16,14 +16,6 @@ function shellArg(value: string): string {
   return `'${value.replace(/'/g, `'\"'\"'`)}'`;
 }
 
-function lastNonEmptyLine(value: string): string {
-  const lines = value
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  return lines[lines.length - 1] ?? "";
-}
-
 function joinRemotePath(...segments: string[]): string {
   const joined = segments
     .map((segment) => segment.replace(/^\/+|\/+$/g, ""))
@@ -288,7 +280,7 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
       .map((line) => line.trim())
       .find((line) => line.startsWith("terrariumctl cluster join "));
     if (!joinCommand) {
-      throw new Error(`cluster invite did not print a join command: ${lastNonEmptyLine(inviteOutput)}`);
+      throw new Error("cluster invite did not print a join command");
     }
 
     await joinSsh.exec(`${joinCommand} --yes`, { timeoutMs: 30 * 60 * 1000 });
