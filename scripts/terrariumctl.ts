@@ -70,7 +70,7 @@ const reconcileActions = {
 };
 
 /** Main CLI definition for the compiled Terrarium binary. */
-const cli = cac("terrariumctl");
+export const cli = cac("terrariumctl");
 // CAC's string transform runs after numeric coercion; cliOption recovers exact argv values instead.
 const STRING_OPTION = {};
 cli.version(TERRARIUM_VERSION);
@@ -127,7 +127,7 @@ cli
       if (action !== "install") {
         throw new Error(`unsupported completion action: ${action}`);
       }
-      const results = installCompletionScripts(shell as CompletionInstallShell);
+      const results = installCompletionScripts(shell as CompletionInstallShell, cli.commands);
       for (const result of results) {
         if (result.installed) {
           console.log(`installed ${result.shell} completion at ${result.path}`);
@@ -140,7 +140,7 @@ cli
     if (shell === "all") {
       throw new Error("completion all is only supported with the install action");
     }
-    process.stdout.write(completionScript(shell as CompletionShell));
+    process.stdout.write(completionScript(shell as CompletionShell, cli.commands));
   });
 
 /** Both entry points expose the same provisioning and instance options. */
@@ -582,6 +582,16 @@ async function main(): Promise<void> {
       cli.outputHelp();
       return;
     }
+    if (userArgs[0] === "help") {
+      if (userArgs.length !== 2) throw new Error("Usage: terrariumctl help COMMAND");
+      argv.splice(2, 2, userArgs[1]!, "--help");
+    }
+    const command = argv[2]!;
+    if (!["--help", "-h", "--version", "-v"].includes(command) && !cli.commands.some(item => item.isMatched(command))) {
+      const names = cli.commands.map(item => item.name);
+      const suggestion = names.find(name => name.startsWith(command.slice(0, 2)));
+      throw new Error(`Unknown command or option '${command.split("=")[0]}'. Try terrariumctl ${suggestion ?? ""} --help.`);
+    }
     cli.parse(argv, { run: false });
     await cli.runMatchedCommand();
   } catch (error) {
@@ -591,4 +601,4 @@ async function main(): Promise<void> {
   }
 }
 
-void main();
+if (import.meta.main) void main();
