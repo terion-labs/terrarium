@@ -18,6 +18,7 @@ import { acquireHostLock } from "../lib/host-lock";
 import { lxcCommand, readInstance, listInstances, vmCapability, isInfrastructureInstance, MANAGED_PROFILES, type InstanceType } from "../lib/lxd-instance";
 import { assertJoinStorage, preflightJoinStorage, prepareJoinStorage } from "./join-storage";
 import { reconfigureCmd } from "./system";
+import { assertRetainedDisk } from "./workload";
 
 const PREFIX = "terrariumctl cluster";
 const DEFAULT_CLUSTER_PORT = "8443";
@@ -1229,18 +1230,13 @@ async function listInstanceNamesOnMember(member: string): Promise<string[]> {
   return (await listInstancesOnMember(member)).map((instance) => instance.name);
 }
 
-async function listInstancesOnMember(member: string): Promise<ClusterWorkload[]> {
+async function listInstancesOnMember(member: string) {
   return (await listInstances()).filter((instance) => instance.location === member && !isInfrastructureInstance(instance));
 }
 
-async function inspectWorkload(name: string): Promise<ClusterWorkload> {
+async function preflightWorkloadMove(name: string, target: string) {
   const instance = await readInstance(name);
-  if (isInfrastructureInstance(instance)) throw new Error(`${name} is a host-owned ingress helper and cannot be moved as a workload`);
-  return instance;
-}
-
-async function preflightWorkloadMove(name: string, target: string): Promise<void> {
-  const instance = await readInstance(name);
+  assertRetainedDisk(instance);
   if (isInfrastructureInstance(instance)) throw new Error(`${name} is Terrarium infrastructure`);
   if (instance.location === target) throw new Error(`${name} is already on ${target}`);
   const members = await discoverClusterMembers();
@@ -1258,6 +1254,7 @@ async function preflightWorkloadMove(name: string, target: string): Promise<void
     }
     if (device.type === "nic" && !device.network) throw new Error(`${instance.name}/${name}: a host-local NIC must be replaced with a managed network before moving`);
   }
+  return instance;
 }
 
 // Revoke only the departed member. A pending invite may still be present for
@@ -1680,8 +1677,10 @@ export async function clusterEvacuateCmd(member: string, options: ClusterMemberA
   if (!normalized) {
     throw new Error("cluster evacuate requires a member name");
   }
-  const workloads = (await listInstancesOnMember(normalized)).filter((instance) => instance.type === "virtual-machine");
-  const plan = await buildRemovalMovePlan(normalized, workloads, undefined);
+  const workloads = await listInstancesOnMember(normalized);
+  for (const instance of workloads) assertRetainedDisk(instance);
+  const vms = workloads.filter((instance) => instance.type === "virtual-machine");
+  const plan = await buildRemovalMovePlan(normalized, vms, undefined);
   for (const item of plan) await preflightWorkloadMove(item.workload.name, item.target);
   await confirmClusterMemberAction(normalized, "evacuate", options);
   await runText([LXC, "cluster", "evacuate", normalized], PREFIX, { stdin: "yes\n" });
@@ -1704,13 +1703,12 @@ export async function clusterMoveCmd(workload: string, targetMember: string): Pr
   if (!normalizedWorkload || !normalizedTarget) {
     throw new Error("cluster move requires a workload name and target member");
   }
-  await moveWorkload(await inspectWorkload(normalizedWorkload), normalizedTarget);
+  await moveWorkload(normalizedWorkload, normalizedTarget);
   console.log(success(`Moved ${normalizedWorkload} to ${normalizedTarget}`));
 }
 
-async function moveWorkload(workload: ClusterWorkload, targetMember: string): Promise<void> {
-  await preflightWorkloadMove(workload.name, targetMember);
-  const instance = await readInstance(workload.name);
+async function moveWorkload(name: string, targetMember: string): Promise<void> {
+  const instance = await preflightWorkloadMove(name, targetMember);
   const wasRunning = instance.status.toLowerCase() === "running";
   if (wasRunning) {
     console.log(`Stopping ${instance.name} before moving it to ${targetMember}`);
@@ -1787,7 +1785,7 @@ export async function clusterRemoveCmd(member: string, options: ClusterRemoveOpt
     }
 
     for (const item of plan) {
-      await moveWorkload(item.workload, item.target);
+      await moveWorkload(item.workload.name, item.target);
     }
 
     const remaining = await listInstanceNamesOnMember(normalized);
