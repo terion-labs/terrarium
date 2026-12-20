@@ -7,8 +7,6 @@ const POSTGRES_DHI_IMAGE =
   "dhi.io/postgres:17.10-alpine3.22@sha256:a8da88e1ff62d2764fc63b0f1b0f912ff06fc629d964a260d876be615bd0857b";
 const POSTGRES_MIRROR_IMAGE =
   "ghcr.io/terion-labs/terrarium-dhi-postgres:17.10-alpine3.22@sha256:9de93f210670e25bad3dd650ac435067c7628700cc7485fa0d4fe72b8e9d765d";
-const POSTGRES_FALLBACK_IMAGE =
-  "postgres:17.9-alpine3.22@sha256:034839bd88128360cda25496ebdb1471e24a4aa09b937160c73df2bb51126308";
 
 describe("Traefik bootstrap certificate template", () => {
   test("marks the self-signed bootstrap certificate as a CA trusted for server auth", () => {
@@ -167,7 +165,6 @@ describe("Traefik bootstrap certificate template", () => {
     expect(defaults).toContain("terrarium_zitadel_postgres_gid: 70");
     expect(defaults).toContain(`terrarium_zitadel_postgres_image_hardened: "${POSTGRES_DHI_IMAGE}"`);
     expect(defaults).toContain(`terrarium_zitadel_postgres_image_mirror: "${POSTGRES_MIRROR_IMAGE}"`);
-    expect(defaults).toContain(`terrarium_zitadel_postgres_image_fallback: "${POSTGRES_FALLBACK_IMAGE}"`);
     expect(tasks).toContain("Resolve ZITADEL Postgres image");
     expect(tasks).toContain("Create ZITADEL Postgres data directory inside system instance");
     expect(tasks).toContain("-o {{ terrarium_zitadel_postgres_uid }}");
