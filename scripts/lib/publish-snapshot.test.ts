@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { S3Catalog, s3Connection } from "./s3-catalog";
+import { S3Catalog, s3Code, s3Connection } from "./s3-catalog";
 import { readExportCheckpoint } from "./s3-backup-sets";
 import { publishSnapshotSet } from "./publish-snapshot";
 import { instanceComponents } from "./lxd-storage";
@@ -230,4 +230,12 @@ test("rejects mismatched parent identities before trying any other key", async (
     await expect(catalog.select("app", a.id)).rejects.toThrow("parent identity");
     expect(settings.downloads).toEqual([key]);
   }
+});
+
+test("structured AWS errors use only the service code, never statuses from arbitrary error details", () => {
+  const classify = (value: object) => s3Code({ exitCode: 254, stderr: JSON.stringify(value) });
+  expect(classify({ Code: "412", Message: "Precondition Failed" })).toBe("412");
+  expect(classify({ Code: "NoSuchKey" })).toBe("NoSuchKey");
+  expect(classify({ Code: "AccessDenied", Message: "NoSuchKey" })).toBe("AccessDenied");
+  expect(classify({ Message: "PreconditionFailed" })).toBe("AWS CLI exit 254");
 });

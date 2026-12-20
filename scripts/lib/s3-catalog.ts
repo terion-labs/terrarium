@@ -24,6 +24,7 @@ export function s3Connection(config: Record<string, unknown>) {
     AWS_RETRY_MODE: "standard",
     AWS_MAX_ATTEMPTS: "5",
     AWS_DEFAULT_REGION: configString(config, "terrarium_s3_region", "us-east-1"),
+    AWS_CLI_ERROR_FORMAT: "json",
     AWS_PAGER: ""
   };
   const key = configString(config, "terrarium_s3_access_key");
@@ -42,10 +43,18 @@ export class MissingBackup extends Error {}
 
 // CLI diagnostics can echo credentials, presigned URLs and provider-controlled bodies.
 // Recognize only the error-code field, never a number elsewhere in the message.
-function s3Code(result: { stderr: string; exitCode: number }) {
+export function s3Code(result: { stderr: string; exitCode: number }) {
   const raw = result.stderr.trim();
   // The pinned v2 CLI prefixes service errors. Older releases print only the diagnostic.
-  const code = /^(?:aws: \[ERROR\]: )?An error occurred \(([A-Za-z0-9]+)\) when calling /m.exec(raw)?.[1] ?? "";
+  let code = /^(?:aws: \[ERROR\]: )?An error occurred \(([A-Za-z0-9]+)\) when calling /m.exec(raw)?.[1] ?? "";
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.Code === "string") code = parsed.Code;
+    } catch {
+      // An incomplete error response cannot establish absence or a conflict.
+    }
+  }
   return [
     "NoSuchKey",
     "NotFound",

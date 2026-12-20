@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publishSnapshotSet } from "../../../scripts/lib/publish-snapshot";
-import { S3Catalog } from "../../../scripts/lib/s3-catalog";
+import { S3Catalog, s3Code } from "../../../scripts/lib/s3-catalog";
 import { runAllowFailure } from "../../../scripts/lib/common";
 import { IntegrationLogger } from "../lib/logger";
 import { S3Provider, s3Failure, workflowPrefix } from "./s3";
@@ -27,7 +27,9 @@ async function probe(work: string) {
   const catalog = new S3Catalog(provider.connection(prefix), work, async (args, options) => {
     const result = await runAllowFailure(args, options);
     const action = ["put-object", "list-objects-v2", "cp", "get-object", "head-object"].find(name => args.includes(name));
-    console.log("Catalog " + (action ?? "request") + " " + (result.exitCode ? s3Failure(result.stderr) : "ok"));
+    const shape = result.stderr.trim().startsWith("{") ? "json" : result.stderr.trim() ? "text" : "empty";
+    console.log("Catalog " + (action ?? "request") + " " +
+      (result.exitCode ? [result.exitCode, shape, s3Code(result), s3Failure(result.stderr)].join(" ") : "ok"));
     return result;
   }, join(work, "index"));
   const input = {
