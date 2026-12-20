@@ -121,7 +121,7 @@ async function gpt(run: StorageCommand, disk: Device) {
 
 async function inventory(run: StorageCommand): Promise<Device[]> {
   const columns = "NAME,TYPE,MAJ:MIN,SIZE,LOG-SEC,RO,MOUNTPOINTS,FSTYPE,PTTYPE,PARTUUID,WWN,SERIAL";
-  const { blockdevices } = JSON.parse(await run(["lsblk", "-bjp", "-o", columns]));
+  const { blockdevices } = JSON.parse(await run(["lsblk", "-bJp", "-o", columns]));
   if (!Array.isArray(blockdevices) || !blockdevices.length) throw new Error("Empty block device inventory");
   const hasRoot = (device: Device): boolean => device.mountpoints?.includes("/") || !!device.children?.some(hasRoot);
   if (!blockdevices.some(hasRoot)) throw new Error("Cannot identify the root filesystem in the block device graph.");

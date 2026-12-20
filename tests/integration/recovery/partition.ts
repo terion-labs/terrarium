@@ -27,7 +27,7 @@ try {
   const before = await first();
   const host: StorageHost = {
     run: async args => {
-      if (args[0] === "lsblk" && args[1] === "-bjp") {
+      if (args[0] === "lsblk" && args[1] === "-bJp") {
         const { blockdevices } = JSON.parse(await run([...args, loop]));
         assert.equal(blockdevices.length, 1);
         const [disk] = blockdevices;
