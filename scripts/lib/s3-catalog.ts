@@ -6,6 +6,17 @@ import { configString, normalizeS3Endpoint, runAllowFailure } from "./common";
 
 export function s3Connection(config: Record<string, unknown>) {
   const endpoint = normalizeS3Endpoint(configString(config, "terrarium_s3_endpoint"));
+  if (endpoint) {
+    let url;
+    try {
+      url = new URL(endpoint);
+    } catch {
+      throw new Error("Invalid S3 endpoint");
+    }
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new Error("Use an HTTP(S) S3 endpoint without credentials, query or fragment");
+    }
+  }
   const bucket = configString(config, "terrarium_s3_bucket");
   if (!bucket) throw new Error("S3 bucket is not configured");
   const env: Record<string, string> = {
@@ -28,6 +39,28 @@ type Key = { id: string; version: 2 | 3; modified: string; etag?: string };
 type Connection = ReturnType<typeof s3Connection>;
 
 export class MissingBackup extends Error {}
+
+// CLI diagnostics can echo credentials, presigned URLs and provider-controlled bodies.
+// Recognize only the error-code field, never a number elsewhere in the message.
+function s3Code(result: { stderr: string; exitCode: number }) {
+  const raw = result.stderr.trim();
+  const code = /^An error occurred \(([^)]+)\) when calling /m.exec(raw)?.[1] ?? raw;
+  return [
+    "NoSuchKey",
+    "NotFound",
+    "404",
+    "PreconditionFailed",
+    "412",
+    "AccessDenied",
+    "NoSuchBucket",
+    "ExpiredToken",
+    "SlowDown",
+    "SignatureDoesNotMatch",
+    "RequestTimeout"
+  ].includes(code)
+    ? code
+    : "AWS CLI exit " + result.exitCode;
+}
 
 /** The S3 key index is authoritative. No local checkpoint can reserve a remote ID. */
 export class S3Catalog {
@@ -55,7 +88,7 @@ export class S3Catalog {
         "--query",
         "Contents[].{key:Key,modified:LastModified,etag:ETag}"
       ]);
-      if (result.exitCode) throw new Error(`Could not list backup manifests: ${result.stderr.trim()}`);
+      if (result.exitCode) throw new Error(`Could not list backup manifests: ${s3Code(result)}`);
       for (const { key, modified, etag } of JSON.parse(result.stdout) ?? []) {
         if (key.startsWith(root) && key.endsWith(".json")) entries.push({ id: key.slice(root.length, -5), version, modified, etag });
       }
@@ -110,8 +143,8 @@ export class S3Catalog {
         const key = `${this.s3.prefix}/manifests-v${v}/${id}.json`;
         const result = await this.request("get-object", ["--key", key, file]);
         if (result.exitCode) {
-          if (/\b(404|NoSuchKey|Not Found)\b/.test(result.stderr)) continue;
-          throw new Error(`Cannot inspect ${key}: ${result.stderr.trim()}`);
+          if (["404", "NoSuchKey", "NotFound"].includes(s3Code(result))) continue;
+          throw new Error(`Cannot inspect ${key}: ${s3Code(result)}`);
         }
         return this.validate(JSON.parse(readFileSync(file, "utf8")), id, v!);
       } finally {
@@ -153,8 +186,9 @@ export class S3Catalog {
   async verifyStream(part: BackupComponent) {
     const result = await this.request("head-object", ["--key", part.object_key]);
     if (result.exitCode) {
-      if (/\b(404|NoSuchKey|Not Found)\b/.test(result.stderr)) throw new MissingBackup(`Missing backup stream ${part.object_key}`);
-      throw new Error(`Could not check ${part.object_key}: ${result.stderr.trim()}`);
+      if (["404", "NoSuchKey", "NotFound"].includes(s3Code(result)))
+        throw new MissingBackup(`Missing backup stream ${part.object_key}`);
+      throw new Error(`Could not check ${part.object_key}: ${s3Code(result)}`);
     }
     const meta = JSON.parse(result.stdout);
     if (meta.ContentLength !== part.bytes || (meta.Metadata?.sha256 !== undefined && meta.Metadata.sha256 !== part.sha256)) {
@@ -189,9 +223,9 @@ export class S3Catalog {
     try {
       const result = await this.request("put-object", ["--key", key, "--body", file, "--if-none-match", "*"]);
       if (!result.exitCode) return true;
-      if (/\b(412|PreconditionFailed|Precondition Failed)\b/.test(result.stderr)) return false;
+      if (["412", "PreconditionFailed"].includes(s3Code(result))) return false;
       throw new Error(
-        `Conditional S3 write failed for ${key}: ${result.stderr.trim()}. Require an AWS CLI and endpoint supporting If-None-Match.`
+        `Conditional S3 write failed for ${key}: ${s3Code(result)}. Require an AWS CLI and endpoint supporting If-None-Match.`
       );
     } finally {
       rmSync(file, { force: true });
@@ -220,7 +254,7 @@ export class S3Catalog {
       ],
       { env: this.s3.env }
     );
-    if (result.exitCode) throw new Error(`Stream upload failed: ${result.stderr.trim()}`);
+    if (result.exitCode) throw new Error(`Stream upload failed: ${s3Code(result)}`);
     await this.verifyStream(part);
   }
 

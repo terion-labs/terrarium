@@ -118,7 +118,7 @@ test("A → B → C → B preserves all streams, timestamps and parent links eve
 test("interruption leaves no published manifest, retry uses fresh generation, competing writers adopt one manifest", async () => {
   const { save, objects, catalog, settings } = fixture();
   settings.interrupt = true;
-  await expect(save("A")).rejects.toThrow("simulated interruption");
+  await expect(save("A")).rejects.toThrow("Conditional S3 write failed");
   expect(await catalog.keys()).toHaveLength(0);
   const orphan = [...objects.keys()];
   settings.interrupt = false;
@@ -181,4 +181,17 @@ test("old v2 full generations remain readable as parents of new v3 sets", async 
   expect(b.parent).toBe(a.id);
   expect(await catalog.select("app", b.id)).toEqual([legacy, b]);
   expect((await save("A", b)).version).toBe(2);
+});
+
+test("S3 errors redact provider output and never confuse an unrelated 404 with a missing backup", async () => {
+  const config = { terrarium_s3_bucket: "fixture" };
+  expect(() => s3Connection({ ...config, terrarium_s3_endpoint: "https://user:private@host.test" })).toThrow(/^Use an HTTP/);
+  const work = mkdtempSync(join(tmpdir(), "mock-s3-"));
+  directories.push(work);
+  const catalog = new S3Catalog(s3Connection(config), work, async () => ({
+    exitCode: 1,
+    stdout: "",
+    stderr: "An error occurred (AccessDenied) when calling the GetObject operation: private request id 404"
+  }));
+  await expect(catalog.get("point")).rejects.toThrow(/^Cannot inspect terrarium\/manifests-v3\/point.json: AccessDenied$/);
 });

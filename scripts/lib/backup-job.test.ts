@@ -78,6 +78,8 @@ test("per-guest history preserves verified time across errors, reports old point
       )
     ).rejects.toThrow("offline");
     expect(rows()[0]).toMatchObject({ lastVerified: verified, point: "app@s", status: "failed" });
+    await recordBackup(config, guest, "s3", async () => ({ point: "app@undated" }), root);
+    expect(rows()[0]!.status).toBe("stale");
     config.terrarium_s3_bucket = "two";
     expect(rows()[0]!.status).toBe("missing");
   } finally {

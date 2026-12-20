@@ -1,12 +1,11 @@
+import { s3Connection } from "./lib/s3-catalog";
 import { randomUUID } from "node:crypto";
 import { checkedCommand } from "./lib/lxd-storage";
 import { matchingPoints } from "./lib/restore-point";
 import { join } from "node:path";
 import {
-  configString,
   loadConfig,
   makeTempDir,
-  normalizeS3Endpoint,
   readJsonFile,
   removePath,
   runAllowFailure,
@@ -26,18 +25,6 @@ type Manifest = {
   object_key: string;
   created_at: string;
 };
-
-function s3Env(config: Record<string, unknown>): Record<string, string> {
-  const env: Record<string, string> = {};
-  const accessKey = configString(config, "terrarium_s3_access_key");
-  const secretKey = configString(config, "terrarium_s3_secret_key");
-  const region = configString(config, "terrarium_s3_region", "us-east-1");
-  if (accessKey) env.AWS_ACCESS_KEY_ID = accessKey;
-  if (secretKey) env.AWS_SECRET_ACCESS_KEY = secretKey;
-  if (region) env.AWS_DEFAULT_REGION = region;
-  env.AWS_EC2_METADATA_DISABLED = "true";
-  return env;
-}
 
 function selectChain(directory: string, match = ""): Manifest[] {
   const manifests: Manifest[] = [];
@@ -178,26 +165,19 @@ async function receiveS3Chain(
     } catch (error) {
       lastError = String(error).replace(/^Error: /, "");
       if (attempt >= S3_RESTORE_ATTEMPTS || !isRetriableS3RestoreError(lastError)) {
-        throw new Error(lastError);
+        throw new Error(`Legacy S3 stream receive failed on attempt ${attempt}. Check the object and staging space`);
       }
-      console.warn(`${PREFIX}: S3 restore stream failed on attempt ${attempt}; retrying: ${lastError}`);
+      console.warn(`${PREFIX}: S3 restore stream failed on attempt ${attempt}. Retrying`);
       await Bun.sleep(S3_RESTORE_RETRY_MS);
     }
   }
 
-  throw new Error(lastError || "S3 restore failed");
+  throw new Error("S3 restore failed");
 }
 
 export async function stageLegacyBackup(instance: string, at: string, root:string, configPath = DEFAULT_CONFIG_PATH) {
   const config = loadConfig(configPath, PREFIX);
-  const bucket = configString(config, "terrarium_s3_bucket");
-  const endpoint = normalizeS3Endpoint(configString(config, "terrarium_s3_endpoint"));
-  const prefix = configString(config, "terrarium_s3_prefix", "terrarium");
-  const awsEnv = s3Env(config);
-  const awsBase = ["aws"];
-  if (endpoint) {
-    awsBase.push("--endpoint-url", endpoint);
-  }
+  const {bucket,prefix,args:awsBase,env:awsEnv} = s3Connection(config);
 
   const tempDir = makeTempDir("terrarium-restore.");
   try {
