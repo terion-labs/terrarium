@@ -309,9 +309,11 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
     const beforeJoin = await joinSsh.exec("trm storage verify");
     await assertInstalledHost(seedSsh);
 
-    await seedSsh.exec(`terrariumctl cluster init --member ${shellArg(seedMember)} --address ${shellArg(seed.server.ipv4)}`, {
-      timeoutMs: 30 * 60 * 1000
-    });
+    await runDetachedRemoteCommand(
+      seedSsh, "cluster-init",
+      `terrariumctl cluster init --member ${shellArg(seedMember)} --address ${shellArg(seed.server.ipv4)}`,
+      30 * 60 * 1000
+    );
     await waitForClusterMembers(seedSsh, [seedMember]);
     await verifyClusterLxd(seed, context);
 
@@ -335,7 +337,7 @@ async function verifyTerrariumCluster(context: IntegrationContext, sshKeyId: num
     await withJoinerCertificate(joinSsh, seed.domains.lxd, certificate =>
       verifyClusterLxd({ ...joiner, domains: seed.domains }, context, certificate)
     );
-    await seedSsh.exec("terrariumctl cluster ovn configure", { timeoutMs: 30 * 60 * 1000 });
+    await runDetachedRemoteCommand(seedSsh, "cluster-ovn", "terrariumctl cluster ovn configure", 30 * 60 * 1000);
     await expectRemoteContains(seedSsh, "terrariumctl cluster status", "terrarium-ovn");
     await expectRemoteContains(joinSsh, "terrariumctl cluster status", "terrarium-ovn");
     await expectRemoteContains(

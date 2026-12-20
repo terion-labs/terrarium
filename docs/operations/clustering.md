@@ -67,6 +67,8 @@ The new server will automatically connect to the WireGuard mesh, download the sh
 
 Join replaces the local LXD database, managed profiles and networks. It preserves the verified ZFS pool. Check the displayed GUID and device before confirming. The preflight checks all projects and refuses instances, volumes, unexpected datasets and snapshots. If it fails, migrate the data or prepare an empty member. Terrarium never deletes workloads to make a join possible.
 
+Once LXD accepts the member, Terrarium applies the shared configuration and verifies its revision before recording it locally. If this step fails, check `trm cluster status` on the seed and the new member before issuing another invitation. If both show the member online, review the shared configuration and use `trm reconfigure` on the member to finish applying it.
+
 ## Traefik and Published Routes
 
 One of the best features of Terrarium clustering is how it handles web traffic. 

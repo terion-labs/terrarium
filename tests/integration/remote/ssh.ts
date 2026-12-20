@@ -213,7 +213,8 @@ set +e
   ${command}
 ) >${shellEscape(remoteLogPath)} 2>&1
 status=$?
-printf '%s\n' "$status" >${shellEscape(remoteStatusPath)}
+printf '%s\n' "$status" >${shellEscape(remoteStatusPath + ".tmp")} &&
+  mv -f -- ${shellEscape(remoteStatusPath + ".tmp")} ${shellEscape(remoteStatusPath)}
 exit "$status"
 `;
     await this.write(remoteScriptPath, script, "700");
