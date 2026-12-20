@@ -149,11 +149,14 @@ export async function stageBundleOnHost(context: IntegrationContext, ssh: SshHos
     await ssh.exec(`cd ${remoteBundle} && python3 -m zipfile -e ${context.bundle} . && chmod 755 dist/terrariumctl && rm ${context.bundle}`);
     return;
   }
-  const digest = createHash("sha256").update(await Bun.file(join(context.bundleDir, "install.sh")).bytes()).digest("hex");
-  await ssh.exec(`cd ${remoteBundle} && echo '${digest}  install.sh' | sha256sum -c -`);
+  const checks = await Promise.all(["install.sh", "SHA256SUMS"].map(async name => {
+    const digest = createHash("sha256").update(await Bun.file(join(context.bundleDir, name)).bytes()).digest("hex");
+    return `${digest}  ${name}`;
+  }));
+  await ssh.exec(`cd ${remoteBundle} && printf '%s\\n' ${checks.map(shellArg).join(" ")} | sha256sum -c -`);
 }
 
-export function installCommand(context: Pick<IntegrationContext, "candidate">, host: ManagedHost, args: string[]): string {
+export function installCommand(context: Pick<IntegrationContext, "candidate" | "config" | "bundle">, host: ManagedHost, args: string[]): string {
   const release = context.candidate;
   if (!release) {
     return `TERRARIUM_BUNDLE_DIR=${remoteBundle} ${remoteBundle}/dist/terrariumctl install ${args.join(" ")}`;
@@ -161,11 +164,28 @@ export function installCommand(context: Pick<IntegrationContext, "candidate">, h
   const bootstrap = `bash ${remoteBundle}/install.sh`;
   const candidate = `TERRARIUM_RELEASE_DIR=${remoteBundle} TERRARIUM_REVISION=${release.revision} ${bootstrap} --ref ${release.tag}`;
   const checkVersion = (tag: string) => `[[ "$(/usr/local/bin/terrariumctl --version)" == "terrariumctl/${tag} "* ]]`;
-  const commands = host.label === "replica" ? [
-    `${bootstrap} --ref ${release.previous} ${args.join(" ")}`,
-    checkVersion(release.previous),
-    `${candidate} --update`
-  ] : [`${candidate} ${args.join(" ")}`];
+  const commands: string[] = [];
+  if (host.label !== "replica") {
+    commands.push(`${candidate} ${args.join(" ")}`);
+  } else {
+    commands.push(`${bootstrap} --ref ${release.previous} ${args.join(" ")}`, checkVersion(release.previous));
+    if (context.config.hcloudImage === "ubuntu-24.04") {
+      // Exercise the installed updater with its previous Python pins. The
+      // public bootstrap invokes the incoming binary, so it cannot test this.
+      const zip = shellArg(context.bundle);
+      const repository = "terion-labs/terrarium";
+      commands.push(
+        `cd ${remoteBundle}`,
+        `gh attestation verify ${zip} --bundle ${attestationFile} -R ${repository} --signer-workflow ${repository}/.github/workflows/release.yml`,
+        "sha256sum -c --ignore-missing SHA256SUMS",
+        `unzip -q ${zip} -d upgrade`,
+        `python3 -c 'import json,sys; r=json.load(open("upgrade/release.json")); sys.exit(r["tag"]!="${release.tag}" or r["revision"]!="${release.revision}")'`,
+        `TERRARIUM_BUNDLE_DIR=${remoteBundle}/upgrade /usr/local/bin/terrariumctl update --ref ${release.tag}`
+      );
+    } else {
+      commands.push(`${candidate} --update`);
+    }
+  }
   return [...commands, checkVersion(release.tag)].join(" && ");
 }
 

@@ -292,7 +292,6 @@ describe("browser assertion helpers", () => {
 
     const result = await __browserTestHooks.waitForPasswordInputAfterUsernameSubmit(
       page,
-      '[data-testid="username-text-input"]',
       "agent@example.test",
       "app.example.test"
     );
@@ -335,7 +334,6 @@ describe("browser assertion helpers", () => {
 
     const result = await __browserTestHooks.waitForPasswordInputAfterUsernameSubmit(
       page,
-      '[data-testid="username-text-input"]',
       "agent@example.test",
       "app.example.test"
     );
@@ -360,7 +358,6 @@ describe("browser assertion helpers", () => {
 
     const result = await __browserTestHooks.waitForPasswordInputAfterUsernameSubmit(
       page,
-      '[data-testid="username-text-input"]',
       "agent@example.test",
       "app.example.test"
     );
